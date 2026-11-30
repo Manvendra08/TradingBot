@@ -329,6 +329,12 @@ def is_stockfut_live_enabled() -> bool:
     cfg = load_runtime_config()
     if cfg.get("live_broker_disabled", True) or cfg.get("trading_paused", True):
         return False
+    strat_sf = (cfg.get("strategies") or {}).get("STOCKFUT", {})
+    if strat_sf.get("enabled") is False:
+        return False
+    exec_mode = str(strat_sf.get("execution_mode") or "both").lower().strip()
+    if exec_mode == "paper":
+        return False
     if "STOCKFUT" in cfg.get("live_enabled_broker_symbols", []):
         return True
     return bool(cfg.get("stockfut_live_enabled", False))
@@ -337,6 +343,12 @@ def is_stockfut_live_enabled() -> bool:
 def is_stockfut_paper_enabled() -> bool:
     """Check whether stock futures paper execution is enabled."""
     cfg = load_runtime_config()
+    strat_sf = (cfg.get("strategies") or {}).get("STOCKFUT", {})
+    if strat_sf.get("enabled") is False:
+        return False
+    exec_mode = str(strat_sf.get("execution_mode") or "both").lower().strip()
+    if exec_mode in ("broker", "shadow", "live", "broker_shadow"):
+        return False
     if "STOCKFUT" in cfg.get("paper_enabled_symbols", []):
         return True
     return bool(cfg.get("stockfut_paper_enabled", True))

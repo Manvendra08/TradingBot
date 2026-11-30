@@ -16,20 +16,66 @@ log = logging.getLogger(__name__)
 
 # Default startup strategies configuration
 DEFAULT_STRATEGIES = {
-    "MULTILEG": { "enabled": True, "ai_mode": "full", "symbols": {} },
-    "CORE": { "enabled": True, "ai_mode": "boost_only", "symbols": {} },
-    "TIMEFRAME": { "enabled": False, "ai_mode": "boost_only", "symbols": {} },
-    "TFSS": { "enabled": False, "ai_mode": "advisory", "symbols": {} },
-    "NG_PARITY": { "enabled": True, "ai_mode": "boost_only", "symbols": {} },
+    "MULTILEG": { "enabled": True, "execution_mode": "both", "ai_mode": "full", "symbols": {} },
+    "CORE": { "enabled": True, "execution_mode": "both", "ai_mode": "boost_only", "symbols": {} },
+    "TIMEFRAME": { "enabled": False, "execution_mode": "both", "ai_mode": "boost_only", "symbols": {} },
+    "TFSS": { "enabled": False, "execution_mode": "both", "ai_mode": "advisory", "symbols": {} },
+    "NG_PARITY": { "enabled": True, "execution_mode": "both", "ai_mode": "boost_only", "symbols": {} },
+    "STOCKFUT": { "enabled": True, "execution_mode": "both", "ai_mode": "advisory", "symbols": {} },
 }
 
-def active_strategies_for(symbol: str) -> list[str]:
+def get_strategy_execution_mode(sid: str) -> str:
+    """Returns the execution mode for the strategy: 'both', 'paper', or 'broker'."""
+    config = load_runtime_config()
+    strategies = config.get("strategies", DEFAULT_STRATEGIES)
+    strat_conf = strategies.get(sid, {})
+    mode = str(strat_conf.get("execution_mode", "both")).lower().strip()
+    if mode in ("broker", "shadow", "live", "broker_shadow"):
+        return "broker"
+    elif mode == "paper":
+        return "paper"
+    return "both"
+
+
+def is_strategy_enabled_for_paper(sid: str) -> bool:
+    """Check if strategy is configured to run in Paper mode."""
+    config = load_runtime_config()
+    strategies = config.get("strategies", DEFAULT_STRATEGIES)
+    strat_conf = strategies.get(sid, {})
+    if not strat_conf.get("enabled", True):
+        return False
+    mode = get_strategy_execution_mode(sid)
+    return mode in ("both", "paper")
+
+
+def is_strategy_enabled_for_live(sid: str) -> bool:
+    """Check if strategy is configured to run in Broker/Shadow mode."""
+    config = load_runtime_config()
+    strategies = config.get("strategies", DEFAULT_STRATEGIES)
+    strat_conf = strategies.get(sid, {})
+    if not strat_conf.get("enabled", True):
+        return False
+    mode = get_strategy_execution_mode(sid)
+    return mode in ("both", "broker")
+
+
+def active_strategies_for(symbol: str, target: Optional[str] = None) -> list[str]:
     """
     Returns active strategy IDs for a symbol based on runtime config and symbol regimes.
+    If target is 'paper', only returns strategies enabled for Paper mode.
+    If target in ('broker', 'shadow', 'live'), only returns strategies enabled for Broker/Shadow mode.
+    If target is None, returns all enabled strategies for the symbol.
     """
     symbol = str(symbol).upper().strip().split()[0]
     config = load_runtime_config()
     strategies = config.get("strategies", DEFAULT_STRATEGIES)
+
+    def _matches_target(sid: str) -> bool:
+        if target == "paper":
+            return is_strategy_enabled_for_paper(sid)
+        elif target in ("broker", "shadow", "live"):
+            return is_strategy_enabled_for_live(sid)
+        return True
 
     if symbol == "NATURALGAS":
         from src.engine.ng_session_router import get_ng_regime
@@ -61,12 +107,18 @@ def active_strategies_for(symbol: str) -> list[str]:
             if "CORE" not in active_ng and not active_ng:
                 active_ng.append("CORE")
 
+        if target:
+            active_ng = [s for s in active_ng if _matches_target(s)]
+
         return active_ng
 
     active = []
     for sid in ["CORE", "TIMEFRAME", "TFSS", "MULTILEG"]:
         strat_conf = strategies.get(sid, {})
         if not strat_conf.get("enabled", False):
+            continue
+
+        if not _matches_target(sid):
             continue
 
         sym_map = strat_conf.get("symbols", {})

@@ -1515,14 +1515,20 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
                 from src.engine.paper_trading import monitor_paper_trades
                 monitor_paper_trades(symbol, scan_context)
 
-                from src.engine.strategy_registry import active_strategies_for, get_runner
+                from src.engine.strategy_registry import (
+                    active_strategies_for,
+                    get_runner,
+                    is_strategy_enabled_for_paper,
+                    is_strategy_enabled_for_live,
+                    get_strategy_execution_mode,
+                )
                 active_strategies = active_strategies_for(symbol)
                 try:
                     from config.runtime_config import is_broker_trade_enabled
                 except Exception:
                     is_broker_trade_enabled = lambda: False
                 _live_entries_blocked = False
-                if is_broker_trade_enabled() and active_strategies:
+                if is_broker_trade_enabled() and any(is_strategy_enabled_for_live(s) for s in active_strategies):
                     _edge_ok = True
                     _edge_reason = ""
                     try:
@@ -1547,12 +1553,26 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
                     # Pass multi-leg verdict for MULTILEG; single-leg for others
                     ai_verdict_for_runner = multileg_verdict if sid == "MULTILEG" else llm_verdict
 
-                    # ALWAYS run paper trading runner first (dual-execution requirement)
-                    res = runner(symbol, scan_context, scan_digest_id, intel, ai_verdict=ai_verdict_for_runner)
+                    strat_paper_on = is_strategy_enabled_for_paper(sid)
+                    strat_live_on = is_strategy_enabled_for_live(sid)
+
+                    # Paper execution: run full runner if paper is enabled, else monitor exits only
+                    if strat_paper_on:
+                        res = runner(symbol, scan_context, scan_digest_id, intel, ai_verdict=ai_verdict_for_runner)
+                    else:
+                        log.info("%s: %s paper entries disabled (execution_mode=%s)", symbol, sid, get_strategy_execution_mode(sid))
+                        if sid in ("MULTILEG", "TFSS"):
+                            try:
+                                res = runner(symbol, scan_context, scan_digest_id, intel, ai_verdict=None, exit_check=True)
+                            except Exception:
+                                res = None
+                        else:
+                            res = None
+
                     if sid == "TIMEFRAME":
                         timeframe_res = res
                     else:
-                        if isinstance(intel, dict):
+                        if isinstance(intel, dict) and res:
                             intel["paper_res"] = res
 
                     # Live/shadow trading: run when real broker is enabled OR live shadow mode is active
@@ -1564,6 +1584,23 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
                             live_or_shadow_enabled = is_broker_trade_enabled() or bool(cfg.get("live_shadow_mode", False))
                     except Exception:
                         live_or_shadow_enabled = False
+
+                    if live_or_shadow_enabled and not strat_live_on:
+                        # Live disabled for this strategy: only monitor exits on already-open live books
+                        log.info("%s: %s live entries disabled (execution_mode=%s)", symbol, sid, get_strategy_execution_mode(sid))
+                        if sid == "MULTILEG":
+                            try:
+                                from src.engine.multileg_live_trading import run_multileg_live_strategy
+                                run_multileg_live_strategy(symbol, scan_context, scan_digest_id, intel, ai_verdict=None, exit_check=True)
+                            except Exception:
+                                log.exception("%s: live/shadow multileg exit monitoring failed", symbol)
+                        elif sid == "TFSS":
+                            try:
+                                from src.engine.tfss_execution import run_live_tfss_strategy
+                                run_live_tfss_strategy(symbol, scan_context, scan_digest_id, intel, ai_verdict=None, exit_check=True)
+                            except Exception:
+                                log.exception("%s: live/shadow TFSS exit monitoring failed", symbol)
+                        continue
 
                     if live_or_shadow_enabled and sid == "MULTILEG" and (
                         ai_verdict_for_runner is None or _live_entries_blocked
@@ -1586,7 +1623,7 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
                         # A12 FIX: Obey specialized strategy gates and synchronization from the paper runner.
                         # If the paper runner was BLOCKED, in CONFLICT, or HOLDING an existing position from an earlier cycle,
                         # skip new live entry to maintain synchronization and avoid duplicate/mismatched live structures.
-                        if isinstance(res, dict):
+                        if strat_paper_on and isinstance(res, dict):
                             act = str(res.get("action") or "").upper()
                             if act.startswith("BLOCKED") or act == "CONFLICT":
                                 log.info("%s: skipping %s live/shadow entry — paper runner was %s (%s)", symbol, sid, act, res.get("reason"))

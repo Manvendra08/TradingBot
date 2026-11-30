@@ -1972,17 +1972,30 @@
                         </label>
                     </div>
                     <div id="strat-CORE-body">
-                        <div class="form-group" style="margin-bottom:16px">
-                            <label style="display:inline-flex; align-items:center">
-                                AI Mode
-                                <span class="info-icon"
-                                    data-tooltip="Advisory: log only. Boost Only: promote marginal entries. Full: promote + veto.">i</span>
-                            </label>
-                            <select id="strat-CORE-ai-mode">
-                                <option value="advisory">Advisory Only</option>
-                                <option value="boost_only">Boost Only</option>
-                                <option value="full">Full Authority</option>
-                            </select>
+                        <div class="form-row" style="margin-bottom:16px">
+                            <div class="form-group" style="margin-bottom:0">
+                                <label style="display:inline-flex; align-items:center">
+                                    Execution Target
+                                    <span class="info-icon" data-tooltip="Apply strategy to Paper trading only, Broker/Shadow live trading only, or Both.">i</span>
+                                </label>
+                                <select id="strat-CORE-execution-mode" onchange="checkDirty()">
+                                    <option value="both">Both (Paper &amp; Broker/Shadow)</option>
+                                    <option value="paper">Paper Only</option>
+                                    <option value="broker">Broker / Shadow Only</option>
+                                </select>
+                            </div>
+                            <div class="form-group" style="margin-bottom:0">
+                                <label style="display:inline-flex; align-items:center">
+                                    AI Mode
+                                    <span class="info-icon"
+                                        data-tooltip="Advisory: log only. Boost Only: promote marginal entries. Full: promote + veto.">i</span>
+                                </label>
+                                <select id="strat-CORE-ai-mode" onchange="checkDirty()">
+                                    <option value="advisory">Advisory Only</option>
+                                    <option value="boost_only">Boost Only</option>
+                                    <option value="full">Full Authority</option>
+                                </select>
+                            </div>
                         </div>
                         <div style="margin-bottom:8px">
                             <label
@@ -2008,13 +2021,26 @@
                         </label>
                     </div>
                     <div id="strat-TIMEFRAME-body">
-                        <div class="form-group" style="margin-bottom:16px">
-                            <label>AI Mode</label>
-                            <select id="strat-TIMEFRAME-ai-mode">
-                                <option value="advisory">Advisory Only</option>
-                                <option value="boost_only">Boost Only</option>
-                                <option value="full">Full Authority</option>
-                            </select>
+                        <div class="form-row" style="margin-bottom:16px">
+                            <div class="form-group" style="margin-bottom:0">
+                                <label style="display:inline-flex; align-items:center">
+                                    Execution Target
+                                    <span class="info-icon" data-tooltip="Apply strategy to Paper trading only, Broker/Shadow live trading only, or Both.">i</span>
+                                </label>
+                                <select id="strat-TIMEFRAME-execution-mode" onchange="checkDirty()">
+                                    <option value="both">Both (Paper &amp; Broker/Shadow)</option>
+                                    <option value="paper">Paper Only</option>
+                                    <option value="broker">Broker / Shadow Only</option>
+                                </select>
+                            </div>
+                            <div class="form-group" style="margin-bottom:0">
+                                <label>AI Mode</label>
+                                <select id="strat-TIMEFRAME-ai-mode" onchange="checkDirty()">
+                                    <option value="advisory">Advisory Only</option>
+                                    <option value="boost_only">Boost Only</option>
+                                    <option value="full">Full Authority</option>
+                                </select>
+                            </div>
                         </div>
                         <div style="margin-bottom:8px">
                             <label
@@ -2040,13 +2066,26 @@
                         </label>
                     </div>
                     <div id="strat-TFSS-body">
-                        <div class="form-group" style="margin-bottom:16px">
-                            <label>AI Mode</label>
-                            <select id="strat-TFSS-ai-mode">
-                                <option value="advisory">Advisory Only</option>
-                                <option value="boost_only">Boost Only</option>
-                                <option value="full">Full Authority</option>
-                            </select>
+                        <div class="form-row" style="margin-bottom:16px">
+                            <div class="form-group" style="margin-bottom:0">
+                                <label style="display:inline-flex; align-items:center">
+                                    Execution Target
+                                    <span class="info-icon" data-tooltip="Apply strategy to Paper trading only, Broker/Shadow live trading only, or Both.">i</span>
+                                </label>
+                                <select id="strat-TFSS-execution-mode" onchange="checkDirty()">
+                                    <option value="both">Both (Paper &amp; Broker/Shadow)</option>
+                                    <option value="paper">Paper Only</option>
+                                    <option value="broker">Broker / Shadow Only</option>
+                                </select>
+                            </div>
+                            <div class="form-group" style="margin-bottom:0">
+                                <label>AI Mode</label>
+                                <select id="strat-TFSS-ai-mode" onchange="checkDirty()">
+                                    <option value="advisory">Advisory Only</option>
+                                    <option value="boost_only">Boost Only</option>
+                                    <option value="full">Full Authority</option>
+                                </select>
+                            </div>
                         </div>
 
                         <!-- TFSS delta params collapsible -->
@@ -2144,18 +2183,31 @@
                         </label>
                     </div>
                     <div id="strat-MULTILEG-body">
-                        <div class="form-group" style="margin-bottom:16px">
-                            <label>AI Mode</label>
-                            <select id="strat-MULTILEG-ai-mode">
-                                <option value="advisory">Advisory Only</option>
-                                <option value="boost_only">Boost Only</option>
-                                <option value="full">Full Authority</option>
-                            </select>
-                            <div style="font-size:11px; color:var(--text-dim); margin-top:4px">
-                                Advisory: LLM suggests, no auto-execution &nbsp;|&nbsp;
-                                Boost: promote blocked signals &nbsp;|&nbsp;
-                                Full: LLM controls entry + exit
+                        <div class="form-row" style="margin-bottom:16px">
+                            <div class="form-group" style="margin-bottom:0">
+                                <label style="display:inline-flex; align-items:center">
+                                    Execution Target
+                                    <span class="info-icon" data-tooltip="Apply strategy to Paper trading only, Broker/Shadow live trading only, or Both.">i</span>
+                                </label>
+                                <select id="strat-MULTILEG-execution-mode" onchange="checkDirty()">
+                                    <option value="both">Both (Paper &amp; Broker/Shadow)</option>
+                                    <option value="paper">Paper Only</option>
+                                    <option value="broker">Broker / Shadow Only</option>
+                                </select>
                             </div>
+                            <div class="form-group" style="margin-bottom:0">
+                                <label>AI Mode</label>
+                                <select id="strat-MULTILEG-ai-mode" onchange="checkDirty()">
+                                    <option value="advisory">Advisory Only</option>
+                                    <option value="boost_only">Boost Only</option>
+                                    <option value="full">Full Authority</option>
+                                </select>
+                            </div>
+                        </div>
+                        <div style="font-size:11px; color:var(--text-dim); margin-top:-8px; margin-bottom:16px">
+                            Advisory: LLM suggests, no auto-execution &nbsp;|&nbsp;
+                            Boost: promote blocked signals &nbsp;|&nbsp;
+                            Full: LLM controls entry + exit
                         </div>
                             <div class="form-group">
                             <label
@@ -2182,13 +2234,26 @@
                         </label>
                     </div>
                     <div id="strat-NG_PARITY-body">
-                        <div class="form-group" style="margin-bottom:16px">
-                            <label>AI Mode</label>
-                            <select id="strat-NG_PARITY-ai-mode">
-                                <option value="advisory">Advisory Only</option>
-                                <option value="boost_only">Boost Only</option>
-                                <option value="full">Full Authority</option>
-                            </select>
+                        <div class="form-row" style="margin-bottom:16px">
+                            <div class="form-group" style="margin-bottom:0">
+                                <label style="display:inline-flex; align-items:center">
+                                    Execution Target
+                                    <span class="info-icon" data-tooltip="Apply strategy to Paper trading only, Broker/Shadow live trading only, or Both.">i</span>
+                                </label>
+                                <select id="strat-NG_PARITY-execution-mode" onchange="checkDirty()">
+                                    <option value="both">Both (Paper &amp; Broker/Shadow)</option>
+                                    <option value="paper">Paper Only</option>
+                                    <option value="broker">Broker / Shadow Only</option>
+                                </select>
+                            </div>
+                            <div class="form-group" style="margin-bottom:0">
+                                <label>AI Mode</label>
+                                <select id="strat-NG_PARITY-ai-mode" onchange="checkDirty()">
+                                    <option value="advisory">Advisory Only</option>
+                                    <option value="boost_only">Boost Only</option>
+                                    <option value="full">Full Authority</option>
+                                </select>
+                            </div>
                         </div>
                         <div style="font-size:12px; color:var(--text-dim); line-height:1.5">
                             Trades MCX Natural Gas based on real-time Henry Hub landed fair value parity. When disabled, blocks new parity entries while allowing open positions to exit gracefully.
@@ -2209,6 +2274,19 @@
                         </label>
                     </div>
                     <div id="strat-STOCKFUT-body">
+                        <div class="form-row" style="margin-bottom:16px">
+                            <div class="form-group" style="margin-bottom:0">
+                                <label style="display:inline-flex; align-items:center">
+                                    Execution Target
+                                    <span class="info-icon" data-tooltip="Apply stock futures to Paper trading only, Broker/Shadow live trading only, or Both.">i</span>
+                                </label>
+                                <select id="strat-STOCKFUT-execution-mode" onchange="checkDirty()">
+                                    <option value="both">Both (Paper &amp; Broker/Shadow)</option>
+                                    <option value="paper">Paper Only</option>
+                                    <option value="broker">Broker / Shadow Only</option>
+                                </select>
+                            </div>
+                        </div>
                         <div style="font-size:12px; color:var(--text-dim); line-height:1.5; margin-bottom:12px;">
                             Automated end-to-end trading system across eligible NSE stock futures. Scans 180+ liquid contracts at 19:30 IST, generates top ARMED candidates, and executes at 09:30 IST. Governed by 2-lot minimums, 0.75% capital risk budget, and multi-layered portfolio circuit breakers.
                         </div>
@@ -2964,6 +3042,8 @@
                 const s = strategies[sid] || {};
                 const enabledEl = document.getElementById(`strat-${sid}-enabled`);
                 if (enabledEl) { enabledEl.checked = s.enabled !== false; }
+                const execEl = document.getElementById(`strat-${sid}-execution-mode`);
+                if (execEl) { execEl.value = s.execution_mode || "both"; }
                 const aiEl = document.getElementById(`strat-${sid}-ai-mode`);
                 if (aiEl) aiEl.value = s.ai_mode || (sid === "TFSS" ? "advisory" : "boost_only");
                 onStrategyToggle(sid);
@@ -2989,6 +3069,7 @@
             ["CORE", "TIMEFRAME", "TFSS", "MULTILEG", "NG_PARITY", "STOCKFUT"].forEach(sid => {
                 out[sid] = {
                     enabled: document.getElementById(`strat-${sid}-enabled`)?.checked ?? true,
+                    execution_mode: document.getElementById(`strat-${sid}-execution-mode`)?.value || "both",
                     ai_mode: document.getElementById(`strat-${sid}-ai-mode`)?.value || "boost_only",
                     symbols: collectStrategySymbols(sid),
                 };
@@ -3863,8 +3944,8 @@
                 ),
                 live_enabled_broker_symbols: enabledSymbols,
                 paper_enabled_symbols: paperEnabledSymbols,
-                stockfut_live_enabled: enabledSymbols.includes("STOCKFUT"),
-                stockfut_paper_enabled: paperEnabledSymbols.includes("STOCKFUT"),
+                stockfut_live_enabled: (document.getElementById("strat-STOCKFUT-enabled")?.checked ?? true) && (document.getElementById("strat-STOCKFUT-execution-mode")?.value || "both") !== "paper" && enabledSymbols.includes("STOCKFUT"),
+                stockfut_paper_enabled: (document.getElementById("strat-STOCKFUT-enabled")?.checked ?? true) && (document.getElementById("strat-STOCKFUT-execution-mode")?.value || "both") !== "broker" && paperEnabledSymbols.includes("STOCKFUT"),
                 live_ai_decision_mode: document.getElementById(
                     "sett-ai-decision-mode",
                 ).value,
