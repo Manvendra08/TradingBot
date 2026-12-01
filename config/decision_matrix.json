@@ -102,9 +102,9 @@
           "danger_ceiling": 0.32
         },
         "IRON_CONDOR_LONG": {
-          "min": 0.08,
-          "max": 0.12,
-          "danger_ceiling": 0.15
+          "min": 0.05,
+          "max": 0.14,
+          "danger_ceiling": 0.18
         },
         "SHORT_STRANGLE_SHORT": {
           "min": 0.15,
@@ -129,9 +129,9 @@
           "danger_ceiling": 0.25
         },
         "IRON_CONDOR_LONG": {
-          "min": 0.08,
-          "max": 0.12,
-          "danger_ceiling": 0.15
+          "min": 0.05,
+          "max": 0.14,
+          "danger_ceiling": 0.18
         },
         "SHORT_STRANGLE_SHORT": {
           "min": 0.15,
@@ -158,9 +158,9 @@
           "danger_ceiling": 0.32
         },
         "IRON_CONDOR_LONG": {
-          "min": 0.05,
-          "max": 0.08,
-          "danger_ceiling": 0.15
+          "min": 0.04,
+          "max": 0.10,
+          "danger_ceiling": 0.16
         },
         "SHORT_STRANGLE_SHORT": {
           "min": 0.15,
@@ -185,9 +185,9 @@
           "danger_ceiling": 0.25
         },
         "IRON_CONDOR_LONG": {
-          "min": 0.05,
-          "max": 0.08,
-          "danger_ceiling": 0.15
+          "min": 0.04,
+          "max": 0.10,
+          "danger_ceiling": 0.16
         },
         "SHORT_STRANGLE_SHORT": {
           "min": 0.15,
@@ -212,8 +212,8 @@
   "credit_rules": {
     "_doc": "Net credit \u00c3\u00b7 wing width rules (net of transaction costs)",
     "min_credit_ratio_full_size": 0.3,
-    "min_credit_ratio_half_size": 0.25,
-    "reject_below_ratio": 0.25
+    "min_credit_ratio_half_size": 0.22,
+    "reject_below_ratio": 0.22
   },
   "strike_rules": {
     "_doc": "Short strike positioning relative to OI walls",

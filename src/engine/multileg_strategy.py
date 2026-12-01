@@ -284,7 +284,10 @@ def validate_legs(
         if gross_credit > 0 and hedge_debit > 0:
             hedge_ratio = hedge_debit / gross_credit
             max_hedge_ratio = get_max_hedge_cost_ratio(sym_key)
-            # If net credit is substantial (>= 25% of total wing width), allow up to 60% hedge cost ratio
+            # Tiered hedge-cost ceiling tied to net credit-to-width ratio:
+            # - Base cap (0.60 indices, 0.55 NG) when spread economics are thin
+            # - Relax to 0.65 (indices) when net credit >= 25% of wing width
+            # - Relax to 0.70 (indices) / 0.60 (NG) when net credit >= 35% of wing width
             net_credit = gross_credit - hedge_debit
             wing_widths = []
             if ce_sell and ce_buy:
@@ -292,8 +295,15 @@ def validate_legs(
             if pe_sell and pe_buy:
                 wing_widths.append(max(pe_sell) - min(pe_buy))
             min_width = min(wing_widths) if wing_widths else 0.0
-            if min_width > 0 and (net_credit / min_width) >= 0.25:
-                max_hedge_ratio = max(max_hedge_ratio, 0.60)
+            credit_width_ratio = (net_credit / min_width) if min_width > 0 else 0.0
+            if sym_key == "NATURALGAS":
+                if credit_width_ratio >= 0.35:
+                    max_hedge_ratio = max(max_hedge_ratio, 0.60)
+            else:
+                if credit_width_ratio >= 0.35:
+                    max_hedge_ratio = max(max_hedge_ratio, 0.70)
+                elif credit_width_ratio >= 0.25:
+                    max_hedge_ratio = max(max_hedge_ratio, 0.65)
 
             if hedge_ratio > max_hedge_ratio:
                 return False, (

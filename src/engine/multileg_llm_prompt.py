@@ -568,7 +568,7 @@ def build_multileg_prompt(
 • Leg Delta Constraints:
   - Short Leg target: Δ {short_mn:.2f} - {short_mx:.2f} (Danger ceiling: Δ {short_dc:.2f})
   - Long Wing target: Δ {long_mn:.2f} - {long_mx:.2f} (Danger ceiling: Δ {long_dc:.2f})
-• Net Credit Rule: Net credit ÷ wing width MUST be ≥ 25% (target ≥ 30%). Proposals < 25% will be strictly rejected.
+• Net Credit Rule: Net credit ÷ wing width MUST be ≥ 22% (target ≥ 30%). Proposals < 22% will be strictly rejected.
 {mcx_note}• DO NOT construct strategies outside the permitted strategy set.
 """
 
@@ -668,7 +668,7 @@ Condor/Spreads: all sold+bought legs liquid.
   * Minimum wing width (buy strike minus sell strike) — HARD validator floors, a proposal below these is auto-rejected:
     NIFTY >=0.50% of spot (approx 120 pts) | BANKNIFTY >=0.60% (approx 340 pts) | SENSEX >=0.60% (approx 450 pts) | NATURALGAS >=10 pts (2 strike steps) | CRUDEOIL >=50 pts.
     Prefer 1.5x these minimums whenever premium allows.
-  * Max Hedge Cost: Total debit spent on BUY wings MUST NOT exceed 60% of gross credit collected from SELL legs (and net credit ÷ wing width must be ≥ 25%).
+  * Max Hedge Cost: Total debit spent on BUY wings MUST NOT exceed 60% of gross credit (up to 65% if credit/width ≥ 25%, or 70% if credit/width ≥ 35%; net credit ÷ wing width must be ≥ 22%).
   * If NO liquid strikes for chosen strategy, emit NO_TRADE. A missed trade costs nothing, but valid setups should be proposed when risk-reward is coherent.
 
 Delta target: Follow the QUANT ENGINE MANDATE above strictly for short legs and long wings. NEVER select strikes exceeding the danger ceiling | Max pain={max_pain:.0f} as magnet | S/R for strike anchors.
