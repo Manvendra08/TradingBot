@@ -541,20 +541,18 @@ HEAVYWEIGHTS_LIMITS = {
 
 def prune_heavyweights_scans(conn, now_dt: Optional[datetime] = None) -> int:
     """
-    Rolling 5-day week retention & Monday reset engine:
-    - Retains Monday through Friday scans for the active trading week.
-    - Over Saturday and Sunday, retains the active week's scans for weekend post-market review.
-    - Automatically resets on Monday morning (00:00:00 IST), purging scans from prior calendar weeks.
-    - Safety guard: caps total records per index at 500 scans to prevent unbounded storage growth.
+    Rolling 30-day retention engine:
+    - Retains the last 30 calendar days of heavyweight scans across all indices.
+    - No Monday morning reset; purges only scans older than 30 days.
+    - Safety guard: caps total records across all indices at 10000 scans.
     """
     if now_dt is None:
         now_dt = datetime.now(IST)
 
-    # Monday 00:00:00 IST of active calendar week (weekday: Monday=0 ... Sunday=6)
-    current_monday = (now_dt - timedelta(days=now_dt.weekday())).replace(
+    cutoff_dt = (now_dt - timedelta(days=30)).replace(
         hour=0, minute=0, second=0, microsecond=0
     )
-    cutoff_iso = current_monday.isoformat()
+    cutoff_iso = cutoff_dt.isoformat()
 
     try:
         cur = conn.execute(
@@ -564,16 +562,16 @@ def prune_heavyweights_scans(conn, now_dt: Optional[datetime] = None) -> int:
         deleted = cur.rowcount
         if deleted > 0:
             log.info(
-                "[heavyweights_retention] Weekly reset: purged %d historical scans prior to current week start (%s)",
+                "[heavyweights_retention] 30-day rolling prune: purged %d historical scans older than %s",
                 deleted, cutoff_iso
             )
 
-        # Secondary safety cap: keep at most 1500 total rows across all indices
+        # Secondary safety cap: keep at most 10000 total rows across all indices (~30 days @ 5-15m)
         conn.execute(
             """
             DELETE FROM heavyweight_scans 
             WHERE id NOT IN (
-                SELECT id FROM heavyweight_scans ORDER BY id DESC LIMIT 1500
+                SELECT id FROM heavyweight_scans ORDER BY id DESC LIMIT 10000
             )
             """
         )
@@ -923,8 +921,8 @@ def get_heavyweights_timeline(
     
     Supports:
     - day_filter="today": high-res intraday timeline for the latest/current session
-    - day_filter="YYYY-MM-DD": specific trading day in the active 5-day week
-    - day_filter="all": unified multi-day progression across all 5 trading days
+    - day_filter="YYYY-MM-DD": specific trading day in the 30-day rolling window
+    - day_filter="all": unified multi-day progression across all retained days (up to 30 days)
     """
     import json
     from src.models.schema import get_read_conn
@@ -933,11 +931,11 @@ def get_heavyweights_timeline(
     idx_key = index_name.upper() if index_name.upper() in valid_indices else "NIFTY"
     now_dt = datetime.now(IST)
 
-    # Weekly cutoff: Monday 00:00:00 IST of active week
-    current_monday = (now_dt - timedelta(days=now_dt.weekday())).replace(
+    # Rolling 30-day cutoff (00:00:00 IST)
+    cutoff_dt = (now_dt - timedelta(days=30)).replace(
         hour=0, minute=0, second=0, microsecond=0
     )
-    cutoff_iso = current_monday.isoformat()
+    cutoff_iso = cutoff_dt.isoformat()
 
     with get_read_conn() as conn:
         rows = conn.execute(
@@ -950,7 +948,7 @@ def get_heavyweights_timeline(
             (idx_key, cutoff_iso)
         ).fetchall()
 
-        # Offline / test fallback if no scans found for the active week
+        # Offline / test fallback if no scans found in the 30-day window
         if not rows:
             rows = conn.execute(
                 """
@@ -958,7 +956,7 @@ def get_heavyweights_timeline(
                 FROM heavyweight_scans
                 WHERE index_name = ?
                 ORDER BY scan_time ASC
-                LIMIT 500
+                LIMIT 3500
                 """,
                 (idx_key,)
             ).fetchall()

@@ -767,6 +767,7 @@
             }
             .hw-day-pills {
                 display: flex;
+                flex-wrap: wrap;
                 align-items: center;
                 background: rgba(0, 0, 0, 0.25);
                 padding: 3px;
@@ -2331,7 +2332,7 @@
                         <span class="legend-item" id="legend-hw-line"><span class="legend-swatch line-hw"></span> Heavyweights Cumulative (pts)</span>
                         <span class="legend-item" id="legend-idx-line"><span class="legend-swatch line-idx"></span> Index Net Move (pts)</span>
                         <span class="legend-item" id="legend-bars"><span class="legend-swatch bar-delta"></span> Scan Delta Impulse (pts Δ)</span>
-                        <span class="legend-item reset-info"><span class="info-icon">ℹ️</span> 5-Day Mon–Fri Rolling · Resets Mon 09:00 IST</span>
+                        <span class="legend-item reset-info"><span class="info-icon">ℹ️</span> 30-Day Rolling History</span>
                     </div>
                     <!-- Upper Cumulative Chart -->
                     <div class="hw-chart-upper-wrap">
@@ -3057,7 +3058,7 @@
                     let pillsHtml = '';
                     // All 5 days option
                     const isAll = (currentHwDayFilter === 'all');
-                    pillsHtml += `<button class="hw-day-pill ${isAll ? 'active' : ''}" onclick="switchHwTimelineDay('all')" title="View all 5 days of the trading week">5-Day Week</button>`;
+                    pillsHtml += `<button class="hw-day-pill ${isAll ? 'active' : ''}" onclick="switchHwTimelineDay('all')" title="View all 30 days of recorded history">30-Day History</button>`;
                     
                     hwTimelineData.available_days.forEach(d => {
                         const isToday = !!d.is_today;
