@@ -1271,6 +1271,7 @@
                             Broker Off
                         </button>
                     </div>
+                    <span id="live-pause-status" role="status" aria-live="polite" style="display: none; margin-left: 12px; color: #b45309; font-size: 12px; font-weight: 700;"></span>
                 </div>
                 <div class="cockpit-control-bar-right">
                     <button type="button" class="btn" onclick="fetchSettings()" style="
@@ -2496,7 +2497,7 @@
                     Warning: Real Capital Risk
                 </div>
                 <p>
-                    Switching to <strong>LIVE</strong> mode disengages Shadow isolation. Real orders will be transmitted directly to Kotak / Zerodha Kite using live margin and capital allocations.
+                    Switching to <strong>LIVE</strong> mode disengages Shadow isolation. Real orders will be transmitted directly to Kotak / Zerodha Kite using live margin and capital allocations. Confirming and saving LIVE mode also clears the trading pause, if one is active.
                 </p>
                 <div class="modal-callout">
                     Ensure your Max Daily Loss Limit, Position Size, and Broker Gate controls are verified before proceeding.
@@ -2515,6 +2516,7 @@
 
     <script>
         let runtimeConfig = {};
+        let _clearTradingPauseOnSave = false;
         const TRADE_CONTROL_SYMBOLS = [
             "NATURALGAS",
             "NIFTY",
@@ -2715,7 +2717,11 @@
             const brokerDisabledCheckbox = document.getElementById("sett-broker-disabled");
 
             if (mode === "live") {
-                const isCurrentlyLive = (!shadowCheckbox || !shadowCheckbox.checked) && (!brokerDisabledCheckbox || !brokerDisabledCheckbox.checked);
+                const tradingPaused = runtimeConfig.trading_paused !== false &&
+                    !_clearTradingPauseOnSave;
+                const isCurrentlyLive = (!shadowCheckbox || !shadowCheckbox.checked) &&
+                    (!brokerDisabledCheckbox || !brokerDisabledCheckbox.checked) &&
+                    !tradingPaused;
                 if (!isCurrentlyLive) {
                     const modal = document.getElementById("live-confirm-modal");
                     if (modal) {
@@ -2735,10 +2741,15 @@
 
         function confirmLiveExecution() {
             closeLiveConfirmModal();
+            _clearTradingPauseOnSave = runtimeConfig.trading_paused !== false;
             executeEnvironmentModeSwitch("live");
+            checkDirty();
         }
 
         function executeEnvironmentModeSwitch(mode) {
+            if (mode !== "live") {
+                _clearTradingPauseOnSave = false;
+            }
             const shadowCheckbox =
                 document.getElementById("sett-shadow-mode");
             const brokerDisabledCheckbox = document.getElementById(
@@ -2787,6 +2798,11 @@
                     );
                 }
             }
+            updateSafetyZoneUI(
+                shadowCheckbox?.checked || false,
+                brokerDisabledCheckbox?.checked || false,
+            );
+            checkDirty();
         }
 
         function updateSafetyZoneUI(isShadow, isBrokerDisabled) {
@@ -2798,6 +2814,7 @@
             const btnShadow = document.getElementById("btn-env-shadow");
             const btnLive = document.getElementById("btn-env-live");
             const btnOff = document.getElementById("btn-env-off");
+            const livePauseStatus = document.getElementById("live-pause-status");
 
             // Derive 3-state mode from two checkboxes
             let envMode;
@@ -2811,6 +2828,18 @@
 
             const isPaperModeOn = envMode === "off";
             const isLiveMode = envMode === "live";
+            if (livePauseStatus) {
+                if (isLiveMode && _clearTradingPauseOnSave) {
+                    livePauseStatus.textContent = "Save settings to clear the trading pause and arm LIVE.";
+                    livePauseStatus.style.display = "inline";
+                } else if (isLiveMode && runtimeConfig.trading_paused !== false) {
+                    livePauseStatus.textContent = "Trading is paused; LIVE orders are blocked.";
+                    livePauseStatus.style.display = "inline";
+                } else {
+                    livePauseStatus.textContent = "";
+                    livePauseStatus.style.display = "none";
+                }
+            }
 
             document.body.setAttribute("data-env", envMode);
             document.documentElement.setAttribute("data-env", envMode);
@@ -3201,6 +3230,7 @@
                 (document.getElementById("sett-broker-disabled")?.checked ||
                     false) !==
                 (runtimeConfig.live_broker_disabled || false) ||
+                (_clearTradingPauseOnSave && runtimeConfig.trading_paused !== false) ||
                 document.getElementById("sett-auth-enabled").checked !==
                 (runtimeConfig.dashboard_auth_enabled || false) ||
                 parseInt(document.getElementById("sett-capital").value) !==
@@ -3570,6 +3600,7 @@
                 .then((r) => r.json())
                 .then((data) => {
                     runtimeConfig = data;
+                    _clearTradingPauseOnSave = false;
                     _savedStrategies = data.strategies || {
                         CORE: { enabled: true, ai_mode: "boost_only", symbols: ALL_DEFAULT_SYMBOLS },
                         TIMEFRAME: { enabled: true, ai_mode: "boost_only", symbols: ALL_DEFAULT_SYMBOLS },
@@ -3913,6 +3944,9 @@
                 live_broker_disabled:
                     document.getElementById("sett-broker-disabled")
                         ?.checked || false,
+                trading_paused: _clearTradingPauseOnSave
+                    ? false
+                    : runtimeConfig.trading_paused,
                 dashboard_auth_enabled:
                     document.getElementById("sett-auth-enabled").checked,
                 total_capital: parseFloat(
@@ -4018,11 +4052,22 @@
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify(updated),
             })
-                .then((r) => r.json())
+                .then(async (r) => {
+                    const res = await r.json();
+                    if (!r.ok || res.status !== "SUCCESS") {
+                        throw new Error(res.message || res.detail || `Settings save failed (HTTP ${r.status})`);
+                    }
+                    return res;
+                })
                 .then((res) => {
                     alert("Settings saved successfully!");
                     runtimeConfig = updated;
+                    _clearTradingPauseOnSave = false;
                     _savedStrategies = updated.strategies;
+                    updateSafetyZoneUI(
+                        document.getElementById("sett-shadow-mode").checked,
+                        document.getElementById("sett-broker-disabled")?.checked || false,
+                    );
                     checkDirty(); // recalculate dirty state (will clear banner)
                 })
                 .catch((err) => alert("Error saving settings: " + err));
