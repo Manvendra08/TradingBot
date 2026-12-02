@@ -61,3 +61,25 @@ def test_calculate_trade_lots_live_uses_symbol_override():
     }
     with patch("src.engine.capital_allocator.load_runtime_config", return_value=config):
         assert calculate_trade_lots("SENSEX", 100.0, side="BUY", is_paper=False) == 6
+
+
+@pytest.mark.parametrize("tranche_index, expected", [(0, 10), (1, 6), (2, 4)])
+def test_tfss_uses_configured_lots_as_tranche_base(tranche_index, expected):
+    config = {
+        "live_broker_disabled": False,
+        "live_shadow_mode": False,
+        "live_symbol_lots": {"NIFTY": 20},
+        "paper_symbol_lots": {"NIFTY": 20},
+        "paper_lots": 10,
+    }
+    with patch("src.engine.capital_allocator.load_runtime_config", return_value=config):
+        assert calculate_trade_lots(
+            "NIFTY",
+            20.0,
+            side="SELL",
+            is_paper=False,
+            setup_type="TFSS",
+            tranche_index=tranche_index,
+            option_type="PE",
+            strike=25700,
+        ) == expected

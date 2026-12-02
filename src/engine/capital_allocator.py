@@ -316,39 +316,60 @@ def calculate_trade_lots(
             if not ENABLE_TFSS_TRANCHE_SCALING:
                 log.info("%s: TFSS tranche scaling disabled — using 100%% base lot size %d", base, lots)
             else:
-                if tranche_index > 0:
+                # Settings Cockpit lot controls are authoritative for TFSS.  Preserve
+                # risk-based sizing only when no configured quantity exists (legacy
+                # or incomplete configs), then apply the configured tranche sequence.
+                configured_lots = None
+                if is_paper:
+                    if _broker_mode_enabled(config):
+                        configured_lots = (config.get("live_symbol_lots") or {}).get(base)
+                    else:
+                        configured_lots = (config.get("paper_symbol_lots") or {}).get(base)
+                        if configured_lots is None:
+                            configured_lots = config.get("paper_lots")
+                else:
+                    configured_lots = (config.get("live_symbol_lots") or {}).get(base)
+
+                if configured_lots is not None:
+                    base_lots = max(0, int(configured_lots))
+                    log.info("%s: TFSS using configured Settings Cockpit base size=%d lots", base, base_lots)
+                elif tranche_index > 0:
+                    # Legacy fallback for configs without a symbol override: anchor
+                    # later tranches to the already-open first tranche size.
                     from src.models.schema import get_read_conn
                     from datetime import datetime
                     from config.settings import IST
-                    
+
                     today_str = datetime.now(IST).strftime("%Y-%m-%d")
                     leg_group_id = f"{base}:{datetime.now(IST).strftime('%Y%m%d')}:TFSS"
                     table_name = "paper_trades" if is_paper else "live_trades"
-                    
                     with get_read_conn() as conn:
                         row = conn.execute(
-                            f"SELECT lots FROM {table_name} WHERE leg_group_id=? AND tranche_index=0 ORDER BY id ASC LIMIT 1", 
-                            (leg_group_id,)
+                            f"SELECT lots FROM {table_name} WHERE leg_group_id=? AND tranche_index=0 ORDER BY id ASC LIMIT 1",
+                            (leg_group_id,),
                         ).fetchone()
                         if not row:
                             row = conn.execute(
                                 f"SELECT lots FROM {table_name} WHERE symbol LIKE ? AND setup_type LIKE '%TFSS%' AND (opened_at >= ? OR opened_at >= ?) ORDER BY id ASC LIMIT 1",
-                                (f"{base}%", f"{today_str} 00:00:00", f"{today_str}T00:00:00")
+                                (f"{base}%", f"{today_str} 00:00:00", f"{today_str}T00:00:00"),
                             ).fetchone()
-                            
                         if row:
-                            tranche_0_lots = int(row["lots"])
-                            base_lots = tranche_0_lots / TRANCHE_SEQUENCE[0]
-                            log.debug("%s: tranche_index %d overriding base_lots to %.2f (from tranche 0 lots %d)", base, tranche_index, base_lots, tranche_0_lots)
-                
+                            base_lots = int(row["lots"]) / TRANCHE_SEQUENCE[0]
+                            log.debug(
+                                "%s: tranche_index %d anchored to first TFSS tranche base %.2f lots",
+                                base,
+                                tranche_index,
+                                base_lots,
+                            )
+
                 idx = min(max(0, tranche_index), len(TRANCHE_SEQUENCE) - 1)
                 scale = TRANCHE_SEQUENCE[idx]
-                lots = max(1, int(base_lots * scale + 0.5))
-                
+                lots = 0 if base_lots <= 0 else max(1, int(base_lots * scale + 0.5))
+
                 if lots == original_lots:
                     log.warning("%s: TFSS tranche index %d scale-down (%.0f%%) had no effect because lot count is %d", base, tranche_index, scale * 100, lots)
                 else:
-                    log.info("%s: TFSS tranche index %d — scaling lot size to %d (%.0f%%)", base, tranche_index, lots, scale * 100)
+                    log.info("%s: TFSS tranche index %d — scaling configured base to %d lots (%.0f%%)", base, tranche_index, lots, scale * 100)
         except Exception as exc:
             log.warning("%s: TFSS tranche lot scaling failed: %s", base, exc)
     elif pyramid_level == 2:
