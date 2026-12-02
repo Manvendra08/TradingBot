@@ -286,11 +286,15 @@ def get_eligible_symbols(symbols: list[str] | None = None, is_test: bool = False
     """
     if symbols is not None and is_test:
         return list(symbols)
-    from config.runtime_config import load_runtime_config
+    from config.runtime_config import get_symbol_execution_target, load_runtime_config
     cfg = load_runtime_config()
     paper_symbols = set(cfg.get("paper_enabled_symbols") or [])
     live_symbols = set(cfg.get("live_enabled_broker_symbols") or [])
-    configured_eligible = paper_symbols | live_symbols
+    target_symbols = {
+        s for s in WATCH_SYMBOLS
+        if get_symbol_execution_target(s, cfg) in ("both", "paper", "broker")
+    } if isinstance(cfg.get("symbol_execution_targets"), dict) and cfg.get("symbol_execution_targets") else set()
+    configured_eligible = paper_symbols | live_symbols | target_symbols
     if not configured_eligible:
         configured_eligible = set(WATCH_SYMBOLS)
 
@@ -1528,7 +1532,7 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
                 except Exception:
                     is_broker_trade_enabled = lambda: False
                 _live_entries_blocked = False
-                if is_broker_trade_enabled() and any(is_strategy_enabled_for_live(s) for s in active_strategies):
+                if is_broker_trade_enabled() and any(is_strategy_enabled_for_live(s, symbol) for s in active_strategies):
                     _edge_ok = True
                     _edge_reason = ""
                     try:
@@ -1553,14 +1557,14 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
                     # Pass multi-leg verdict for MULTILEG; single-leg for others
                     ai_verdict_for_runner = multileg_verdict if sid == "MULTILEG" else llm_verdict
 
-                    strat_paper_on = is_strategy_enabled_for_paper(sid)
-                    strat_live_on = is_strategy_enabled_for_live(sid)
+                    strat_paper_on = is_strategy_enabled_for_paper(sid, symbol)
+                    strat_live_on = is_strategy_enabled_for_live(sid, symbol)
 
                     # Paper execution: run full runner if paper is enabled, else monitor exits only
                     if strat_paper_on:
                         res = runner(symbol, scan_context, scan_digest_id, intel, ai_verdict=ai_verdict_for_runner)
                     else:
-                        log.info("%s: %s paper entries disabled (execution_mode=%s)", symbol, sid, get_strategy_execution_mode(sid))
+                        log.info("%s: %s paper entries disabled (execution_mode=%s)", symbol, sid, get_strategy_execution_mode(sid, symbol))
                         if sid in ("MULTILEG", "TFSS"):
                             try:
                                 res = runner(symbol, scan_context, scan_digest_id, intel, ai_verdict=None, exit_check=True)
@@ -1587,7 +1591,7 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
 
                     if live_or_shadow_enabled and not strat_live_on:
                         # Live disabled for this strategy: only monitor exits on already-open live books
-                        log.info("%s: %s live entries disabled (execution_mode=%s)", symbol, sid, get_strategy_execution_mode(sid))
+                        log.info("%s: %s live entries disabled (execution_mode=%s)", symbol, sid, get_strategy_execution_mode(sid, symbol))
                         if sid == "MULTILEG":
                             try:
                                 from src.engine.multileg_live_trading import run_multileg_live_strategy

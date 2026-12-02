@@ -1936,6 +1936,39 @@
                         </div>
                     </div>
                 </div>
+
+                <!-- Full-Width Card: Per-Symbol Strategy & Execution Target Matrix -->
+                <div class="card" id="symbol-routing-card" style="grid-column: 1 / -1;">
+                    <div class="card-title" style="display:flex; justify-content:space-between; align-items:center;">
+                        <div style="display:flex; align-items:center;">
+                            <span>🎯 Per-Symbol Strategy &amp; Execution Target</span>
+                            <span class="info-icon"
+                                data-tooltip="Choose active strategies and Execution Target (Paper Only, Broker/Shadow Only, Both, or Disabled) independently for each symbol.">i</span>
+                        </div>
+                        <span style="font-size:11px; color:var(--text-dim); font-weight:500;">Synced with Lot Controls &amp; Strategy Registry</span>
+                    </div>
+                    <p style="font-size:12px; color:var(--text-dim); margin-bottom:16px; line-height:1.4;">
+                        Configure which strategies run on each symbol and where orders route (e.g., <strong>BANKNIFTY</strong> → Multi-Leg + TFSS on <em>Broker Only</em>; <strong>NIFTY</strong> → Multi-Leg only on <em>Paper Only</em>).
+                    </p>
+                    <div style="overflow-x:auto;">
+                        <table style="width:100%; border-collapse:collapse; font-size:12px;">
+                            <thead>
+                                <tr style="border-bottom:1px solid var(--border); color:var(--text-dim); text-align:left; font-size:11px; text-transform:uppercase; letter-spacing:0.4px;">
+                                    <th style="padding:10px 12px;">Symbol</th>
+                                    <th style="padding:10px 12px; min-width:190px;">Execution Target</th>
+                                    <th style="padding:10px 12px; text-align:center;">Multi-Leg</th>
+                                    <th style="padding:10px 12px; text-align:center;">TFSS</th>
+                                    <th style="padding:10px 12px; text-align:center;">CORE</th>
+                                    <th style="padding:10px 12px; text-align:center;">Timeframe</th>
+                                    <th style="padding:10px 12px; text-align:center;">NG Parity</th>
+                                </tr>
+                            </thead>
+                            <tbody id="cockpit-routing-tbody">
+                                <!-- Dynamically populated by JS -->
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
             </div>
 
             <!-- Strategy Registry Tab (Tab 2: Hidden by default) -->
@@ -2955,7 +2988,7 @@
                     html += `
         <div class="symbol-lot-item" style="display:flex; justify-content:space-between; align-items:center; gap: 8px;">
           <div style="display:flex; align-items:center; gap:10px;">
-            <input type="checkbox" name="enable-${namePrefix}-${sym}" ${isChecked} style="width:16px; height:16px; cursor:pointer; accent-color:var(--accent);">
+            <input type="checkbox" name="enable-${namePrefix}-${sym}" ${isChecked} onchange="syncCockpitTargetFromLotCheckboxes('${sym}')" style="width:16px; height:16px; cursor:pointer; accent-color:var(--accent);">
             <label style="cursor:pointer;">${displayLabel}</label>
             ${badge}
           </div>
@@ -3034,7 +3067,7 @@
                 return `<div class="symbol-lot-item" style="justify-content:space-between">
                         <label style="font-weight:700">${sym}</label>
                         <label class="switch" style="margin-left:8px">
-                            <input type="checkbox" name="strat-${stratId}-sym-${sym}" ${checked ? 'checked' : ''} onchange="checkDirty()">
+                            <input type="checkbox" name="strat-${stratId}-sym-${sym}" ${checked ? 'checked' : ''} onchange="syncCockpitRoutingFromStrategies(); checkDirty()">
                             <span class="slider"></span>
                         </label>
                     </div>`;
@@ -3054,7 +3087,156 @@
             const enabled = document.getElementById(`strat-${stratId}-enabled`)?.checked;
             const body = document.getElementById(`strat-${stratId}-body`);
             if (body) body.classList.toggle("dormant", !enabled);
+            syncCockpitRoutingFromStrategies();
             checkDirty();
+        }
+
+        const ROUTING_SYMBOLS = ["NIFTY", "BANKNIFTY", "SENSEX", "FINNIFTY", "NATURALGAS", "CRUDEOIL", "STOCKFUT"];
+        const COCKPIT_STRATEGIES = ["MULTILEG", "TFSS", "CORE", "TIMEFRAME", "NG_PARITY"];
+        let _savedSymbolTargets = {};
+
+        function deriveSymbolTarget(sym, cfg) {
+            const explicit = (cfg && cfg.symbol_execution_targets) || {};
+            if (explicit[sym]) return explicit[sym];
+            if (sym === "STOCKFUT") {
+                const liveOn = Boolean(cfg?.stockfut_live_enabled) || (cfg?.live_enabled_broker_symbols || []).includes("STOCKFUT");
+                const paperOn = cfg?.stockfut_paper_enabled !== false;
+                if (liveOn && paperOn) return "both";
+                if (liveOn) return "broker";
+                if (paperOn) return "paper";
+                return "off";
+            }
+            const liveList = cfg?.live_enabled_broker_symbols || [];
+            const paperList = cfg?.paper_enabled_symbols || [];
+            const inLive = liveList.includes(sym);
+            const inPaper = paperList.includes(sym);
+            if (inLive && inPaper) return "both";
+            if (inLive) return "broker";
+            if (inPaper) return "paper";
+            return "off";
+        }
+
+        function isStrategyApplicableToSymbol(sid, sym) {
+            if (sym === "STOCKFUT") return false;
+            if (sid === "TFSS" && (sym === "NATURALGAS" || sym === "CRUDEOIL")) return false;
+            if (sid === "NG_PARITY" && sym !== "NATURALGAS") return false;
+            return true;
+        }
+
+        function renderCockpitRoutingTable(cfg, strategies) {
+            const tbody = document.getElementById("cockpit-routing-tbody");
+            if (!tbody) return;
+            tbody.innerHTML = ROUTING_SYMBOLS.map(sym => {
+                const target = deriveSymbolTarget(sym, cfg);
+                const label = sym === "STOCKFUT" ? "STOCK FUTURES" : sym;
+                const stratCells = COCKPIT_STRATEGIES.map(sid => {
+                    if (!isStrategyApplicableToSymbol(sid, sym)) {
+                        return `<td style="padding:10px 12px; text-align:center; color:var(--text-dim);">—</td>`;
+                    }
+                    const sConf = (strategies && strategies[sid]) || {};
+                    const masterOn = sConf.enabled !== false;
+                    const symMap = sConf.symbols || (sid === "TFSS" ? TFSS_DEFAULT_SYMBOLS : {});
+                    const symOn = symMap.hasOwnProperty(sym) ? Boolean(symMap[sym]) : true;
+                    const checked = masterOn && symOn;
+                    return `<td style="padding:10px 12px; text-align:center;">
+                        <input type="checkbox" id="cockpit-strat-${sym}-${sid}" ${checked ? "checked" : ""}
+                            onchange="onCockpitStrategyToggle('${sym}', '${sid}')"
+                            style="width:16px; height:16px; cursor:pointer; accent-color:var(--accent);">
+                    </td>`;
+                }).join("");
+                return `<tr style="border-bottom:1px solid var(--border);">
+                    <td style="padding:10px 12px; font-weight:700;">${label}</td>
+                    <td style="padding:8px 12px;">
+                        <select id="cockpit-exec-target-${sym}" onchange="onCockpitTargetChange('${sym}')" style="padding:6px 10px; font-size:12px;">
+                            <option value="both" ${target === "both" ? "selected" : ""}>Both (Paper &amp; Broker)</option>
+                            <option value="paper" ${target === "paper" ? "selected" : ""}>Paper Only</option>
+                            <option value="broker" ${target === "broker" ? "selected" : ""}>Broker / Shadow Only</option>
+                            <option value="off" ${target === "off" ? "selected" : ""}>Disabled</option>
+                        </select>
+                    </td>
+                    ${stratCells}
+                </tr>`;
+            }).join("");
+        }
+
+        function onCockpitTargetChange(sym) {
+            const target = document.getElementById(`cockpit-exec-target-${sym}`)?.value || "both";
+            const liveCb = document.querySelector(`input[name="enable-lot-${sym}"]`);
+            const paperCb = document.querySelector(`input[name="enable-paper-lot-${sym}"]`);
+            if (liveCb) liveCb.checked = (target === "both" || target === "broker");
+            if (paperCb) paperCb.checked = (target === "both" || target === "paper");
+            checkDirty();
+        }
+
+        function syncCockpitTargetFromLotCheckboxes(sym) {
+            const liveCb = document.querySelector(`input[name="enable-lot-${sym}"]`);
+            const paperCb = document.querySelector(`input[name="enable-paper-lot-${sym}"]`);
+            const sel = document.getElementById(`cockpit-exec-target-${sym}`);
+            if (!sel || !liveCb || !paperCb) return;
+            if (liveCb.checked && paperCb.checked) sel.value = "both";
+            else if (liveCb.checked) sel.value = "broker";
+            else if (paperCb.checked) sel.value = "paper";
+            else sel.value = "off";
+            checkDirty();
+        }
+
+        function onCockpitStrategyToggle(sym, sid) {
+            const checked = Boolean(document.getElementById(`cockpit-strat-${sym}-${sid}`)?.checked);
+            const symCb = document.querySelector(`input[name="strat-${sid}-sym-${sym}"]`);
+            if (symCb) {
+                symCb.checked = checked;
+            } else if (sid === "NG_PARITY") {
+                const masterCb = document.getElementById(`strat-${sid}-enabled`);
+                if (masterCb) {
+                    masterCb.checked = checked;
+                    const body = document.getElementById(`strat-${sid}-body`);
+                    if (body) body.classList.toggle("dormant", !checked);
+                }
+                const ngCb = document.getElementById("sett-enable-ng-parity");
+                if (ngCb) ngCb.checked = checked;
+            }
+            if (checked) {
+                const masterCb = document.getElementById(`strat-${sid}-enabled`);
+                if (masterCb && !masterCb.checked) {
+                    masterCb.checked = true;
+                    const body = document.getElementById(`strat-${sid}-body`);
+                    if (body) body.classList.remove("dormant");
+                }
+                const execEl = document.getElementById(`strat-${sid}-execution-mode`);
+                const symTarget = document.getElementById(`cockpit-exec-target-${sym}`)?.value || "both";
+                if (execEl && execEl.value !== "both" && symTarget !== "off" && execEl.value !== symTarget) {
+                    execEl.value = "both";
+                }
+            }
+            checkDirty();
+        }
+
+        function syncCockpitRoutingFromStrategies() {
+            ROUTING_SYMBOLS.forEach(sym => {
+                COCKPIT_STRATEGIES.forEach(sid => {
+                    if (!isStrategyApplicableToSymbol(sid, sym)) return;
+                    const cb = document.getElementById(`cockpit-strat-${sym}-${sid}`);
+                    if (!cb) return;
+                    const masterOn = document.getElementById(`strat-${sid}-enabled`)?.checked ?? true;
+                    const symCb = document.querySelector(`input[name="strat-${sid}-sym-${sym}"]`);
+                    const symOn = symCb ? symCb.checked : true;
+                    cb.checked = masterOn && symOn;
+                });
+            });
+        }
+
+        function collectSymbolExecutionTargets() {
+            const out = {};
+            ROUTING_SYMBOLS.forEach(sym => {
+                const val = document.getElementById(`cockpit-exec-target-${sym}`)?.value;
+                if (val) out[sym] = val;
+            });
+            return out;
+        }
+
+        function isSymbolRoutingDirty() {
+            const current = collectSymbolExecutionTargets();
+            return JSON.stringify(current) !== JSON.stringify(_savedSymbolTargets || {});
         }
 
         function toggleTFSSParams() {
@@ -3300,6 +3482,7 @@
                 isPaperLotsDirty() ||
                 isSymbolsDirty() ||
                 isPaperSymbolsDirty() ||
+                isSymbolRoutingDirty() ||
                 parseInt(
                     document.getElementById("sett-paper-lots-global")
                         ?.value || "0",
@@ -3887,10 +4070,13 @@
                         data.live_broker_disabled || false,
                     );
 
+                    renderCockpitRoutingTable(data, _savedStrategies);
+
                     // Snapshot current DOM state as the clean baseline
                     // Ensures isStrategyDirty() compares against what's actually rendered,
                     // not a stale fallback with empty symbols.
                     _savedStrategies = collectStrategySettings();
+                    _savedSymbolTargets = collectSymbolExecutionTargets();
 
                     // Reset dirty state indicators
                     const unsavedBanner =
@@ -3978,6 +4164,7 @@
                 ),
                 live_enabled_broker_symbols: enabledSymbols,
                 paper_enabled_symbols: paperEnabledSymbols,
+                symbol_execution_targets: collectSymbolExecutionTargets(),
                 stockfut_live_enabled: (document.getElementById("strat-STOCKFUT-enabled")?.checked ?? true) && (document.getElementById("strat-STOCKFUT-execution-mode")?.value || "both") !== "paper" && enabledSymbols.includes("STOCKFUT"),
                 stockfut_paper_enabled: (document.getElementById("strat-STOCKFUT-enabled")?.checked ?? true) && (document.getElementById("strat-STOCKFUT-execution-mode")?.value || "both") !== "broker" && paperEnabledSymbols.includes("STOCKFUT"),
                 live_ai_decision_mode: document.getElementById(
@@ -4064,6 +4251,7 @@
                     runtimeConfig = updated;
                     _clearTradingPauseOnSave = false;
                     _savedStrategies = updated.strategies;
+                    _savedSymbolTargets = updated.symbol_execution_targets;
                     updateSafetyZoneUI(
                         document.getElementById("sett-shadow-mode").checked,
                         document.getElementById("sett-broker-disabled")?.checked || false,

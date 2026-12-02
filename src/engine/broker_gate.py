@@ -133,13 +133,17 @@ def authorize_broker_execution(
     # they only close existing exposure, so they must stay executable even for
     # a symbol that was removed from the monitor list while a trade was open.
     # Kill switches (shadow mode, broker disabled) still block ALL operations.
-    if operation != "EXIT" and symbol not in enabled_symbols:
+    from config.runtime_config import get_symbol_execution_target
+    if operation != "EXIT" and (
+        symbol not in enabled_symbols
+        or get_symbol_execution_target(symbol, config) not in ("both", "broker")
+    ):
         return ExecutionAuthorization(
             is_authorized=False,
             is_shadow=False,
             symbol=symbol,
             operation=operation,
-            reason=f"Symbol {symbol} not in live_enabled_broker_symbols",
+            reason=f"Symbol {symbol} not enabled for broker/shadow execution",
             config_snapshot=config
         )
 

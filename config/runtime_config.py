@@ -24,6 +24,9 @@ TRADE_CONTROL_SYMBOLS = [
 ]
 
 
+VALID_SYMBOL_EXECUTION_TARGETS = ("both", "paper", "broker", "off")
+
+
 def default_symbol_lots(default_lot: int = 1) -> dict[str, int]:
     return {sym: (2 if sym == "STOCKFUT" else default_lot) for sym in TRADE_CONTROL_SYMBOLS}
 
@@ -62,6 +65,7 @@ def get_fail_closed_defaults(default_freq: int = 15) -> dict:
         "paper_lots": 10,
         "live_enabled_broker_symbols": [],  # BLOCK ALL SYMBOLS
         "paper_enabled_symbols": [],  # BLOCK ALL SYMBOLS
+        "symbol_execution_targets": {},
         "oi_spike_threshold_pct": 10.0,
         "price_spike_threshold_pct": 2.0,
         "dashboard_auth_enabled": True,
@@ -122,6 +126,13 @@ def validate_config_dict(config: dict) -> None:
     for list_key in ("live_enabled_broker_symbols", "paper_enabled_symbols"):
         if list_key in config and not isinstance(config[list_key], (list, tuple)):
             raise TypeError(f"Config field '{list_key}' must be a list, got {type(config[list_key]).__name__}")
+    if "symbol_execution_targets" in config:
+        targets = config["symbol_execution_targets"]
+        if not isinstance(targets, dict):
+            raise TypeError(f"Config field 'symbol_execution_targets' must be a dict, got {type(targets).__name__}")
+        for sym, mode in targets.items():
+            if str(mode).lower().strip() not in VALID_SYMBOL_EXECUTION_TARGETS:
+                raise ValueError(f"Invalid symbol_execution_targets[{sym!r}]: {mode!r}")
 
 
 def load_runtime_config() -> dict:
@@ -144,6 +155,7 @@ def load_runtime_config() -> dict:
         "paper_lots": 10,  # Global fallback when paper_symbol_lots has no entry
         "live_enabled_broker_symbols": ["NIFTY", "BANKNIFTY", "NATURALGAS", "CRUDEOIL"],
         "paper_enabled_symbols": ["NIFTY", "BANKNIFTY", "NATURALGAS", "CRUDEOIL"],
+        "symbol_execution_targets": {},
         "oi_spike_threshold_pct": 10.0,
         "price_spike_threshold_pct": 2.0,
         "dashboard_auth_enabled": True,
@@ -324,6 +336,35 @@ def is_broker_trade_enabled() -> bool:
     return True
 
 
+def get_symbol_execution_target(symbol: str, config: dict | None = None) -> str:
+    """Return execution target for a symbol: 'both', 'paper', 'broker', or 'off'."""
+    cfg = config if isinstance(config, dict) else load_runtime_config()
+    base = str(symbol or "").upper().strip().split()[0]
+    targets = cfg.get("symbol_execution_targets")
+    if isinstance(targets, dict) and base in targets:
+        mode = str(targets[base] or "both").lower().strip()
+        if mode in ("broker", "shadow", "live", "broker_shadow"):
+            return "broker"
+        if mode in ("paper", "off", "both"):
+            return mode
+        return "both"
+
+    # Backward-compatible derivation from live_enabled_broker_symbols & paper_enabled_symbols
+    has_live_list = "live_enabled_broker_symbols" in cfg
+    has_paper_list = "paper_enabled_symbols" in cfg
+    if not has_live_list and not has_paper_list:
+        return "both"
+    in_live = base in set(cfg.get("live_enabled_broker_symbols") or [])
+    in_paper = base in set(cfg.get("paper_enabled_symbols") or [])
+    if in_live and in_paper:
+        return "both"
+    if in_live:
+        return "broker"
+    if in_paper:
+        return "paper"
+    return "off"
+
+
 def is_stockfut_live_enabled() -> bool:
     """Check whether stock futures live broker execution is enabled."""
     cfg = load_runtime_config()
@@ -334,6 +375,8 @@ def is_stockfut_live_enabled() -> bool:
         return False
     exec_mode = str(strat_sf.get("execution_mode") or "both").lower().strip()
     if exec_mode == "paper":
+        return False
+    if get_symbol_execution_target("STOCKFUT", cfg) not in ("both", "broker"):
         return False
     if "STOCKFUT" in cfg.get("live_enabled_broker_symbols", []):
         return True
@@ -348,6 +391,8 @@ def is_stockfut_paper_enabled() -> bool:
         return False
     exec_mode = str(strat_sf.get("execution_mode") or "both").lower().strip()
     if exec_mode in ("broker", "shadow", "live", "broker_shadow"):
+        return False
+    if get_symbol_execution_target("STOCKFUT", cfg) not in ("both", "paper"):
         return False
     if "STOCKFUT" in cfg.get("paper_enabled_symbols", []):
         return True

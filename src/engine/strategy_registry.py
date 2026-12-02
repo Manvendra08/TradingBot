@@ -10,7 +10,7 @@ from typing import Callable, Optional
 import logging
 from datetime import datetime
 import pytz
-from config.runtime_config import load_runtime_config
+from config.runtime_config import get_symbol_execution_target, load_runtime_config
 
 log = logging.getLogger(__name__)
 
@@ -24,38 +24,73 @@ DEFAULT_STRATEGIES = {
     "STOCKFUT": { "enabled": True, "execution_mode": "both", "ai_mode": "advisory", "symbols": {} },
 }
 
-def get_strategy_execution_mode(sid: str) -> str:
-    """Returns the execution mode for the strategy: 'both', 'paper', or 'broker'."""
-    config = load_runtime_config()
-    strategies = config.get("strategies", DEFAULT_STRATEGIES)
-    strat_conf = strategies.get(sid, {})
-    mode = str(strat_conf.get("execution_mode", "both")).lower().strip()
+def _normalize_exec_mode(raw: object) -> str:
+    mode = str(raw or "both").lower().strip()
     if mode in ("broker", "shadow", "live", "broker_shadow"):
         return "broker"
-    elif mode == "paper":
-        return "paper"
+    if mode in ("paper", "off"):
+        return mode
     return "both"
 
 
-def is_strategy_enabled_for_paper(sid: str) -> bool:
-    """Check if strategy is configured to run in Paper mode."""
+def _symbol_enabled_for_strategy(strat_conf: dict, sid: str, symbol: str) -> bool:
+    sym_map = strat_conf.get("symbols") or {}
+    if symbol in sym_map:
+        return bool(sym_map[symbol])
+    if sid == "TFSS" and symbol in ("NATURALGAS", "CRUDEOIL"):
+        return False
+    return True
+
+
+def get_strategy_execution_mode(sid: str, symbol: str | None = None) -> str:
+    """Returns effective execution mode ('both', 'paper', 'broker', or 'off') for a strategy (and optional symbol)."""
+    config = load_runtime_config()
+    strategies = config.get("strategies", DEFAULT_STRATEGIES)
+    strat_conf = strategies.get(sid, {})
+    strat_mode = _normalize_exec_mode(strat_conf.get("execution_mode", "both"))
+    if not symbol:
+        return strat_mode
+    sym = str(symbol).upper().strip().split()[0]
+    sym_exec_map = strat_conf.get("symbol_execution_modes") or {}
+    if isinstance(sym_exec_map, dict) and sym in sym_exec_map:
+        strat_mode = _normalize_exec_mode(sym_exec_map[sym])
+    sym_target = get_symbol_execution_target(sym, config)
+    if strat_mode == "off" or sym_target == "off":
+        return "off"
+    if strat_mode == "both":
+        return sym_target
+    if sym_target == "both":
+        return strat_mode
+    return strat_mode if strat_mode == sym_target else "off"
+
+
+def is_strategy_enabled_for_paper(sid: str, symbol: str | None = None) -> bool:
+    """Check if strategy is configured to run in Paper mode (globally or for a specific symbol)."""
     config = load_runtime_config()
     strategies = config.get("strategies", DEFAULT_STRATEGIES)
     strat_conf = strategies.get(sid, {})
     if not strat_conf.get("enabled", True):
         return False
-    mode = get_strategy_execution_mode(sid)
+    if symbol:
+        sym = str(symbol).upper().strip().split()[0]
+        if not _symbol_enabled_for_strategy(strat_conf, sid, sym):
+            return False
+    mode = get_strategy_execution_mode(sid, symbol=symbol)
     return mode in ("both", "paper")
 
 
-def is_strategy_enabled_for_live(sid: str) -> bool:
-    """Check if strategy is configured to run in Broker/Shadow mode."""
+def is_strategy_enabled_for_live(sid: str, symbol: str | None = None) -> bool:
+    """Check if strategy is configured to run in Broker/Shadow mode (globally or for a specific symbol)."""
     config = load_runtime_config()
     strategies = config.get("strategies", DEFAULT_STRATEGIES)
     strat_conf = strategies.get(sid, {})
     if not strat_conf.get("enabled", True):
         return False
-    mode = get_strategy_execution_mode(sid)
+    if symbol:
+        sym = str(symbol).upper().strip().split()[0]
+        if not _symbol_enabled_for_strategy(strat_conf, sid, sym):
+            return False
+    mode = get_strategy_execution_mode(sid, symbol=symbol)
     return mode in ("both", "broker")
 
 
@@ -64,17 +99,19 @@ def active_strategies_for(symbol: str, target: Optional[str] = None) -> list[str
     Returns active strategy IDs for a symbol based on runtime config and symbol regimes.
     If target is 'paper', only returns strategies enabled for Paper mode.
     If target in ('broker', 'shadow', 'live'), only returns strategies enabled for Broker/Shadow mode.
-    If target is None, returns all enabled strategies for the symbol.
+    If target is None, returns all enabled strategies for the symbol (unless symbol execution target is 'off').
     """
     symbol = str(symbol).upper().strip().split()[0]
     config = load_runtime_config()
+    if get_symbol_execution_target(symbol, config) == "off":
+        return []
     strategies = config.get("strategies", DEFAULT_STRATEGIES)
 
     def _matches_target(sid: str) -> bool:
         if target == "paper":
-            return is_strategy_enabled_for_paper(sid)
+            return is_strategy_enabled_for_paper(sid, symbol=symbol)
         elif target in ("broker", "shadow", "live"):
-            return is_strategy_enabled_for_live(sid)
+            return is_strategy_enabled_for_live(sid, symbol=symbol)
         return True
 
     if symbol == "NATURALGAS":
@@ -95,15 +132,16 @@ def active_strategies_for(symbol: str, target: Optional[str] = None) -> list[str
         elif regime == "MOMENTUM":
             active_ng.append("NG_MOMENTUM")
 
-        if strategies.get("TIMEFRAME", {}).get("enabled", False):
+        timef_conf = strategies.get("TIMEFRAME", {})
+        if timef_conf.get("enabled", False) and _symbol_enabled_for_strategy(timef_conf, "TIMEFRAME", symbol):
             active_ng.append("TIMEFRAME")
 
         multileg_conf = strategies.get("MULTILEG", {})
-        if multileg_conf.get("enabled", False) and multileg_conf.get("symbols", {}).get(symbol, True):
+        if multileg_conf.get("enabled", False) and _symbol_enabled_for_strategy(multileg_conf, "MULTILEG", symbol):
             active_ng.append("MULTILEG")
 
         core_conf = strategies.get("CORE", {})
-        if core_conf.get("enabled", False) and core_conf.get("symbols", {}).get(symbol, True):
+        if core_conf.get("enabled", False) and _symbol_enabled_for_strategy(core_conf, "CORE", symbol):
             if "CORE" not in active_ng and not active_ng:
                 active_ng.append("CORE")
 
@@ -121,9 +159,7 @@ def active_strategies_for(symbol: str, target: Optional[str] = None) -> list[str
         if not _matches_target(sid):
             continue
 
-        sym_map = strat_conf.get("symbols", {})
-        # Symbol is active if not explicitly set to False
-        if sym_map.get(symbol, True):
+        if _symbol_enabled_for_strategy(strat_conf, sid, symbol):
             active.append(sid)
 
     return active
