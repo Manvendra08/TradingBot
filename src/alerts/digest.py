@@ -739,6 +739,40 @@ def _format_paper_trade_status(status: dict | None) -> str:
     return _format_trade_status(status, is_live=False)
 
 
+_LIVE_ENTERED_ACTIONS = frozenset({
+    "ENTERED_LIVE",
+    "ENTERED_SHADOW",
+    "ENTERED",
+    "OPENED",
+    "EXECUTED",
+    "ENTERED_TFSS_LIVE",
+})
+_LIVE_REJECTED_ACTIONS = frozenset({
+    "ENTRY_FAILED",
+    "REJECTED",
+    "PARTIAL_FILL_ROLLBACK",
+})
+
+
+def resolve_entry_status_badge(header: dict, multileg: dict | None = None) -> str:
+    """Return the Telegram entry status badge; LIVE ENTERED only when a live/shadow book opened."""
+    _is_live = False
+    try:
+        from config.runtime_config import is_broker_trade_enabled
+        _is_live = is_broker_trade_enabled()
+    except Exception:
+        pass
+    live_res = (header or {}).get("live_res") or (
+        multileg.get("live_res") if isinstance(multileg, dict) else None
+    )
+    live_action = str(live_res.get("action") or "").upper() if isinstance(live_res, dict) else ""
+    if live_action in _LIVE_ENTERED_ACTIONS:
+        return "🟢 *LIVE ENTERED*"
+    if _is_live and (live_action in _LIVE_REJECTED_ACTIONS or live_action.startswith("BLOCKED")):
+        return "⚠️ *LIVE REJECTED (PAPER ONLY)*"
+    return "🟢 *PAPER ENTERED*"
+
+
 def build_tfss_timeframe_digest(payload: dict, digest_id: str = None) -> tuple[str, str]:
     """Renders the Multi-Leg Options decision pipeline digest.
 
@@ -830,17 +864,7 @@ def build_tfss_timeframe_digest(payload: dict, digest_id: str = None) -> tuple[s
     if is_paused:
         trade_status_str = "⏸️ *PAUSED*"
     elif is_entered:
-        _is_live = False
-        try:
-            from config.runtime_config import is_broker_trade_enabled
-            _is_live = is_broker_trade_enabled()
-        except Exception:
-            pass
-        live_res = header.get("live_res") or (multileg.get("live_res") if multileg else None)
-        if _is_live and live_res and live_res.get("action") in ("ENTRY_FAILED", "REJECTED", "PARTIAL_FILL_ROLLBACK"):
-            trade_status_str = "⚠️ *LIVE REJECTED (PAPER ONLY)*"
-        else:
-            trade_status_str = "🟢 *LIVE ENTERED*" if _is_live else "🟢 *PAPER ENTERED*"
+        trade_status_str = resolve_entry_status_badge(header, multileg)
     elif is_closed_cycle:
         trade_status_str = "🔴 *EXITED*"
     elif is_holding:

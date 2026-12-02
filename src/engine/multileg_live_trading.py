@@ -1333,6 +1333,21 @@ def _attempt_new_live_entry(
             "reason": f"Max open books cap reached ({len(open_books)} >= {MAX_OPEN_BOOKS_PER_SYMBOL})",
         }
 
+    # Cross-book net-delta cap per symbol (max 0.60 net delta across all open books)
+    if open_books:
+        total_open_net_delta = sum(abs(float(b.get("net_delta") or 0.0)) for b in open_books)
+        if total_open_net_delta >= 0.60:
+            log.warning(
+                "[multileg-live] %s: cross-book net delta cap reached (%.2f >= 0.60) — new entries prohibited",
+                symbol,
+                total_open_net_delta,
+            )
+            return {
+                "action": "BLOCKED_DELTA_CAP",
+                "decision_stage": "CROSS_BOOK_DELTA_CAP",
+                "reason": f"Cross-book net delta cap reached ({total_open_net_delta:.2f} >= 0.60)",
+            }
+
     from config.multileg_strategies import (
         MAX_BOOK_MARGIN,
         MAX_SYMBOL_MARGIN,
@@ -1576,6 +1591,23 @@ def _attempt_new_live_entry(
             leg.setdefault("ratio", 1)
             leg.setdefault("lots", 1)
 
+    market_regime_str = str(
+        (scan_context or {}).get("market_regime")
+        or (scan_context or {}).get("regime")
+        or ""
+    ).upper().strip()
+    engine_verdict_str = str(
+        (intel or {}).get("verdict_label")
+        or (intel or {}).get("verdict")
+        or (scan_context or {}).get("verdict_label")
+        or (scan_context or {}).get("verdict")
+        or ""
+    )
+    proposal_action = getattr(verdict, "action", "") or (
+        "GO_LONG" if "BULL" in strategy_type else "GO_SHORT" if "BEAR" in strategy_type else "NEUTRAL"
+    )
+    fallback_used = False
+
     if validate_legs is not None:
         underlying = float((scan_context or {}).get("underlying") or 0.0)
         option_rows = list((scan_context or {}).get("option_rows") or [])
@@ -1584,15 +1616,42 @@ def _attempt_new_live_entry(
             strategy_type, legs, option_rows, underlying, symbol
         )
         if not is_valid:
-            log.info(
-                "[multileg-live] %s: legs validation failed — %s",
-                symbol,
-                validation_msg,
+            from src.engine.multileg_paper_trading import (
+                _NEUTRAL_STRUCTURES,
+                _try_directional_spread_fallback,
             )
-            return {
-                "action": "REJECTED",
-                "reason": f"Legs validation: {validation_msg}",
-            }
+            if (
+                str(strategy_type).upper() in _NEUTRAL_STRUCTURES
+                and market_regime_str in ("TRENDING_UP", "TRENDING_DOWN")
+                and "insurance drag" in str(validation_msg).lower()
+            ):
+                fb = _try_directional_spread_fallback(
+                    symbol=symbol,
+                    scan_context=scan_context,
+                    engine_verdict_str=engine_verdict_str,
+                    market_regime_str=market_regime_str,
+                    dashboard_lots=dashboard_lots,
+                    max_book_margin=MAX_BOOK_MARGIN,
+                    max_net_delta=MAX_NET_DELTA,
+                    validate_legs_fn=validate_legs,
+                )
+                if fb is not None:
+                    strategy_type, proposal_action, legs = fb
+                    fallback_used = True
+                    log.info(
+                        "[multileg-live] %s: regime fallback switched neutral proposal to %s (%s)",
+                        symbol, strategy_type, market_regime_str,
+                    )
+            if not fallback_used:
+                log.info(
+                    "[multileg-live] %s: legs validation failed — %s",
+                    symbol,
+                    validation_msg,
+                )
+                return {
+                    "action": "REJECTED",
+                    "reason": f"Legs validation: {validation_msg}",
+                }
 
     # ── Strict Multi-Leg Proposal Validation (validate_multileg_trade) ─
     try:
@@ -1600,24 +1659,10 @@ def _attempt_new_live_entry(
         from src.engine.multileg_validator import validate_multileg_trade
         raw_proposal = {
             "strategy": strategy_type,
-            "action": getattr(verdict, "action", "") or (
-                "GO_LONG" if "BULL" in strategy_type else "GO_SHORT" if "BEAR" in strategy_type else "NEUTRAL"
-            ),
+            "action": proposal_action,
             "legs": legs,
         }
         proposal = parse_llm_execution(raw_proposal, underlying=underlying)
-        engine_verdict_str = str(
-            (intel or {}).get("verdict_label")
-            or (intel or {}).get("verdict")
-            or (scan_context or {}).get("verdict_label")
-            or (scan_context or {}).get("verdict")
-            or ""
-        )
-        market_regime_str = str(
-            (scan_context or {}).get("market_regime")
-            or (scan_context or {}).get("regime")
-            or ""
-        )
         val_res = validate_multileg_trade(
             proposal=proposal,
             engine_verdict=engine_verdict_str,
@@ -1627,6 +1672,34 @@ def _attempt_new_live_entry(
             symbol=symbol,
             market_regime=market_regime_str,
         )
+        if not val_res.is_valid and not fallback_used:
+            from src.engine.multileg_paper_trading import (
+                _NEUTRAL_STRUCTURES,
+                _try_directional_spread_fallback,
+            )
+            if (
+                str(strategy_type).upper() in _NEUTRAL_STRUCTURES
+                and market_regime_str in ("TRENDING_UP", "TRENDING_DOWN")
+                and "regime conflict" in str(val_res.rejection_reason).lower()
+            ):
+                fb = _try_directional_spread_fallback(
+                    symbol=symbol,
+                    scan_context=scan_context,
+                    engine_verdict_str=engine_verdict_str,
+                    market_regime_str=market_regime_str,
+                    dashboard_lots=dashboard_lots,
+                    max_book_margin=MAX_BOOK_MARGIN,
+                    max_net_delta=MAX_NET_DELTA,
+                    validate_legs_fn=validate_legs,
+                )
+                if fb is not None:
+                    strategy_type, proposal_action, legs = fb
+                    fallback_used = True
+                    val_res.is_valid = True
+                    log.info(
+                        "[multileg-live] %s: regime fallback switched neutral proposal to %s (%s)",
+                        symbol, strategy_type, market_regime_str,
+                    )
         if not val_res.is_valid:
             log.info("[multileg-live] %s: validate_multileg_trade rejected entry: %s", symbol, val_res.rejection_reason)
             return {

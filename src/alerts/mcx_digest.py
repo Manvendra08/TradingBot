@@ -102,13 +102,8 @@ def build_mcx_timeframe_digest(payload: dict, digest_id: str = None) -> tuple[st
     if is_paused:
         trade_status_str = "⏸️ *PAUSED*"
     elif is_entered:
-        _is_live = False
-        try:
-            from config.runtime_config import is_broker_trade_enabled
-            _is_live = is_broker_trade_enabled()
-        except Exception:
-            pass
-        trade_status_str = "🟢 *LIVE ENTERED*" if _is_live else "🟢 *PAPER ENTERED*"
+        from src.alerts.digest import resolve_entry_status_badge
+        trade_status_str = resolve_entry_status_badge(header, multileg)
     elif is_closed_cycle:
         trade_status_str = "🔴 *EXITED*"
     elif is_holding:

@@ -1658,7 +1658,9 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
                                 from src.engine.multileg_live_trading import run_multileg_live_strategy
                                 ml_live_res = run_multileg_live_strategy(symbol, scan_context, scan_digest_id, intel, ai_verdict=ai_verdict_for_runner)
                                 if isinstance(intel, dict) and ml_live_res:
-                                    intel["live_res"] = ml_live_res
+                                    prev_act = str((intel.get("live_res") or {}).get("action") or "").upper()
+                                    if prev_act not in ("ENTERED_LIVE", "ENTERED_SHADOW", "ENTERED", "OPENED", "EXECUTED", "ENTERED_TFSS_LIVE"):
+                                        intel["live_res"] = ml_live_res
                             except Exception as le:
                                 log.exception("%s: live/shadow multileg strategy execution failed", symbol)
             except Exception:
