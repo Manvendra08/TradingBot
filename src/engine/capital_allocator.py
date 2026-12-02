@@ -143,12 +143,14 @@ def _calculate_live_lots(
     sl_premium: float | None = None,
     sl_distance: float | None = None,
 ) -> int:
-    """Live/broker lot sizing: per-symbol override or risk-based auto-calc capped by capital/margin."""
+    """Live/broker lot sizing: per-symbol Setting Cockpit override, else risk-based auto-calc."""
     base = _base_symbol(symbol)
 
-    # A15 FIX: Symbol override is stored but clamped by margin and risk caps downstream
     symbol_lots = config.get("live_symbol_lots") or {}
-    requested_lots = int(symbol_lots[base]) if base in symbol_lots else None
+    if base in symbol_lots and symbol_lots[base] is not None:
+        lots = max(0, int(symbol_lots[base]))
+        log.info("%s: using configured live_symbol_lots = %d lots", base, lots)
+        return lots
 
     if not config.get("live_capital_per_trade_inr"):
         log.warning("%s: live_capital_per_trade_inr not set in runtime config, defaulting to ₹50,000", base)
@@ -227,15 +229,6 @@ def _calculate_live_lots(
         )
     else:
         calculated = calculated_margin_lots
-
-    # A15 FIX: If requested override exists, clamp by calculated allowance
-    if requested_lots is not None:
-        if calculated <= 0:
-            log.warning("%s: symbol override %d lots BLOCKED by margin/risk allowance (%d)", base, requested_lots, calculated)
-            return 0
-        lots = min(requested_lots, calculated, max_auto_lots)
-        log.info("%s: symbol override %d lots clamped to %d by risk/margin allowance", base, requested_lots, lots)
-        return max(0, lots)
 
     # A15 FIX: Return 0 when calculated is 0 (do not force 1 lot on capital/risk breach)
     if calculated <= 0:
