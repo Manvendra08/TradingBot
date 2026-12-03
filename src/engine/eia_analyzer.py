@@ -280,14 +280,23 @@ TASK:
             f"{deterministic_summary}"
         )
 
-        # 7. Persist calibrated weekly stance into eia_consensus table (DST & holiday-aware)
+        # 7. Persist calibrated weekly stance into eia_consensus table (Thu-Fri normal or major-shift carryover)
         from src.engine.time_guards import get_eia_schedule
+        from src.engine.ng_macro_context import compute_eia_validity_window
         eia_sched = get_eia_schedule(now_ist)
-        if eia_sched["report_date"] > report_date:
-            next_release_dt = eia_sched["scheduled_release_dt"]
-        else:
-            next_release_dt = eia_sched["scheduled_release_dt"] + timedelta(days=7)
-        valid_until_str = next_release_dt.astimezone(timezone.utc).isoformat()
+        next_release_dt = eia_sched["scheduled_release_dt"] if eia_sched["report_date"] > report_date else (
+            eia_sched["scheduled_release_dt"] + timedelta(days=7)
+        )
+        valid_until_dt, _ = compute_eia_validity_window(
+            report_date_str=report_date,
+            release_dt_ist=now_ist,
+            actual_bcf=actual,
+            consensus_bcf=consensus,
+            five_year_avg_bcf=five_yr_avg,
+            surplus_vs_5yr_pct=surplus_pct,
+            next_release_dt_ist=next_release_dt,
+        )
+        valid_until_str = valid_until_dt.astimezone(timezone.utc).isoformat()
 
         persisted_data = {
             "report_date": report_date,

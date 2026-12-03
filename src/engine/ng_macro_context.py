@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone, timedelta, date
 from typing import Any
 import pytz
 
@@ -21,6 +21,11 @@ from src.models.schema import get_conn
 
 log = logging.getLogger("nsebot.ng_macro_context")
 _IST = pytz.timezone("Asia/Kolkata")
+
+# Major EIA shift thresholds that allow carryover beyond Friday close
+MAJOR_SURPRISE_BCF = 12.0
+MAJOR_FIVE_YR_DELTA_BCF = 20.0
+MAJOR_STORAGE_PCT = 10.0
 
 # 52-week Lower 48 historical 5-year average weekly change benchmarks (approximate Bcf).
 # Positive = Injection (Build); Negative = Withdrawal (Draw).
@@ -342,6 +347,133 @@ def deduce_institutional_intent(
         }
 
 
+def is_major_eia_shift(
+    actual_bcf: float | None,
+    consensus_bcf: float | None,
+    five_year_avg_bcf: float | None,
+    surplus_vs_5yr_pct: float | None,
+) -> bool:
+    """Return True when EIA print represents a major structural shock justifying carryover past Friday."""
+    if actual_bcf is not None and consensus_bcf is not None:
+        if abs(float(actual_bcf) - float(consensus_bcf)) >= MAJOR_SURPRISE_BCF:
+            return True
+    if actual_bcf is not None and five_year_avg_bcf is not None:
+        if abs(float(actual_bcf) - float(five_year_avg_bcf)) >= MAJOR_FIVE_YR_DELTA_BCF:
+            return True
+    if surplus_vs_5yr_pct is not None and abs(float(surplus_vs_5yr_pct)) >= MAJOR_STORAGE_PCT:
+        return True
+    return False
+
+
+def compute_eia_validity_window(
+    report_date_str: str | None,
+    release_dt_ist: datetime | None = None,
+    actual_bcf: float | None = None,
+    consensus_bcf: float | None = None,
+    five_year_avg_bcf: float | None = None,
+    surplus_vs_5yr_pct: float | None = None,
+    next_release_dt_ist: datetime | None = None,
+) -> tuple[datetime, bool]:
+    """Compute EIA directional sentiment expiry in IST and major-shift flag.
+
+    Standard prints remain active through Thursday & Friday (expiring Friday 23:30 IST).
+    Friday holiday shifts carry one trading day to Monday 17:30 IST.
+    Major shifts carry up to 5 days (capped 4h before next week's release).
+    """
+    is_major = is_major_eia_shift(actual_bcf, consensus_bcf, five_year_avg_bcf, surplus_vs_5yr_pct)
+
+    rel_dt = release_dt_ist
+    if rel_dt is None and report_date_str:
+        try:
+            d = datetime.strptime(str(report_date_str).strip()[:10], "%Y-%m-%d").date()
+            rel_dt = _IST.localize(datetime(d.year, d.month, d.day, 21, 0))
+        except Exception:
+            rel_dt = None
+    if rel_dt is None:
+        rel_dt = datetime.now(_IST)
+    elif rel_dt.tzinfo is None:
+        rel_dt = _IST.localize(rel_dt)
+    else:
+        rel_dt = rel_dt.astimezone(_IST)
+
+    rel_date = rel_dt.date()
+    if is_major:
+        capped = rel_dt + timedelta(days=5)
+        if next_release_dt_ist is not None:
+            nxt = next_release_dt_ist.astimezone(_IST) if next_release_dt_ist.tzinfo else _IST.localize(next_release_dt_ist)
+            capped = min(capped, nxt - timedelta(hours=4))
+        return capped, True
+
+    if rel_date.weekday() == 4:  # Friday holiday shift -> through Monday day session
+        mon = rel_date + timedelta(days=3)
+        expiry = _IST.localize(datetime(mon.year, mon.month, mon.day, 17, 30))
+    else:
+        days_to_fri = (4 - rel_date.weekday()) % 7
+        fri = rel_date + timedelta(days=days_to_fri)
+        expiry = _IST.localize(datetime(fri.year, fri.month, fri.day, 23, 30))
+
+    if next_release_dt_ist is not None:
+        nxt = next_release_dt_ist.astimezone(_IST) if next_release_dt_ist.tzinfo else _IST.localize(next_release_dt_ist)
+        expiry = min(expiry, nxt - timedelta(hours=4))
+    return expiry, False
+
+
+def _evaluate_eia_sentiment_decay(row: dict[str, Any], now_ist: datetime) -> dict[str, Any]:
+    """Apply Thu-Fri decay (or major-shift carryover) to persisted EIA macro row."""
+    raw_stance = str(row.get("macro_stance") or "NEUTRAL_BALANCED")
+    actual = row.get("actual_bcf")
+    consensus = row.get("consensus_bcf")
+    five_yr = row.get("five_year_avg_bcf")
+    surplus_pct = row.get("surplus_vs_5yr_pct")
+    report_date = row.get("report_date")
+
+    rel_dt = None
+    fetched_raw = row.get("fetched_at")
+    if fetched_raw:
+        try:
+            rel_dt = datetime.fromisoformat(str(fetched_raw).replace("Z", "+00:00")).astimezone(_IST)
+        except Exception:
+            rel_dt = None
+
+    expiry_ist, is_major = compute_eia_validity_window(
+        report_date_str=report_date,
+        release_dt_ist=rel_dt,
+        actual_bcf=actual,
+        consensus_bcf=consensus,
+        five_year_avg_bcf=five_yr,
+        surplus_vs_5yr_pct=surplus_pct,
+    )
+
+    is_active = now_ist <= expiry_ist
+    if rel_dt is None and report_date:
+        try:
+            d = datetime.strptime(str(report_date)[:10], "%Y-%m-%d").date()
+            rel_dt = _IST.localize(datetime(d.year, d.month, d.day, 21, 0))
+        except Exception:
+            rel_dt = now_ist
+    age_hours = max(0.0, (now_ist - rel_dt).total_seconds() / 3600.0) if rel_dt else 0.0
+
+    if not is_active:
+        weight = 0.0
+        eff_stance = "NEUTRAL_BALANCED"
+    elif is_major and (now_ist.weekday() >= 5 or age_hours > 54.0):
+        weight = 0.5
+        eff_stance = raw_stance
+    else:
+        weight = 1.0
+        eff_stance = raw_stance
+
+    return {
+        "effective_stance": eff_stance,
+        "raw_stance": raw_stance,
+        "is_active": is_active,
+        "is_major_shift": is_major,
+        "weight": weight,
+        "age_hours": round(age_hours, 1),
+        "effective_valid_until": expiry_ist.astimezone(timezone.utc).isoformat(),
+    }
+
+
 def get_active_ng_macro_context() -> dict[str, Any]:
     """
     Returns the active Natural Gas macro context persisting between weekly releases.
@@ -371,6 +503,11 @@ def get_active_ng_macro_context() -> dict[str, Any]:
         "seasonal_regime": season["regime"],
         "is_shoulder": season["is_shoulder"],
         "macro_stance": "NEUTRAL_BALANCED",
+        "raw_macro_stance": "NEUTRAL_BALANCED",
+        "eia_sentiment_active": False,
+        "eia_sentiment_weight": 0.0,
+        "is_major_shift": False,
+        "eia_age_hours": None,
         "stance_summary": season["rule_description"],
         "consecutive_tightening_weeks": 0,
         "prompt_dte": 15,
@@ -389,7 +526,7 @@ def get_active_ng_macro_context() -> dict[str, Any]:
                        five_year_avg_bcf, five_year_total_bcf, surplus_vs_5yr_bcf,
                        surplus_vs_5yr_pct, total_storage_bcf, year_ago_bcf, pct_change_yrago,
                        prior_week_revised_bcf, prior_week_revision_flag, seasonal_regime,
-                       macro_stance, stance_summary, key_levels_json, valid_until
+                       macro_stance, stance_summary, key_levels_json, valid_until, fetched_at
                 FROM eia_consensus
                 WHERE actual_bcf IS NOT NULL
                 ORDER BY report_date DESC
@@ -399,6 +536,7 @@ def get_active_ng_macro_context() -> dict[str, Any]:
 
             if rows:
                 latest = dict(rows[0])
+                decay = _evaluate_eia_sentiment_decay(latest, now_ist)
                 macro_data["report_date"] = latest.get("report_date")
                 macro_data["actual_bcf"] = latest.get("actual_bcf")
                 macro_data["consensus_bcf"] = latest.get("consensus_bcf")
@@ -411,10 +549,15 @@ def get_active_ng_macro_context() -> dict[str, Any]:
                 macro_data["prior_week_revised_bcf"] = latest.get("prior_week_revised_bcf")
                 macro_data["prior_week_revision_flag"] = latest.get("prior_week_revision_flag") or 0
                 macro_data["seasonal_regime"] = latest.get("seasonal_regime") or season["regime"]
-                macro_data["macro_stance"] = latest.get("macro_stance") or "NEUTRAL_BALANCED"
+                macro_data["raw_macro_stance"] = decay["raw_stance"]
+                macro_data["macro_stance"] = decay["effective_stance"]
+                macro_data["eia_sentiment_active"] = decay["is_active"]
+                macro_data["eia_sentiment_weight"] = decay["weight"]
+                macro_data["is_major_shift"] = decay["is_major_shift"]
+                macro_data["eia_age_hours"] = decay["age_hours"]
                 if latest.get("stance_summary"):
                     macro_data["stance_summary"] = latest.get("stance_summary")
-                macro_data["valid_until"] = latest.get("valid_until")
+                macro_data["valid_until"] = decay["effective_valid_until"]
 
                 if latest.get("key_levels_json"):
                     try:
@@ -468,6 +611,9 @@ def format_ng_macro_for_llm(context: dict[str, Any] | None = None) -> str:
     surplus_bcf = context.get("surplus_vs_5yr_bcf")
     surplus_pct = context.get("surplus_vs_5yr_pct")
     stance = context.get("macro_stance", "NEUTRAL_BALANCED")
+    eia_active = bool(context.get("eia_sentiment_active", False))
+    eia_weight = float(context.get("eia_sentiment_weight") or 0.0)
+    is_major = bool(context.get("is_major_shift", False))
     summary = context.get("stance_summary", "")
     consec = context.get("consecutive_tightening_weeks", 0)
     dte = context.get("prompt_dte", 15)
@@ -475,9 +621,22 @@ def format_ng_macro_for_llm(context: dict[str, Any] | None = None) -> str:
     season_reg = context.get("seasonal_regime", "INJECTION")
 
     season_desc = "Builds are expected & normal; below-average builds are bullish." if season_reg == "INJECTION" else "Draws are expected & normal; deeper-than-average draws are bullish."
+    if not eia_active:
+        act_note = f"{actual:+.1f} Bcf on {rep_date}" if actual is not None else "no recent release"
+        buf_note = f" | Storage buffer: {surplus_bcf:+.0f} Bcf ({surplus_pct:+.1f}% vs 5-yr)" if surplus_bcf is not None and surplus_pct is not None else ""
+        lines = [
+            "NATURAL GAS FUNDAMENTAL & EIA MACRO INTELLIGENCE:",
+            f"  • EIA Macro Stance: **NEUTRAL / EXPIRED** (Prior print {act_note} is outside Thu–Fri impact window; weight=0.0){buf_note}",
+            f"  • Seasonal Regime: {season_reg} SEASON — {season_desc}",
+            f"  • Contract Rollover: {dte} DTE on prompt contract (Expiry Squeeze Risk: {'HIGH - Front-month short covering underway' if squeeze_risk else 'NORMAL'})",
+            "  • Execution Guidance: Prior EIA directional bias has decayed. Rely on NYMEX price momentum, weather forecasts, and live MCX OI flows rather than last week's storage print.",
+        ]
+        return "\n".join(lines)
+
+    window_label = "Major-shift carryover (half-weight)" if (is_major and eia_weight < 1.0) else "Active Thu–Fri impulse window"
     lines = [
         "NATURAL GAS FUNDAMENTAL & EIA MACRO INTELLIGENCE:",
-        f"  • Active Weekly Stance: **{stance}** (Persisting until next Thursday EIA release)",
+        f"  • Active EIA Stance: **{stance}** ({window_label}, weight={eia_weight:.1f})",
         f"  • Seasonal Regime: {season_reg} SEASON — {season_desc}",
     ]
 
@@ -510,8 +669,7 @@ def format_ng_macro_for_llm(context: dict[str, Any] | None = None) -> str:
         lines.append(f"  • Macro Perspective: {summary}")
 
     lines.append(
-        "  • Inter-Report Execution Guidance: Do NOT treat raw storage increases as bearish during injection season. "
-        "Align intraday momentum with the active weekly stance; avoid fighting structural tightening rallies."
+        "  • Execution Guidance: Active post-EIA window (Thu–Fri). Align with physical surprise/balance unless contradicted by strong intraday NYMEX momentum + OI reversal."
     )
 
     return "\n".join(lines)

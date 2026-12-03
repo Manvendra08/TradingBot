@@ -197,3 +197,55 @@ def test_should_run_eia_recalibration_retries_until_recalibrated(tmp_path):
             c.commit()
         assert _should_run_eia_recalibration(now_wed, sched_wed, last_attempt_ts=0.0) is False
         assert _should_run_eia_recalibration(now_fri, sched_next, last_attempt_ts=0.0) is False
+
+
+def test_eia_sentiment_decay_expires_after_friday_unless_major_shift():
+    """Standard EIA print expires after Friday 23:30 IST; major shocks carry over at half-weight."""
+    from src.engine.ng_macro_context import _evaluate_eia_sentiment_decay, format_ng_macro_for_llm
+
+    normal_row = {
+        "report_date": "2026-11-25",
+        "actual_bcf": -24.0,
+        "consensus_bcf": -19.0,
+        "five_year_avg_bcf": -24.0,
+        "surplus_vs_5yr_pct": 2.1,
+        "macro_stance": "BULLISH_TIGHTENING",
+        "fetched_at": "2026-11-25T17:02:00+00:00",
+    }
+
+    # Friday 22:00 IST -> still active (Thu-Fri window)
+    fri_ist = IST.localize(datetime(2026, 11, 27, 22, 0, 0))
+    d_fri = _evaluate_eia_sentiment_decay(normal_row, fri_ist)
+    assert d_fri["is_active"] is True
+    assert d_fri["effective_stance"] == "BULLISH_TIGHTENING"
+    assert d_fri["weight"] == 1.0
+    assert d_fri["is_major_shift"] is False
+
+    # Monday 10:00 IST -> expired, neutralized
+    mon_ist = IST.localize(datetime(2026, 11, 30, 10, 0, 0))
+    d_mon = _evaluate_eia_sentiment_decay(normal_row, mon_ist)
+    assert d_mon["is_active"] is False
+    assert d_mon["effective_stance"] == "NEUTRAL_BALANCED"
+    assert d_mon["weight"] == 0.0
+
+    # Format for LLM reflects expiration cleanly
+    expired_ctx = {
+        "report_date": "2026-11-25",
+        "actual_bcf": -24.0,
+        "macro_stance": "NEUTRAL_BALANCED",
+        "eia_sentiment_active": False,
+        "eia_sentiment_weight": 0.0,
+        "surplus_vs_5yr_bcf": 80.0,
+        "surplus_vs_5yr_pct": 2.1,
+    }
+    llm_text = format_ng_macro_for_llm(expired_ctx)
+    assert "NEUTRAL / EXPIRED" in llm_text
+    assert "outside Thu–Fri impact window" in llm_text
+
+    # Major shift (18 Bcf surprise vs consensus) carries into Monday at 0.5 weight
+    major_row = dict(normal_row, actual_bcf=-37.0)  # -37 vs -19 consensus = -18 Bcf shock
+    d_major_mon = _evaluate_eia_sentiment_decay(major_row, mon_ist)
+    assert d_major_mon["is_major_shift"] is True
+    assert d_major_mon["is_active"] is True
+    assert d_major_mon["effective_stance"] == "BULLISH_TIGHTENING"
+    assert d_major_mon["weight"] == 0.5

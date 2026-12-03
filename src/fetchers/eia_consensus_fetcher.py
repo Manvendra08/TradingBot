@@ -19,6 +19,7 @@ from src.models.schema import get_conn
 from src.engine.ng_macro_context import (
     get_seasonal_regime,
     classify_storage_event,
+    compute_eia_validity_window,
     _TYPICAL_5YR_WEEKLY_CHANGE,
 )
 
@@ -329,12 +330,18 @@ def fetch_complete_eia_dataset() -> dict | None:
         except Exception:
             pass
 
-    # Dynamic release validity window (DST & holiday-aware)
+    # Dynamic release validity window: Thu-Fri normal window, or extended carryover on major shifts
     if is_released:
-        if scheduled_report_date > report_date:
-            valid_until_dt = scheduled_release_dt
-        else:
-            valid_until_dt = scheduled_release_dt + timedelta(days=7)
+        next_rel = scheduled_release_dt if scheduled_report_date > report_date else (scheduled_release_dt + timedelta(days=7))
+        valid_until_dt, _ = compute_eia_validity_window(
+            report_date_str=report_date,
+            release_dt_ist=now_ist,
+            actual_bcf=actual_bcf,
+            consensus_bcf=consensus,
+            five_year_avg_bcf=five_year_avg_bcf,
+            surplus_vs_5yr_pct=surplus_pct,
+            next_release_dt_ist=next_rel,
+        )
     else:
         valid_until_dt = scheduled_release_dt
     valid_until = valid_until_dt.astimezone(timezone.utc).isoformat()

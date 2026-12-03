@@ -184,31 +184,40 @@ def build_mcx_timeframe_digest(payload: dict, digest_id: str = None) -> tuple[st
                 ng_macro = {}
 
         stance = ng_macro.get("macro_stance", "NEUTRAL_BALANCED")
-        stance_icon = "🟢" if "BULL" in stance else ("🔴" if "BEAR" in stance else ("🟡" if "DIVERGENT" in stance else "⚪"))
-        valid_until_raw = ng_macro.get("valid_until")
-        valid_str = ""
-        if valid_until_raw:
-            try:
-                v_dt = datetime.fromisoformat(str(valid_until_raw).replace("Z", "+00:00")).astimezone(_IST)
-                valid_str = f" (Valid to {v_dt.strftime('%d %b')})"
-            except Exception:
-                pass
-
-        stance_fmt = str(stance).replace("_", " ")
-        lines.append(f"• Macro EIA Stance: {stance_icon} *{stance_fmt}*{valid_str}")
-
+        eia_active = bool(ng_macro.get("eia_sentiment_active", True))
+        eia_weight = ng_macro.get("eia_sentiment_weight")
         act_bcf = ng_macro.get("actual_bcf")
         five_yr_bcf = ng_macro.get("five_year_avg_bcf")
         cons_bcf = ng_macro.get("consensus_bcf")
-        if act_bcf is not None and five_yr_bcf is not None:
-            delta_bcf = act_bcf - five_yr_bcf
-            delta_desc = "Deficit / Surplus Erosion" if delta_bcf < 0 else "Surplus Expansion"
-            lines.append(f"• Storage Delta (vs 5-Yr): {act_bcf:+.1f} Bcf Act vs {five_yr_bcf:+.1f} Bcf 5-Yr ({delta_bcf:+.1f} Bcf {delta_desc})")
 
-        if act_bcf is not None and cons_bcf is not None:
-            from src.engine.ng_macro_context import format_eia_surprise
-            _, _, surp_label = format_eia_surprise(act_bcf, cons_bcf)
-            lines.append(f"• Consensus Surprise: {act_bcf:+.1f} Bcf Act vs {cons_bcf:+.1f} Bcf Cons ({surp_label})")
+        if not eia_active:
+            rep_dt = ng_macro.get("report_date") or ""
+            prior_note = f" ({rep_dt}: {act_bcf:+.1f} Bcf — Thu–Fri window ended)" if act_bcf is not None else " (Thu–Fri window ended)"
+            lines.append(f"• Macro EIA Stance: ⚪ *EXPIRED / NEUTRAL*{prior_note}")
+        else:
+            stance_icon = "🟢" if "BULL" in stance else ("🔴" if "BEAR" in stance else ("🟡" if "DIVERGENT" in stance else "⚪"))
+            valid_until_raw = ng_macro.get("valid_until")
+            valid_str = ""
+            if valid_until_raw:
+                try:
+                    v_dt = datetime.fromisoformat(str(valid_until_raw).replace("Z", "+00:00")).astimezone(_IST)
+                    wt_str = f" · {int(round(float(eia_weight) * 100))}% wt" if eia_weight is not None and float(eia_weight) < 1.0 else ""
+                    valid_str = f" (Valid to {v_dt.strftime('%d %b %H:%M')}{wt_str})"
+                except Exception:
+                    pass
+
+            stance_fmt = str(stance).replace("_", " ")
+            lines.append(f"• Macro EIA Stance: {stance_icon} *{stance_fmt}*{valid_str}")
+
+            if act_bcf is not None and five_yr_bcf is not None:
+                delta_bcf = act_bcf - five_yr_bcf
+                delta_desc = "Deficit / Surplus Erosion" if delta_bcf < 0 else "Surplus Expansion"
+                lines.append(f"• Storage Delta (vs 5-Yr): {act_bcf:+.1f} Bcf Act vs {five_yr_bcf:+.1f} Bcf 5-Yr ({delta_bcf:+.1f} Bcf {delta_desc})")
+
+            if act_bcf is not None and cons_bcf is not None:
+                from src.engine.ng_macro_context import format_eia_surprise
+                _, _, surp_label = format_eia_surprise(act_bcf, cons_bcf)
+                lines.append(f"• Consensus Surprise: {act_bcf:+.1f} Bcf Act vs {cons_bcf:+.1f} Bcf Cons ({surp_label})")
 
         surplus_bcf = ng_macro.get("surplus_vs_5yr_bcf")
         surplus_pct = ng_macro.get("surplus_vs_5yr_pct")
