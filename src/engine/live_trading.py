@@ -1863,6 +1863,13 @@ def run_live_timeframe_strategy(
             "reason": "Incomplete 3h/1h candle data",
         }
 
+    from src.engine.paper_trading import _is_3h_bar_fresh
+    if not _is_3h_bar_fresh(pay_3h):
+        return {
+            "action": "SKIPPED_STALE_3H",
+            "reason": f"Stale 3H bar (bar_end_utc={pay_3h.get('bar_end_utc')})",
+        }
+
     c_3h_close = float(ohlc_3h["close"])
     p_3h_high = float(prev_3h["high"])
     p_3h_low = float(prev_3h["low"])

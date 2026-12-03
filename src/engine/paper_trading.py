@@ -1430,6 +1430,24 @@ def run_paper_trading(
     return report
 
 
+def _is_3h_bar_fresh(pay_3h: dict, max_age_minutes: int = 65) -> bool:
+    """Return True if pay_3h's completed 3H bar closed today within max_age_minutes (or has no timestamp)."""
+    bar_end_raw = pay_3h.get("bar_end_utc") if isinstance(pay_3h, dict) else None
+    if not bar_end_raw:
+        return True
+    try:
+        bar_end_utc = datetime.fromisoformat(str(bar_end_raw).replace("Z", "+00:00"))
+        if bar_end_utc.tzinfo is None:
+            bar_end_utc = bar_end_utc.replace(tzinfo=timezone.utc)
+        now_utc = datetime.now(timezone.utc)
+        if bar_end_utc.astimezone(IST).date() != now_utc.astimezone(IST).date():
+            return False
+        age_sec = (now_utc - bar_end_utc).total_seconds()
+        return 0 <= age_sec <= (max_age_minutes * 60)
+    except Exception:
+        return True
+
+
 def run_timeframe_strategy(
     symbol: str, scan_context: dict, digest_id: str, intel: dict, ai_verdict=None
 ) -> dict | None:
@@ -1769,6 +1787,17 @@ def run_timeframe_strategy(
             "%s: Timeframe strategy skipped — incomplete 3h/1h candle data", symbol
         )
         return None
+
+    if not _is_3h_bar_fresh(pay_3h):
+        log.info(
+            "%s: Timeframe entry skipped — latest completed 3H bar is stale (bar_end_utc=%s)",
+            symbol,
+            pay_3h.get("bar_end_utc"),
+        )
+        return {
+            "action": "SKIPPED_STALE_3H",
+            "reason": f"Stale 3H bar (bar_end_utc={pay_3h.get('bar_end_utc')})",
+        }
 
     c_3h_close = float(ohlc_3h["close"])
     p_3h_high = float(prev_3h["high"])
