@@ -483,8 +483,11 @@ def build_watchlist(
             )
             continue
 
-        # 6. Sizing: preserve the stock-futures risk gate, then apply the
-        # Settings Cockpit quantity as an explicit requested size.
+        # 6. Sizing: Use fixed min_lots from stockfut.json for all trades
+        # (bypassing dynamic risk-based sizing to enforce uniform position sizing).
+        lots = cfg["min_lots"]
+        
+        # Verify the fixed lot size doesn't breach risk limits
         risk_safe_lots, skip_reason = calculate_future_lots(
             sl_distance=plan["sl_distance"],
             lot_size=contract.lot_size,
@@ -499,24 +502,14 @@ def build_watchlist(
                 payload={"reason": skip_reason, "lots": risk_safe_lots, "sl_dist": plan["sl_distance"]},
             )
             continue
-
-        runtime_config = load_runtime_config()
-        configured_lots = (runtime_config.get("paper_symbol_lots") or {}).get("STOCKFUT")
-        lots = risk_safe_lots if configured_lots is None else max(0, int(configured_lots))
-        if lots <= 0:
-            log_stockfut_decision(
-                kind="SKIP",
-                symbol=sym,
-                payload={"reason": "SETTINGS_LOTS_DISABLED", "lots": lots, "sl_dist": plan["sl_distance"]},
-            )
-            continue
+        
         if lots > risk_safe_lots:
             log_stockfut_decision(
                 kind="SKIP",
                 symbol=sym,
                 payload={
-                    "reason": "SETTINGS_LOTS_EXCEED_RISK_CAP",
-                    "requested_lots": lots,
+                    "reason": "FIXED_LOTS_EXCEED_RISK_CAP",
+                    "fixed_lots": lots,
                     "risk_safe_lots": risk_safe_lots,
                     "sl_dist": plan["sl_distance"],
                 },
