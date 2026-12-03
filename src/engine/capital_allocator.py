@@ -295,7 +295,7 @@ def calculate_trade_lots(
             # Broker mode OFF: use paper-specific settings
             paper_symbol_lots = config.get("paper_symbol_lots") or {}
             if base in paper_symbol_lots:
-                lots = max(1, int(paper_symbol_lots[base]))
+                lots = max(0, int(paper_symbol_lots[base]))
                 log.debug("%s: paper trade — using paper_symbol_lots=%d", base, lots)
             else:
                 lots = max(1, int(config.get("paper_lots") or 10))
@@ -373,13 +373,13 @@ def calculate_trade_lots(
         except Exception as exc:
             log.warning("%s: TFSS tranche lot scaling failed: %s", base, exc)
     elif pyramid_level == 2:
-        lots = max(1, int(lots * 0.5))
+        lots = 0 if lots <= 0 else max(1, int(lots * 0.5))
         if lots == original_lots:
             log.warning("%s: Pyramiding level 2 scale-down to 50%% had no effect because lot count is %d", base, lots)
         else:
             log.info("%s: Pyramiding level 2 — scaling lot size to %d (50%%)", base, lots)
     elif pyramid_level >= 3:
-        lots = max(1, int(lots * 0.25))
+        lots = 0 if lots <= 0 else max(1, int(lots * 0.25))
         if lots == original_lots:
             log.warning("%s: Pyramiding level %d scale-down to 25%% had no effect because lot count is %d", base, pyramid_level, lots)
         else:

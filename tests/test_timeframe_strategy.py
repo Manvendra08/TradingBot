@@ -588,7 +588,11 @@ def test_timeframe_strategy_pyramiding():
         patch("src.engine.paper_trading.datetime", MockDateTime),
         patch("src.engine.paper_trading._is_market_open", return_value=True),
         patch("src.engine.paper_trading.check_risk_limits", return_value=(True, "")),
-        patch("src.engine.paper_trading.DEFAULT_LOTS_PER_TRADE", 4),
+        patch("src.engine.capital_allocator.load_runtime_config", return_value={
+            "live_broker_disabled": True,
+            "paper_symbol_lots": {"NIFTY": 8},
+            "paper_lots": 10,
+        }),
     ):
         run_timeframe_strategy(
             "NIFTY",
@@ -603,7 +607,7 @@ def test_timeframe_strategy_pyramiding():
         ).fetchall()
         assert len(trades) == 2
         trade2 = dict(trades[1])
-        assert trade2["lots"] == 3
+        assert trade2["lots"] == 4
         assert trade2["pyramid_level"] == 2
         assert trade2["signal_key"] == "NIFTY:TIMEFRAME:3H:LONG:2026-06-01T12:00:00Z"
 

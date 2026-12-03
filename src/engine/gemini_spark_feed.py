@@ -39,7 +39,6 @@ from src.models.schema import (
     insert_paper_trade,
     close_paper_trade,
 )
-from src.engine.ng_risk_manager import calculate_ng_lot_size
 
 log = logging.getLogger(__name__)
 
@@ -266,24 +265,6 @@ def _parse_contract(contract_str: str, setup_id: str = "") -> tuple[str, str]:
 
     return symbol, expiry_str
 
-
-def calculate_spark_lot_size(symbol: str, capital: float, stop_dist: float) -> int:
-    """
-    Calculate risk-adjusted lot sizing for GeminiAI paper trades.
-    - NATURALGAS: Delegate to calculate_ng_lot_size (cap 5)
-    - NIFTY: 1.5% capital risk, lot_size=65, cap 10 lots
-    """
-    if symbol == "NATURALGAS":
-        return calculate_ng_lot_size(capital, stop_dist)
-
-    lot_size = LOT_SIZES.get(symbol, 65)
-    if stop_dist <= 0:
-        return 1
-
-    risk_cap = capital * 0.015  # 1.5% max risk per trade
-    lots = int(risk_cap // (stop_dist * lot_size))
-    max_lots = 10 if symbol == "NIFTY" else 5
-    return max(1, min(lots, max_lots))
 
 
 def _load_state() -> dict[str, Any]:
@@ -1470,21 +1451,25 @@ def execute_gemini_setups(payload: dict[str, Any], is_new_scan: bool = True) -> 
                         break
             if legs_liq_failed:
                 continue
-        setup_lots = None
-        for k in ("lots", "allocation", "allocation_lots", "quantity_lots"):
-            if k in setup and setup[k] is not None:
-                try:
-                    val = int(setup[k])
-                    if val > 0:
-                        setup_lots = val
-                        break
-                except (ValueError, TypeError):
-                    pass
-
-        capital = float(load_runtime_config().get("live_capital_per_trade_inr", 1000000))
         stop_dist = abs(fill_price - stop_loss) if stop_loss > 0 else (2.0 if symbol == "NATURALGAS" else 40.0)
-        calculated_lots = calculate_spark_lot_size(symbol, capital, stop_dist)
-        lots = setup_lots if setup_lots is not None else calculated_lots
+        from src.engine.capital_allocator import calculate_trade_lots
+
+        lots = calculate_trade_lots(
+            symbol,
+            fill_price,
+            side=action_upper,
+            is_paper=True,
+            setup_type="GeminiAI",
+            option_type="FUT",
+            sl_distance=stop_dist,
+        )
+        if lots <= 0:
+            log.info(
+                "[gemini_spark] %s setup %s skipped: Settings Cockpit lot size is 0 or risk sizing permits no lots",
+                symbol,
+                setup_id,
+            )
+            continue
         lot_size = LOT_SIZES.get(symbol, 65 if symbol == "NIFTY" else 1250)
 
         setup_expiry = setup.get("contract_expiry") or setup.get("expiry")

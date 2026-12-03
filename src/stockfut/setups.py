@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from config.stockfut_loader import load_stockfut_config
+from config.runtime_config import load_runtime_config
 from src.engine.capital_allocator import calculate_future_lots
 from src.engine.trade_plan import calculate_future_sl_target
 from src.models.scan_snapshot import create_scan_snapshot
@@ -476,8 +477,9 @@ def build_watchlist(
             )
             continue
 
-        # 6. Sizing
-        lots, skip_reason = calculate_future_lots(
+        # 6. Sizing: preserve the stock-futures risk gate, then apply the
+        # Settings Cockpit quantity as an explicit requested size.
+        risk_safe_lots, skip_reason = calculate_future_lots(
             sl_distance=plan["sl_distance"],
             lot_size=contract.lot_size,
             capital=capital,
@@ -488,7 +490,30 @@ def build_watchlist(
             log_stockfut_decision(
                 kind="SKIP",
                 symbol=sym,
-                payload={"reason": skip_reason, "lots": lots, "sl_dist": plan["sl_distance"]},
+                payload={"reason": skip_reason, "lots": risk_safe_lots, "sl_dist": plan["sl_distance"]},
+            )
+            continue
+
+        runtime_config = load_runtime_config()
+        configured_lots = (runtime_config.get("paper_symbol_lots") or {}).get("STOCKFUT")
+        lots = risk_safe_lots if configured_lots is None else max(0, int(configured_lots))
+        if lots <= 0:
+            log_stockfut_decision(
+                kind="SKIP",
+                symbol=sym,
+                payload={"reason": "SETTINGS_LOTS_DISABLED", "lots": lots, "sl_dist": plan["sl_distance"]},
+            )
+            continue
+        if lots > risk_safe_lots:
+            log_stockfut_decision(
+                kind="SKIP",
+                symbol=sym,
+                payload={
+                    "reason": "SETTINGS_LOTS_EXCEED_RISK_CAP",
+                    "requested_lots": lots,
+                    "risk_safe_lots": risk_safe_lots,
+                    "sl_dist": plan["sl_distance"],
+                },
             )
             continue
 

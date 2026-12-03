@@ -183,8 +183,12 @@ def run_ng_parity_strategy(
         setup_type="NG_PARITY",
         option_type="FUT",
     )
-    # Natural Gas FUT parity is high-notional (1 lot = 1250 units ≈ ₹3.4 Lakh); clamp to 1 lot
-    lots = max(1, min(raw_lots, 1))
+    if raw_lots <= 0:
+        return {
+            "action": "BLOCKED_RISK",
+            "reason": "Natural Gas parity entry blocked: Settings Cockpit lot size is 0 or risk sizing permits no lots",
+        }
+    lots = raw_lots
 
     opened_at = datetime.now(timezone.utc).isoformat()
     signal_key = f"NG_PARITY_{opened_at}_{side}"

@@ -10,6 +10,10 @@ def test_gemini_spark_setup_id_resolution_and_nifty_schema(monkeypatch):
     monkeypatch.setattr("src.engine.gemini_spark_feed.push_execution_feedback_to_ledger", lambda *args, **kwargs: True)
     monkeypatch.setattr("src.engine.gemini_spark_feed.sync_active_positions_snapshot", lambda *args, **kwargs: True)
     monkeypatch.setattr("src.engine.gemini_spark_feed._send_telegram_notification", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        "src.engine.capital_allocator.load_runtime_config",
+        lambda: {"live_broker_disabled": True, "paper_symbol_lots": {"NIFTY": 7}, "paper_lots": 10},
+    )
 
     # NIFTY payload format from Google Apps Script bridge
     nifty_payload = {
@@ -38,6 +42,7 @@ def test_gemini_spark_setup_id_resolution_and_nifty_schema(monkeypatch):
     assert t["signal_key"] == "NF_20261028_99_TEST"
     assert "NF_20261028_99_TEST" in t["reason"]
     assert t["entry_underlying"] == 25700.0
+    assert t["lots"] == 7
 
 
 def test_gemini_spark_pullback_vs_breakout_waiting_trigger(monkeypatch):

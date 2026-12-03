@@ -42,7 +42,6 @@ from config.runtime_config import (
     load_runtime_config,
 )
 from config.settings import (
-    DEFAULT_LOTS_PER_TRADE,
     LOT_SIZES,
     MIN_ENTRY_QUALITY_CORE,
     REVERSAL_MIN_CONFIDENCE,
@@ -1867,31 +1866,6 @@ def run_timeframe_strategy(
     direction = pipeline_ctx.direction
     signal_key = pipeline_ctx.scan_context.get("_signal_key")
     pyramid_level = pipeline_ctx.scan_context.get("_pyramid_level")
-    lot_multiplier = 1.0
-    if pyramid_level == 2:
-        lot_multiplier = 0.75
-    elif pyramid_level == 3:
-        lot_multiplier = 0.50
-
-    # Use runtime_config-aware lot sizing, not static DEFAULT_LOTS_PER_TRADE.
-    # Check per-symbol overrides saved by the user in the UI Cockpit.
-    # Fall back to module-level DEFAULT_LOTS_PER_TRADE so test patches work.
-    import json
-    from pathlib import Path
-
-    from config.runtime_config import RUNTIME_CONFIG_PATH
-
-    base_sym = symbol.upper().strip().split()[0]
-    base_lots = DEFAULT_LOTS_PER_TRADE
-    try:
-        if RUNTIME_CONFIG_PATH.exists():
-            raw = json.loads(RUNTIME_CONFIG_PATH.read_text(encoding="utf-8"))
-            saved_lots = raw.get("paper_symbol_lots") or {}
-            if base_sym in saved_lots:
-                base_lots = max(1, int(saved_lots[base_sym]))
-    except Exception:
-        pass
-    lots = max(1, round(base_lots * lot_multiplier))
 
     expiry = ctx.get("expiry", "")
     step = float(get_strike_step(symbol) or 1)
@@ -1975,6 +1949,25 @@ def run_timeframe_strategy(
         target_premium = None
 
     entry_mode = pipeline_ctx.scan_context.get("_entry_mode", "CONTINUATION_BREAKOUT")
+    from src.engine.capital_allocator import calculate_trade_lots
+
+    lots = calculate_trade_lots(
+        symbol,
+        entry_premium,
+        side=side,
+        is_paper=True,
+        pyramid_level=int(pyramid_level or 1),
+        setup_type="TIMEFRAME",
+        option_type=opt_type,
+        strike=strike,
+        sl_premium=sl_premium,
+    )
+    if lots <= 0:
+        return {
+            "action": "BLOCKED_RISK",
+            "reason": "Timeframe entry blocked: Settings Cockpit lot size is 0 or risk sizing permits no lots",
+        }
+
     if entry_mode == "REVERSAL":
         p_3h_close = float(prev_3h.get("close", 0.0))
         reason_str = (

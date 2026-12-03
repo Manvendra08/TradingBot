@@ -7,14 +7,13 @@ from datetime import datetime, timezone, timedelta
 import pytz
 import yfinance as yf
 from src.models.schema import get_conn, get_open_paper_trade, insert_paper_trade, close_paper_trade
-from src.engine.ng_risk_manager import check_ng_position_limit, check_ng_daily_loss_cap, calculate_ng_lot_size
+from src.engine.ng_risk_manager import check_ng_position_limit, check_ng_daily_loss_cap
 from src.fetchers.eia_consensus_fetcher import (
     fetch_eia_weekly_data,
     store_eia_weekly_data,
     parse_bcf_value,
     fetch_complete_eia_dataset,
 )
-from config.runtime_config import load_runtime_config
 from config.settings import LOT_SIZES
 
 log = logging.getLogger(__name__)
@@ -338,9 +337,22 @@ def run_ng_eia_strategy(
     # Target = 2R reward target
     target_underlying = underlying - 2.0 * stop_distance_points if side == "SELL" else underlying + 2.0 * stop_distance_points
     
-    config = load_runtime_config()
-    capital = float(config.get("live_capital_per_trade_inr") or 50000.0)
-    lots = calculate_ng_lot_size(capital, stop_distance_points)
+    from src.engine.capital_allocator import calculate_trade_lots
+
+    lots = calculate_trade_lots(
+        "NATURALGAS",
+        underlying,
+        side=side,
+        is_paper=True,
+        setup_type="NG_EVENT",
+        option_type="FUT",
+        sl_distance=stop_distance_points,
+    )
+    if lots <= 0:
+        return {
+            "action": "BLOCKED_RISK",
+            "reason": "NG event entry blocked: Settings Cockpit lot size is 0 or risk sizing permits no lots",
+        }
     
     opened_at = datetime.now(timezone.utc).isoformat()
     signal_key = f"NG_EVENT_{opened_at}_{side}"

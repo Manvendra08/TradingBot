@@ -77,15 +77,19 @@ Pre-open session uses a call auction mechanism to discover a single equilibrium 
 - **09:08 AM – 09:12 AM IST**: Order matching and opening price determination.
 - **09:12 AM – 09:15 AM IST**: Buffer period before continuous market trading begins at 09:15 AM.
 
-### Cash & F&O Closing / Call Auction Session (CAS) (03:15 PM – 03:40 PM IST)
-- **3:15 PM IST**: Continuous regular trading for F&O-eligible stocks in the cash market ends (instead of 3:30 PM).
-- **3:15 PM – 3:20 PM IST**: Transition period — orders are frozen, reference prices are published, and non-equilibrium/out-of-bound pending orders are automatically canceled.
-- **3:20 PM – 3:25 PM IST**: Order Entry Session 1 — both market and limit orders are permitted.
-- **3:25 PM – 3:30 PM IST**: Order Entry Session 2 — only limit orders are allowed; closes randomly between 3:28 PM and 3:30 PM.
-- **3:30 PM – 3:35 PM IST**: Order matching occurs at a single equilibrium price (where maximum share volume trades), declared as the official cash closing price.
-- **3:40 PM IST**: Derivative F&O contracts continue trading until this time, providing traders/bot an extra 10 minutes past the old market close (15:30) to hedge or adjust positions.
-- **Non-F&O Stocks**: Completely unaffected by CAS; continuous normal trading continues until 3:30 PM IST.
-- **Mandatory Friday Exits**: Handled between 15:35–15:40 IST for NSE F&O (23:25–23:30 MCX) to square off weekend gap risk before derivatives halt.
+### Cash & F&O Closing / Call Auction Session (CAS) — Revised SEBI Schedule (Circular HO/47/11/11(3)2025-MRD-POD2/I/23843/2026)
+- **Until Friday, Dec 4, 2026 (Current Timings):**
+  - Regular cash trading for F&O-eligible stocks ends at **15:15 IST**; CAS runs **15:15–15:35 IST**; F&O contracts trade until **15:40 IST**; Friday exits handled **15:35–15:40 IST**.
+- **From Monday, Dec 7, 2026 (Revised Timings):**
+  - **Up to 15:30 IST**: Regular continuous trading session (CAS reference price = VWAP of 15:15–15:30 IST).
+  - **15:30 – 15:31 IST**: Transition to auction — order entry pauses, reference price set, pending stop-loss orders on CAS-eligible stocks cancelled.
+  - **15:31 – 15:36 IST**: Auction order entry (limit and market orders accepted).
+  - **15:36 – 15:40 IST**: Limit orders only (market orders cannot be modified/cancelled; random close between 15:38–15:40 IST), followed by equilibrium matching.
+  - **Until 15:45 IST**: F&O trading extends through the auction until **15:45 IST** (**EXCEPT on index expiry day**, when the **expiring index contract stops trading at 15:30 IST**; stock F&O including expiring contracts trade until 15:45 IST).
+  - **Expiry-Day Settlement**: Based on the **last 30 minutes of regular trading VWAP**, not the CAS auction price.
+  - **15:50 – 16:00 IST**: Post-close session at the confirmed closing price.
+  - **Non-F&O Stocks**: Continuous normal trading until 15:30 IST (unaffected by CAS).
+  - **Mandatory Friday Exits**: Handled **15:40–15:45 IST** for NSE F&O from Dec 7, 2026 (15:35–15:40 IST until Dec 4; 23:25–23:30 MCX).
 
 ## AI / LLM state (v3.0)
 

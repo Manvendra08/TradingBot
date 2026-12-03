@@ -1365,6 +1365,13 @@ def _attempt_new_entry(
             is_paper=True,
             setup_type="MULTILEG",
         )
+        if dashboard_lots <= 0:
+            return {
+                "action": "REJECTED",
+                "decision_stage": "LOT_SIZING",
+                "strategy_type": strategy_type,
+                "reason": "Settings Cockpit lot size is 0 or risk sizing permits no lots",
+            }
         base_lots = [int(l.get("lots") or 1) for l in legs]
         min_lot = min(base_lots) if base_lots else 1
         for leg in legs:
@@ -1372,11 +1379,14 @@ def _attempt_new_entry(
             orig_ratio = max(1, int(leg.get("lots") or 1) // max(1, min_lot))
             leg["ratio"] = orig_ratio
             leg["lots"] = dashboard_lots * orig_ratio
-    except Exception as e:
-        log.warning("[multileg-paper] %s: lot sizing failed, defaulting to 1 lot: %s", symbol, e)
-        for leg in legs:
-            leg.setdefault("ratio", 1)
-            leg.setdefault("lots", 1)
+    except Exception as exc:
+        log.error("[multileg-paper] %s: lot sizing failed — rejecting entry: %s", symbol, exc)
+        return {
+            "action": "REJECTED",
+            "decision_stage": "LOT_SIZING",
+            "strategy_type": strategy_type,
+            "reason": f"Lot sizing failed (fail-closed): {exc}",
+        }
 
     market_regime_str = str(
         (scan_context or {}).get("market_regime")
