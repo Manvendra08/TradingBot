@@ -6,7 +6,7 @@
   "max_risk_multiplier": 1.25,
   "max_open_positions": 6,
   "max_positions_per_sector": 2,
-  "max_net_directional_pct": 0.60,
+  "max_net_directional_pct": 1.0,
   "max_gross_notional_mult": 2.0,
   "gap_stress_loss_cap_pct": 0.06,
   "margin_headroom_min_pct": 0.40,
