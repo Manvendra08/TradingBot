@@ -859,133 +859,97 @@ def calculate_future_sl_target(
     side: str,
     zones: list,
     atr: float,
-    target_r_ratio: float = 1.6,
-    min_sl_atr: float = 0.75,
+    target_r_ratio: float = 1.5,
+    min_sl_atr: float = 0.55,
     max_sl_atr: float = 2.0,
     opposing_zone_atr_buffer: float = 0.5,
 ) -> dict | None:
     """
     Calculate price-level stop loss, T1, and T2 for stock futures swing trades.
     Enforces Section 4.2 geometry gates:
-    - SL distance inside 0.75 - 2.0x ATR
-    - T1 distance >= target_r_ratio * SL distance (>= 1.6x)
-    - No strong opposing zone within opposing_zone_atr_buffer * SL distance
-    Returns None if any geometry gate fails or no qualifying level exists.
+    - SL distance inside [min_sl_atr, max_sl_atr] * ATR (default 0.55 - 2.0x ATR)
+    - When opposing zones exist beyond entry:
+      - Nearest opposing zone >= opposing_zone_atr_buffer * SL distance
+      - T1 distance >= target_r_ratio * SL distance
+    - When no opposing zone exists beyond entry (breakout / blue-sky):
+      - T1 defaults to target_r_ratio * R and T2 to 2.5 * R
+    Returns None if stop geometry or opposing-zone clearance fails.
     """
     if entry <= 0 or atr <= 0 or not zones:
         return None
 
-    side_upper = str(side).upper().strip()
-    is_long = side_upper in ("LONG", "BUY")
+    def _zone_val(z: Any, key: str, default: float | str = 0.0) -> Any:
+        return z.get(key, default) if isinstance(z, dict) else getattr(z, key, default)
+
+    is_long = str(side).upper().strip() in ("LONG", "BUY")
+    dir_sign = 1.0 if is_long else -1.0
+    sl_kind = "SUPPORT" if is_long else "RESISTANCE"
+    opp_kind = "RESISTANCE" if is_long else "SUPPORT"
+
+    # Anchor SL behind nearest support (LONG) or resistance (SHORT)
+    sl_zones = [
+        z for z in zones
+        if _zone_val(z, "kind", "") == sl_kind
+        and (float(_zone_val(z, "high", 0.0)) <= entry if is_long else float(_zone_val(z, "low", 0.0)) >= entry)
+    ]
+    if not sl_zones:
+        return None
 
     if is_long:
-        # Supporting zones below entry
-        supports = [z for z in zones if (getattr(z, "kind", "") == "SUPPORT" or (isinstance(z, dict) and z.get("kind") == "SUPPORT"))]
-        qualified_supports = [z for z in supports if (getattr(z, "high", z.get("high", 0.0) if isinstance(z, dict) else 0.0) <= entry)]
-        if not qualified_supports:
-            return None
-
-        # Nearest support below entry
-        nearest_sup = max(qualified_supports, key=lambda z: getattr(z, "high", z.get("high", 0.0) if isinstance(z, dict) else 0.0))
-        sup_low = float(getattr(nearest_sup, "low", nearest_sup.get("low", 0.0) if isinstance(nearest_sup, dict) else 0.0))
-        sl = sup_low - 0.25 * atr
+        anchor = max(sl_zones, key=lambda z: float(_zone_val(z, "high", 0.0)))
+        sl = float(_zone_val(anchor, "low", 0.0)) - 0.25 * atr
         sl_dist = entry - sl
-
-        # Gate 1: SL distance within 0.75 - 2.0x ATR
-        if sl_dist < min_sl_atr * atr or sl_dist > max_sl_atr * atr:
-            return None
-
-        # Opposing zones (resistances) above entry
-        resistances = [z for z in zones if (getattr(z, "kind", "") == "RESISTANCE" or (isinstance(z, dict) and z.get("kind") == "RESISTANCE"))]
-        qualified_resists = [z for z in resistances if (getattr(z, "low", z.get("low", 0.0) if isinstance(z, dict) else 0.0) >= entry)]
-        if not qualified_resists:
-            return None
-
-        # Sort resistances ascending by price
-        qualified_resists.sort(key=lambda z: getattr(z, "low", z.get("low", 0.0) if isinstance(z, dict) else 0.0))
-        nearest_res = qualified_resists[0]
-        res_low = float(getattr(nearest_res, "low", nearest_res.get("low", 0.0) if isinstance(nearest_res, dict) else 0.0))
-        dist_to_res = res_low - entry
-
-        # Gate 2: Opposing zone too close check
-        if dist_to_res < opposing_zone_atr_buffer * sl_dist:
-            return None
-
-        t1 = res_low - 0.05 * atr
-        t1_dist = t1 - entry
-
-        # Gate 3: T1 distance >= 1.6x SL distance
-        if t1_dist < target_r_ratio * sl_dist:
-            return None
-
-        # T2: Next strong resistance or 2.5x R extension
-        if len(qualified_resists) > 1:
-            next_res = qualified_resists[1]
-            t2 = float(getattr(next_res, "low", next_res.get("low", 0.0) if isinstance(next_res, dict) else 0.0)) - 0.05 * atr
-        else:
-            t2 = entry + 2.5 * sl_dist
-
-        r_t1 = round(t1_dist / sl_dist, 2)
-        return {
-            "sl": round(sl, 2),
-            "t1": round(t1, 2),
-            "t2": round(t2, 2),
-            "r_t1": r_t1,
-            "sl_distance": round(sl_dist, 2),
-        }
     else:
-        # SHORT: Mirror image
-        resistances = [z for z in zones if (getattr(z, "kind", "") == "RESISTANCE" or (isinstance(z, dict) and z.get("kind") == "RESISTANCE"))]
-        qualified_resists = [z for z in resistances if (getattr(z, "low", z.get("low", 0.0) if isinstance(z, dict) else 0.0) >= entry)]
-        if not qualified_resists:
-            return None
-
-        # Nearest resistance above entry
-        nearest_res = min(qualified_resists, key=lambda z: getattr(z, "low", z.get("low", 0.0) if isinstance(z, dict) else 0.0))
-        res_high = float(getattr(nearest_res, "high", nearest_res.get("high", 0.0) if isinstance(nearest_res, dict) else 0.0))
-        sl = res_high + 0.25 * atr
+        anchor = min(sl_zones, key=lambda z: float(_zone_val(z, "low", 0.0)))
+        sl = float(_zone_val(anchor, "high", 0.0)) + 0.25 * atr
         sl_dist = sl - entry
 
-        # Gate 1: SL distance within 0.75 - 2.0x ATR
-        if sl_dist < min_sl_atr * atr or sl_dist > max_sl_atr * atr:
-            return None
+    # Gate 1: SL distance within [min_sl_atr, max_sl_atr] * ATR
+    if sl_dist < min_sl_atr * atr or sl_dist > max_sl_atr * atr:
+        return None
 
-        # Opposing zones (supports) below entry
-        supports = [z for z in zones if (getattr(z, "kind", "") == "SUPPORT" or (isinstance(z, dict) and z.get("kind") == "SUPPORT"))]
-        qualified_supports = [z for z in supports if (getattr(z, "high", z.get("high", 0.0) if isinstance(z, dict) else 0.0) <= entry)]
-        if not qualified_supports:
-            return None
+    # Opposing zones ahead of entry
+    opp_zones = [
+        z for z in zones
+        if _zone_val(z, "kind", "") == opp_kind
+        and (float(_zone_val(z, "low", 0.0)) >= entry if is_long else float(_zone_val(z, "high", 0.0)) <= entry)
+    ]
 
-        # Sort supports descending by price
-        qualified_supports.sort(key=lambda z: getattr(z, "high", z.get("high", 0.0) if isinstance(z, dict) else 0.0), reverse=True)
-        nearest_sup = qualified_supports[0]
-        sup_high = float(getattr(nearest_sup, "high", nearest_sup.get("high", 0.0) if isinstance(nearest_sup, dict) else 0.0))
-        dist_to_sup = entry - sup_high
+    if not opp_zones:
+        # Blue-sky / breakout fallback: clear air ahead, project fixed R targets
+        t1 = entry + dir_sign * target_r_ratio * sl_dist
+        t2 = entry + dir_sign * 2.5 * sl_dist
+        r_t1 = round(target_r_ratio, 2)
+    else:
+        opp_edge_key = "low" if is_long else "high"
+        opp_zones.sort(key=lambda z: float(_zone_val(z, opp_edge_key, 0.0)), reverse=not is_long)
+        nearest_edge = float(_zone_val(opp_zones[0], opp_edge_key, 0.0))
+        dist_to_opp = dir_sign * (nearest_edge - entry)
 
         # Gate 2: Opposing zone too close check
-        if dist_to_sup < opposing_zone_atr_buffer * sl_dist:
+        if dist_to_opp < opposing_zone_atr_buffer * sl_dist:
             return None
 
-        t1 = sup_high + 0.05 * atr
-        t1_dist = entry - t1
+        t1 = nearest_edge - dir_sign * 0.05 * atr
+        t1_dist = dir_sign * (t1 - entry)
 
-        # Gate 3: T1 distance >= 1.6x SL distance
+        # Gate 3: T1 distance >= target_r_ratio * SL distance
         if t1_dist < target_r_ratio * sl_dist:
             return None
 
-        # T2: Next strong support or 2.5x R extension
-        if len(qualified_supports) > 1:
-            next_sup = qualified_supports[1]
-            t2 = float(getattr(next_sup, "high", next_sup.get("high", 0.0) if isinstance(next_sup, dict) else 0.0)) + 0.05 * atr
+        if len(opp_zones) > 1:
+            next_edge = float(_zone_val(opp_zones[1], opp_edge_key, 0.0))
+            t2 = next_edge - dir_sign * 0.05 * atr
         else:
-            t2 = entry - 2.5 * sl_dist
+            t2 = entry + dir_sign * 2.5 * sl_dist
 
         r_t1 = round(t1_dist / sl_dist, 2)
-        return {
-            "sl": round(sl, 2),
-            "t1": round(t1, 2),
-            "t2": round(t2, 2),
-            "r_t1": r_t1,
-            "sl_distance": round(sl_dist, 2),
-        }
+
+    return {
+        "sl": round(sl, 2),
+        "t1": round(t1, 2),
+        "t2": round(t2, 2),
+        "r_t1": r_t1,
+        "sl_distance": round(sl_dist, 2),
+    }
 

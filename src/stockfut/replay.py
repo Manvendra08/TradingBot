@@ -178,6 +178,42 @@ class ReplayEngine:
             days_held=d_idx - pos["entry_idx"],
         )
 
+    @staticmethod
+    def _prepare_day_features(
+        symbol_daily_data: Dict[str, List[Dict[str, Any]]],
+        index_daily: Optional[List[Dict[str, Any]]],
+        curr_date: str,
+    ) -> Tuple[str, Dict[str, Tuple[List[Dict[str, Any]], Dict[str, Any]]]]:
+        """Compute market regime and cross-universe features up to `curr_date` without lookahead."""
+        idx_slice: List[Dict[str, Any]] = []
+        regime = "NEUTRAL"
+        if index_daily:
+            idx_slice = [b for b in index_daily if b["date"] <= curr_date]
+            if len(idx_slice) >= 50:
+                regime = market_regime(index_daily=idx_slice)
+
+        histories: Dict[str, List[Dict[str, Any]]] = {}
+        univ_20d_rets: List[float] = []
+        for sym, bars in symbol_daily_data.items():
+            h = [b for b in bars if b["date"] <= curr_date]
+            if len(h) < 25:
+                continue
+            histories[sym] = h
+            c0, c1 = float(h[-20]["close"]), float(h[-1]["close"])
+            univ_20d_rets.append((c1 - c0) / c0 * 100.0 if c0 > 0 else 0.0)
+
+        out: Dict[str, Tuple[List[Dict[str, Any]], Dict[str, Any]]] = {}
+        for sym, h in histories.items():
+            feat = compute_features(
+                sym,
+                h,
+                index_daily=idx_slice or None,
+                universe_20d_returns=univ_20d_rets or None,
+            )
+            if feat:
+                out[sym] = (h, feat)
+        return regime, out
+
     def _step_exits(
         self,
         open_positions: List[Dict[str, Any]],
@@ -188,6 +224,11 @@ class ReplayEngine:
         trades: List[ReplayTrade],
     ) -> List[Dict[str, Any]]:
         remaining_positions: List[Dict[str, Any]] = []
+        try:
+            now_dt = datetime.strptime(curr_date, "%Y-%m-%d").replace(hour=15, minute=25, tzinfo=_IST)
+        except Exception:
+            now_dt = None
+
         for pos in open_positions:
             sym = pos["symbol"]
             sym_bars = symbol_daily_data.get(sym, [])
@@ -209,13 +250,22 @@ class ReplayEngine:
                 trade=pos,
                 market=market_snapshot,
                 last_daily_bar=prev_bar,
+                now=now_dt,
             )
             if dec and dec.action == "EXIT_ALL":
-                exit_p = float(curr_bar["open"]) if dec.rule == "GAP_THROUGH" else float(curr_bar["close"])
-                if dec.rule == "HARD_STOP":
+                if dec.rule == "GAP_THROUGH":
+                    exit_p = float(curr_bar["open"])
+                elif dec.rule == "HARD_STOP":
                     exit_p = pos["sl"]
+                elif dec.rule == "T2_HIT":
+                    exit_p = pos["t2"]
+                else:
+                    exit_p = float(curr_bar["close"])
                 trades.append(self._close_pos_record(pos, exit_p, curr_date, d_idx, dec.rule))
             elif dec and dec.action == "PARTIAL_T1":
+                t1_lots = int(pos.get("t1_lots") or 1)
+                t1_rec = {**pos, "remaining_lots": t1_lots, "lots": t1_lots}
+                trades.append(self._close_pos_record(t1_rec, pos["t1"], curr_date, d_idx, "T1_HIT"))
                 pos["status"] = "PARTIAL"
                 pos["remaining_lots"] = pos["t2_lots"]
                 pos["remaining_qty"] = pos["t2_lots"] * pos["lot_size"]
@@ -318,7 +368,13 @@ class ReplayEngine:
 
         budget_pct = float(self.cfg.get("risk_budget_pct", 0.75))
         max_risk_mult = float(self.cfg.get("max_risk_multiplier", 1.25))
-        target_r_ratio = float(self.cfg.get("target_r_ratio", 1.6))
+        min_sl_atr = float(self.cfg.get("sl_atr_min", 0.55))
+        max_sl_atr = float(self.cfg.get("sl_atr_max", 2.0))
+        opp_buf = float(self.cfg.get("opposing_zone_atr_buffer", 0.5))
+        target_r_ratio = float(self.cfg.get("target_r_ratio", 1.5))
+        min_sl_atr = float(self.cfg.get("sl_atr_min", 0.55))
+        max_sl_atr = float(self.cfg.get("sl_atr_max", 2.0))
+        opp_buf = float(self.cfg.get("opposing_zone_atr_buffer", 0.5))
 
         armed_queue: List[WatchRow] = []
 
@@ -377,6 +433,7 @@ class ReplayEngine:
                     "symbol": sym,
                     "side": row.side,
                     "entry_date": curr_date,
+                    "entry_time": curr_date,
                     "entry_idx": d_idx,
                     "entry_price": fill_price,
                     "lots": row.lots,
@@ -389,7 +446,7 @@ class ReplayEngine:
                     "t1": row.t1,
                     "t2": row.t2,
                     "sl_distance": abs(fill_price - row.sl),
-                    "atr": abs(fill_price - row.sl),
+                    "atr": float(row.atr or abs(fill_price - row.sl)),
                     "status": "OPEN",
                 }
                 open_positions.append(new_pos)
@@ -399,22 +456,10 @@ class ReplayEngine:
             armed_queue = []
 
             # 3. EVENING (19:30): Run EOD Scan on completed daily bars
-            regime = "NEUTRAL"
-            if index_daily:
-                idx_slice = [b for b in index_daily if b["date"] <= curr_date]
-                if len(idx_slice) >= 50:
-                    regime = market_regime(index_daily=idx_slice)
+            regime, day_features = self._prepare_day_features(symbol_daily_data, index_daily, curr_date)
 
-            for sym, bars in symbol_daily_data.items():
+            for sym, (history, feat) in day_features.items():
                 funnel["scanned"] += 1
-                history = [b for b in bars if b["date"] <= curr_date]
-                if len(history) < 25:
-                    continue
-
-                feat = compute_features(sym, history)
-                if not feat:
-                    continue
-
                 lot_size = lot_sizes.get(sym, 1)
                 atr = float(feat["atr14"])
 
@@ -427,7 +472,7 @@ class ReplayEngine:
                 perm = matrix_permission(b_lbl, regime, cfg=self.cfg)
                 if not perm:
                     continue
-                side, min_score = perm
+                side, _min_score = perm
 
                 rev = is_daily_reversal(side=side, daily=history, zones=zones, atr=atr, oi_flow_20d=feat["oi_flow_20d"])
                 if not rev:
@@ -435,7 +480,16 @@ class ReplayEngine:
                 funnel["armed"] += 1
 
                 entry_p = float(history[-1]["close"])
-                plan = calculate_future_sl_target(entry=entry_p, side=side, zones=zones, atr=atr, target_r_ratio=target_r_ratio)
+                plan = calculate_future_sl_target(
+                    entry=entry_p,
+                    side=side,
+                    zones=zones,
+                    atr=atr,
+                    target_r_ratio=target_r_ratio,
+                    min_sl_atr=min_sl_atr,
+                    max_sl_atr=max_sl_atr,
+                    opposing_zone_atr_buffer=opp_buf,
+                )
                 if not plan:
                     continue
                 funnel["geometry_pass"] += 1
@@ -512,6 +566,9 @@ class ReplayEngine:
         funnel_b = {"scanned": 0, "candidate": 0, "triggered_3h": 0, "geometry_pass": 0, "filled": 0}
         budget_pct = float(self.cfg.get("risk_budget_pct", 0.75))
         max_risk_mult = float(self.cfg.get("max_risk_multiplier", 1.25))
+        min_sl_atr = float(self.cfg.get("sl_atr_min", 0.55))
+        max_sl_atr = float(self.cfg.get("sl_atr_max", 2.0))
+        opp_buf = float(self.cfg.get("opposing_zone_atr_buffer", 0.5))
 
         for d_idx in range(start_idx, len(all_dates)):
             curr_date = all_dates[d_idx]
@@ -558,6 +615,9 @@ class ReplayEngine:
                     zones=zones,
                     atr=atr,
                     target_r_ratio=midday_min_r,
+                    min_sl_atr=min_sl_atr,
+                    max_sl_atr=max_sl_atr,
+                    opposing_zone_atr_buffer=opp_buf,
                 )
                 if not plan:
                     continue
@@ -586,6 +646,7 @@ class ReplayEngine:
                     "symbol": sym,
                     "side": side,
                     "entry_date": curr_date,
+                    "entry_time": curr_date,
                     "entry_idx": d_idx,
                     "entry_price": c3,
                     "lots": lots,
@@ -615,30 +676,35 @@ class ReplayEngine:
                         },
                     )
                     if dec_aft and dec_aft.action == "EXIT_ALL":
-                        exit_p = aft_3h["open"] if dec_aft.rule == "GAP_THROUGH" else (new_pos["sl"] if dec_aft.rule == "HARD_STOP" else aft_3h["close"])
+                        if dec_aft.rule == "GAP_THROUGH":
+                            exit_p = aft_3h["open"]
+                        elif dec_aft.rule == "HARD_STOP":
+                            exit_p = new_pos["sl"]
+                        elif dec_aft.rule == "T2_HIT":
+                            exit_p = new_pos["t2"]
+                        else:
+                            exit_p = aft_3h["close"]
                         trades_b.append(self._close_pos_record(new_pos, exit_p, curr_date, d_idx, dec_aft.rule))
                         funnel_b["filled"] += 1
                         continue
+                    if dec_aft and dec_aft.action == "PARTIAL_T1":
+                        t1_rec = {**new_pos, "remaining_lots": t1_lots, "lots": t1_lots}
+                        trades_b.append(self._close_pos_record(t1_rec, new_pos["t1"], curr_date, d_idx, "T1_HIT"))
+                        new_pos["status"] = "PARTIAL"
+                        new_pos["remaining_lots"] = t2_lots
+                        new_pos["remaining_qty"] = t2_lots * lot_size
+                        if dec_aft.new_sl:
+                            new_pos["sl"] = dec_aft.new_sl
                 open_positions.append(new_pos)
                 open_syms.add(sym)
                 funnel_b["filled"] += 1
 
             # 19:30 EOD: Select tomorrow's CANDIDATE pool
             candidates = []
-            regime = "NEUTRAL"
-            if index_daily:
-                idx_slice = [b for b in index_daily if b["date"] <= curr_date]
-                if len(idx_slice) >= 50:
-                    regime = market_regime(index_daily=idx_slice)
+            regime, day_features = self._prepare_day_features(symbol_daily_data, index_daily, curr_date)
 
-            for sym, bars in symbol_daily_data.items():
+            for sym, (history, feat) in day_features.items():
                 funnel_b["scanned"] += 1
-                history = [b for b in bars if b["date"] <= curr_date]
-                if len(history) < 25:
-                    continue
-                feat = compute_features(sym, history)
-                if not feat:
-                    continue
                 atr = float(feat["atr14"])
                 zones = build_zones(history, atr=atr)
                 if not zones:

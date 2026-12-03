@@ -412,7 +412,10 @@ def build_watchlist(
     """
     config = cfg or load_stockfut_config()
     budget_pct = float(config.get("risk_budget_pct", 0.75))
-    target_r_ratio = float(config.get("target_r_ratio", 1.6))
+    target_r_ratio = float(config.get("target_r_ratio", 1.5))
+    min_sl_atr = float(config.get("sl_atr_min", 0.55))
+    max_sl_atr = float(config.get("sl_atr_max", 2.0))
+    opp_buf = float(config.get("opposing_zone_atr_buffer", 0.5))
     max_risk_mult = float(config.get("max_risk_multiplier", 1.25))
     excluded = {s.upper() for s in (exclude_symbols or set())}
 
@@ -468,6 +471,9 @@ def build_watchlist(
             zones=fut_zones,
             atr=atr,
             target_r_ratio=target_r_ratio,
+            min_sl_atr=min_sl_atr,
+            max_sl_atr=max_sl_atr,
+            opposing_zone_atr_buffer=opp_buf,
         )
         if not plan:
             log_stockfut_decision(

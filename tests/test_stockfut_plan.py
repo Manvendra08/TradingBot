@@ -93,7 +93,23 @@ def test_short_is_mirror_of_long():
     ]
     plan = calculate_future_sl_target(entry=1000.0, side="SHORT", zones=zones, atr=20.0)
     assert plan is not None
-    assert plan["sl"] == 1025.0
+    assert plan["sl"] == 1027.0
     assert plan["t1"] == 951.0
     assert plan["t2"] == 901.0
-    assert plan["r_t1"] >= 1.6
+    assert plan["r_t1"] >= 1.5
+
+
+def test_tight_support_sl_and_bluesky_fallback():
+    # Entry tight to support (0.55x ATR) with no overhead resistance (breakout)
+    zones = [Zone(low=994.0, high=998.0, kind="SUPPORT", strength=3)]
+    # sl = 994 - 0.25*20 = 989 -> sl_dist = 11 (0.55x ATR)
+    plan = calculate_future_sl_target(entry=1000.0, side="LONG", zones=zones, atr=20.0)
+    assert plan is not None
+    assert plan["sl"] == 989.0
+    assert plan["r_t1"] == 1.5
+    assert plan["t1"] == 1016.5
+    assert plan["t2"] == 1027.5
+
+    # Shorter than 0.55x ATR (e.g. 0.45x ATR) still rejected
+    too_tight = [Zone(low=996.0, high=999.0, kind="SUPPORT", strength=3)]
+    assert calculate_future_sl_target(entry=1000.0, side="LONG", zones=too_tight, atr=20.0) is None
