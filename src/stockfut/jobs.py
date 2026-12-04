@@ -411,11 +411,21 @@ def job_stockfut_midday_retry() -> None:
     fills: List[Dict[str, Any]] = []
     rejections: List[Dict[str, Any]] = []
 
+    def _combine_skip_reason(prev: Optional[str], curr: str) -> str:
+        prev_s = str(prev or "").strip()
+        if not prev_s or prev_s == curr:
+            return curr
+        if prev_s.startswith("09:30:"):
+            return f"{prev_s} | 12:20: {curr}"
+        return f"09:30: {prev_s} | 12:20: {curr}"
+
     for r_dict in retry_rows:
         row = _watchlist_dict_to_row(r_dict)
+        prev_skip = r_dict.get("skip_reason")
         if row.symbol.upper() in open_symbols:
-            update_stockfut_watchlist_status(r_dict["id"], status="EXPIRED", skip_reason="ALREADY_OPEN")
-            rejections.append({"symbol": row.symbol, "reason": "ALREADY_OPEN"})
+            combined = _combine_skip_reason(prev_skip, "ALREADY_OPEN")
+            update_stockfut_watchlist_status(r_dict["id"], status="EXPIRED", skip_reason=combined)
+            rejections.append({"symbol": row.symbol, "reason": combined})
             continue
 
         quote = live_quotes.get(row.tradingsymbol)
@@ -434,8 +444,9 @@ def job_stockfut_midday_retry() -> None:
             cfg=cfg,
         )
         if not passed_mid:
-            update_stockfut_watchlist_status(r_dict["id"], status="EXPIRED", skip_reason=mid_reason)
-            rejections.append({"symbol": row.symbol, "reason": mid_reason})
+            combined = _combine_skip_reason(prev_skip, mid_reason)
+            update_stockfut_watchlist_status(r_dict["id"], status="EXPIRED", skip_reason=combined)
+            rejections.append({"symbol": row.symbol, "reason": combined})
             continue
 
         c_cand = {
@@ -449,8 +460,9 @@ def job_stockfut_midday_retry() -> None:
             c_cand, refreshed_open, equity=equity, cfg=cfg, sector_map=sector_map
         )
         if not passed_risk:
-            update_stockfut_watchlist_status(r_dict["id"], status="EXPIRED", skip_reason=risk_reason)
-            rejections.append({"symbol": row.symbol, "reason": risk_reason})
+            combined = _combine_skip_reason(prev_skip, risk_reason)
+            update_stockfut_watchlist_status(r_dict["id"], status="EXPIRED", skip_reason=combined)
+            rejections.append({"symbol": row.symbol, "reason": combined})
             continue
 
         trade_id = executor.enter(row, quote=quote, order_tag=f"SF_PAPER_1220_RETRY_{row.symbol}")

@@ -4043,6 +4043,42 @@ def get_latest_stockfut_watchlist(scan_date: str | None = None) -> list[dict]:
         return [dict(r) for r in rows]
 
 
+def get_stockfut_watchlist_history(limit: int = 100, status_filter: str | None = None) -> list[dict]:
+    """Retrieve historical watchlist rows across all scan dates for rejection pattern analysis."""
+    safe_limit = max(1, min(int(limit), 500))
+    with get_read_conn() as conn:
+        if status_filter and status_filter.upper() == "REJECTED":
+            rows = conn.execute(
+                """
+                SELECT * FROM stockfut_watchlist
+                WHERE status IN ('SKIPPED', 'EXPIRED', 'CANCELLED')
+                ORDER BY scan_date DESC, score DESC, id DESC
+                LIMIT ?
+                """,
+                (safe_limit,),
+            ).fetchall()
+        elif status_filter and status_filter.upper() != "ALL":
+            rows = conn.execute(
+                """
+                SELECT * FROM stockfut_watchlist
+                WHERE status = ?
+                ORDER BY scan_date DESC, score DESC, id DESC
+                LIMIT ?
+                """,
+                (status_filter.upper(), safe_limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM stockfut_watchlist
+                ORDER BY scan_date DESC, score DESC, id DESC
+                LIMIT ?
+                """,
+                (safe_limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+
 def update_stockfut_watchlist_status(watchlist_id: int, status: str, skip_reason: str | None = None) -> None:
     """Update the status of a watchlist row."""
     with get_conn() as conn:

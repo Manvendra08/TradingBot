@@ -508,6 +508,45 @@
                 </div>
             </section>
 
+            <!-- ── Watchlist Rejection History & Pattern Audit ── -->
+            <section class="card">
+                <div class="card-header">
+                    <div class="card-title">
+                        <span>WATCHLIST REJECTION HISTORY & PATTERN AUDIT</span>
+                        <span class="badge badge-yellow" id="wl-history-badge">0 PRESERVED</span>
+                    </div>
+                    <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+                        <button class="btn btn-sm" data-wl-filter="ALL" onclick="setWatchlistHistoryFilter('ALL')">All</button>
+                        <button class="btn btn-sm" data-wl-filter="REJECTED" onclick="setWatchlistHistoryFilter('REJECTED')">Rejected</button>
+                        <button class="btn btn-sm" data-wl-filter="RETRY" onclick="setWatchlistHistoryFilter('RETRY')">Retry</button>
+                        <button class="btn btn-sm" data-wl-filter="TRIGGERED" onclick="setWatchlistHistoryFilter('TRIGGERED')">Triggered</button>
+                    </div>
+                </div>
+                <div id="wl-rejection-patterns" style="display:flex; gap:8px; flex-wrap:wrap; padding:10px 16px; border-bottom:1px solid var(--border); font-size:12px;">
+                    <span style="color:var(--text-dim);">Loading rejection patterns...</span>
+                </div>
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Scan Date</th>
+                                <th>Symbol</th>
+                                <th>Direction</th>
+                                <th>Score</th>
+                                <th>Planned Entry</th>
+                                <th>SL / T1</th>
+                                <th>R:R</th>
+                                <th>Status</th>
+                                <th>Rejection / Outcome Reason</th>
+                            </tr>
+                        </thead>
+                        <tbody id="watchlist-history-tbody">
+                            <tr><td colspan="9" class="empty-row">Loading preserved watchlist history...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+
             <!-- ── Dual Column: Risk Gauges + Equity Curve ── -->
             <div class="dual-col">
                 <!-- Portfolio Risk & Stress Gauges -->
@@ -702,7 +741,7 @@
 
                     tbody.innerHTML = d.watchlist.map(w => {
                         const sideBadge = w.side === "LONG" ? "badge-green" : "badge-red";
-                        const statusBadge = w.status === "ARMED" ? "badge-green" : (w.status === "TRIGGERED" ? "badge-blue" : "badge-yellow");
+                        const statusBadge = w.status === "ARMED" ? "badge-green" : (w.status === "TRIGGERED" ? "badge-blue" : ((w.status === "SKIPPED" || w.status === "EXPIRED" || w.status === "CANCELLED") ? "badge-red" : "badge-yellow"));
                         const riskPerLot = Math.abs(w.planned_entry - w.sl) * w.lot_size;
                         return `
                             <tr>
@@ -724,6 +763,61 @@
                     }).join("");
                 } catch (e) {
                     console.error("Watchlist fetch error:", e);
+                }
+            }
+
+            let wlHistoryFilter = "ALL";
+            function setWatchlistHistoryFilter(filter) {
+                wlHistoryFilter = filter;
+                document.querySelectorAll("[data-wl-filter]").forEach(btn => {
+                    const active = btn.getAttribute("data-wl-filter") === filter;
+                    btn.style.borderColor = active ? "var(--accent)" : "";
+                    btn.style.color = active ? "var(--accent)" : "";
+                });
+                fetchWatchlistHistory();
+            }
+
+            async function fetchWatchlistHistory() {
+                try {
+                    const res = await fetch(`/api/futures/watchlist/history?status=${encodeURIComponent(wlHistoryFilter)}&limit=100`);
+                    if (!res.ok) return;
+                    const d = await res.json();
+                    document.getElementById("wl-history-badge").textContent = `${d.total_preserved || 0} PRESERVED · ${d.total_rejections || 0} REJECTED`;
+
+                    const patEl = document.getElementById("wl-rejection-patterns");
+                    if (d.rejection_summary && d.rejection_summary.length > 0) {
+                        patEl.innerHTML = '<span style="color:var(--text-dim); font-weight:600; margin-right:4px;">REJECTION PATTERNS:</span>' +
+                            d.rejection_summary.map(p => `<span class="badge badge-red">${p.reason}: ${p.count} (${p.pct}%)</span>`).join("");
+                    } else {
+                        patEl.innerHTML = '<span style="color:var(--text-dim);">No rejected watchlist setups recorded yet.</span>';
+                    }
+
+                    const tbody = document.getElementById("watchlist-history-tbody");
+                    if (!d.items || d.items.length === 0) {
+                        tbody.innerHTML = '<tr><td colspan="9" class="empty-row">No preserved watchlist records match this filter.</td></tr>';
+                        return;
+                    }
+
+                    tbody.innerHTML = d.items.map(w => {
+                        const sideBadge = w.side === "LONG" ? "badge-green" : "badge-red";
+                        const statusBadge = w.status === "ARMED" ? "badge-green" : (w.status === "TRIGGERED" ? "badge-blue" : ((w.status === "SKIPPED" || w.status === "EXPIRED" || w.status === "CANCELLED") ? "badge-red" : "badge-yellow"));
+                        const outcome = w.skip_reason || (w.status === "TRIGGERED" ? "Executed" : (w.status === "ARMED" ? "Awaiting 09:30" : "—"));
+                        return `
+                            <tr>
+                                <td style="font-family:var(--mono);">${w.scan_date}</td>
+                                <td><b>${w.symbol}</b></td>
+                                <td><span class="badge ${sideBadge}">${w.side}</span></td>
+                                <td><b>${w.score}/100</b></td>
+                                <td>₹${Number(w.planned_entry).toFixed(2)}</td>
+                                <td style="font-family:var(--mono); font-size:12px;">₹${Number(w.sl).toFixed(2)} / ₹${Number(w.t1).toFixed(2)}</td>
+                                <td>${Number(w.r_multiple || 0).toFixed(2)}R</td>
+                                <td><span class="badge ${statusBadge}">${w.status}</span></td>
+                                <td style="color:${w.skip_reason ? 'var(--red, #ef4444)' : 'var(--text-dim)'}; font-family:var(--mono); font-size:12px;">${outcome}</td>
+                            </tr>
+                        `;
+                    }).join("");
+                } catch (e) {
+                    console.error("Watchlist history fetch error:", e);
                 }
             }
 
@@ -908,6 +1002,7 @@
                 fetchOverview();
                 fetchPositions();
                 fetchWatchlist();
+                fetchWatchlistHistory();
                 fetchRisk();
                 fetchPerformance();
                 fetchTrades();

@@ -5569,6 +5569,52 @@ async def get_futures_watchlist(date: str = ""):
     return {"scan_date": date_str, "count": len(watchlist), "watchlist": watchlist}
 
 
+@app.get("/api/futures/watchlist/history")
+async def get_futures_watchlist_history(status: str = "ALL", limit: int = 100):
+    """Historical EOD ARMED watchlist across all scan dates with rejection pattern breakdown."""
+    from src.models.schema import get_stockfut_watchlist_history
+
+    all_items = get_stockfut_watchlist_history(limit=500, status_filter=None)
+    status_counts: dict[str, int] = {}
+    reason_counts: dict[str, int] = {}
+    total_rejections = 0
+
+    for item in all_items:
+        st = str(item.get("status") or "UNKNOWN").upper()
+        status_counts[st] = status_counts.get(st, 0) + 1
+        raw_reason = str(item.get("skip_reason") or "").strip()
+        if raw_reason and st in ("SKIPPED", "EXPIRED", "CANCELLED", "RETRY"):
+            total_rejections += 1
+            # Extract individual stage reasons (handles "09:30: X (...) | 12:20: Y (...)")
+            for part in raw_reason.split("|"):
+                cleaned = part.strip()
+                if cleaned.startswith("09:30:") or cleaned.startswith("12:20:"):
+                    cleaned = cleaned.split(":", 2)[-1].strip()
+                code = cleaned.split("(")[0].strip().split(" ")[0].strip()
+                if code:
+                    reason_counts[code] = reason_counts.get(code, 0) + 1
+
+    reason_total = sum(reason_counts.values()) or 1
+    rejection_summary = [
+        {
+            "reason": k,
+            "count": v,
+            "pct": round((v / reason_total) * 100, 1),
+        }
+        for k, v in sorted(reason_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+
+    filtered = get_stockfut_watchlist_history(limit=limit, status_filter=status)
+    return {
+        "count": len(filtered),
+        "total_preserved": len(all_items),
+        "total_rejections": total_rejections,
+        "status_counts": status_counts,
+        "rejection_summary": rejection_summary,
+        "items": filtered,
+    }
+
+
 @app.get("/api/futures/positions")
 async def get_futures_positions():
     """Active open futures positions with live P&L and GTT state."""
