@@ -29,13 +29,13 @@ def build_eod_watchlist_digest(
     """Format the 19:35 IST EOD Watchlist Telegram digest."""
     armed = [w for w in watchlist if w.get("status") == "ARMED"]
     lines = [
-        f"🎯 <b>STOCK FUTURES EOD WATCHLIST</b> | {date_str}",
-        f"📊 <b>Regime:</b> <code>{regime}</code> | <b>ARMED:</b> {len(armed)}/{len(watchlist)}",
+        f"🎯 *STOCK FUTURES EOD WATCHLIST* | {date_str}",
+        f"📊 *Regime:* `{regime}` | *ARMED:* {len(armed)}/{len(watchlist)}",
         "──────────────────────────",
     ]
 
     if not armed:
-        lines.append("<i>No ARMED setups qualified for tomorrow's 09:30 open.</i>")
+        lines.append("_No ARMED setups qualified for tomorrow's 09:30 open._")
     else:
         # Show top 5 armed sorted by score
         sorted_armed = sorted(armed, key=lambda x: x.get("score", 0), reverse=True)[:5]
@@ -54,13 +54,13 @@ def build_eod_watchlist_digest(
             lots_str = f"Lots: {lots} (Size: {lot})" if lots else f"Lot Size: {lot}"
 
             lines.append(
-                f"{icon} <b>{sym}</b> ({direction} • {setup}) [Score {score}/100]\n"
+                f"{icon} *{sym}* ({direction} • {setup}) [Score {score}/100]\n"
                 f"   Entry: ₹{entry:.2f} | SL: ₹{sl:.2f} | T1: ₹{t1:.2f}\n"
                 f"   {lots_str} | Risk/Lot: ₹{risk:,.0f}"
             )
 
     lines.append("──────────────────────────")
-    lines.append("⚡ <i>Execution scheduled at 09:30 IST via Marketable Limit Orders.</i>")
+    lines.append("⚡ _Execution scheduled at 09:30 IST via marketable limit orders._")
     return "\n".join(lines)
 
 
@@ -74,13 +74,13 @@ def build_morning_execution_digest(
     """Format the 09:30 / 12:20 IST Execution Telegram digest."""
     title = "STOCK FUTURES MIDDAY RETRY" if "12:20" in window_label else "STOCK FUTURES MORNING EXECUTION"
     lines = [
-        f"⚡ <b>{title}</b> | {date_str} {window_label}",
-        f"💼 <b>Active Portfolio:</b> {len(open_trades)}/6 open positions",
+        f"⚡ *{title}* | {date_str} {window_label}",
+        f"💼 *Active Portfolio:* {len(open_trades)}/6 open positions",
         "──────────────────────────",
     ]
 
     if fills:
-        lines.append(f"<b>FILLED ENTRIES ({len(fills)}):</b>")
+        lines.append(f"*FILLED ENTRIES ({len(fills)}):*")
         for f in fills:
             sym = f.get("tradingsymbol", f.get("symbol", ""))
             side = f.get("direction", "")
@@ -90,17 +90,17 @@ def build_morning_execution_digest(
             sl = f.get("sl_price", 0.0)
             t1 = f.get("t1_price", 0.0)
             lines.append(
-                f"  {icon} <b>{sym}</b> {side} {lots} lots @ ₹{px:.2f} (SL: ₹{sl:.2f}, T1: ₹{t1:.2f})"
+                f"  {icon} *{sym}* {side} {lots} lots @ ₹{px:.2f} (SL: ₹{sl:.2f}, T1: ₹{t1:.2f})"
             )
     else:
-        lines.append("<i>No new entries filled this morning.</i>")
+        lines.append("_No new entries filled this morning._")
 
     if rejections:
-        lines.append("\n<b>SKIPPED / REJECTED:</b>")
+        lines.append("\n*SKIPPED / REJECTED:*")
         for r in rejections[:5]:
             sym = r.get("symbol", "")
             reason = r.get("reason", "UNKNOWN")
-            lines.append(f"  ⚠️ <b>{sym}</b>: <code>{reason}</code>")
+            lines.append(f"  ⚠️ *{sym}*: `{reason}`")
 
     lines.append("──────────────────────────")
     return "\n".join(lines)
@@ -119,34 +119,34 @@ def build_trade_event_digest(
 
     if event_type == "SL_HIT":
         return (
-            f"🛑 <b>STOCK FUTURES STOP LOSS HIT</b>\n"
-            f"<b>{sym}</b> {side} position stopped out.\n"
-            f"Exit: ₹{trade.get('exit_price', 0.0):.2f} | Realized P&L: <b>{pnl_str}</b>\n"
+            f"🛑 *STOCK FUTURES STOP LOSS HIT*\n"
+            f"*{sym}* {side} position stopped out.\n"
+            f"Exit: ₹{trade.get('exit_price', 0.0):.2f} | Realized P&L: *{pnl_str}*\n"
             f"Reason: {detail or 'Hard SL breach'}"
         )
     elif event_type == "T1_HIT":
         return (
-            f"🎯 <b>STOCK FUTURES TARGET 1 HIT</b>\n"
-            f"<b>{sym}</b> {side} reached Target 1 (1.6R+).\n"
-            f"Partial exit (50% lots) locked | Realized P&L: <b>{pnl_str}</b>\n"
+            f"🎯 *STOCK FUTURES TARGET 1 HIT*\n"
+            f"*{sym}* {side} reached Target 1 (1.6R+).\n"
+            f"Partial exit (50% lots) locked | Realized P&L: *{pnl_str}*\n"
             f"Runner stop moved to entry − 0.25x ATR."
         )
     elif event_type == "T2_HIT":
         return (
-            f"🏆 <b>STOCK FUTURES TARGET 2 (FINAL EXIT)</b>\n"
-            f"<b>{sym}</b> {side} runner reached final target.\n"
-            f"Position fully closed | Total Realized P&L: <b>{pnl_str}</b>"
+            f"🏆 *STOCK FUTURES TARGET 2 (FINAL EXIT)*\n"
+            f"*{sym}* {side} runner reached final target.\n"
+            f"Position fully closed | Total Realized P&L: *{pnl_str}*"
         )
     elif event_type == "BREAKER_TRIP":
         return (
-            f"🚨 <b>STOCK FUTURES CIRCUIT BREAKER TRIPPED</b>\n"
-            f"<b>Cause:</b> <code>{detail}</code>\n"
+            f"🚨 *STOCK FUTURES CIRCUIT BREAKER TRIPPED*\n"
+            f"*Cause:* `{detail}`\n"
             f"Trading system HALTED. No new entries permitted."
         )
     else:
         return (
-            f"ℹ️ <b>STOCK FUTURES EVENT: {event_type}</b>\n"
-            f"<b>{sym}</b>: {detail}"
+            f"ℹ️ *STOCK FUTURES EVENT: {event_type}*\n"
+            f"*{sym}*: {detail}"
         )
 
 
