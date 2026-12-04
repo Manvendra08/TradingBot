@@ -5323,7 +5323,7 @@
             async function closeMultiLegTrade(tradeRef) {
                 if (!confirm(`Are you sure you want to close multi-leg trade ${tradeRef}?`)) return;
                 try {
-                    const res = await fetch(`/api/multi_leg_trades/${tradeRef}`, { method: "DELETE" });
+                    const res = await fetch(`/api/multi_leg_trades/${tradeRef}/close`, { method: "POST" });
                     const data = await res.json();
                     if (data.ok) {
                         loadMultiLegTrades();
