@@ -688,6 +688,15 @@
                 }
             }
 
+            function formatEnteredAt(isoStr) {
+                if (!isoStr) return "—";
+                const m = String(isoStr).match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}:\d{2})/);
+                if (!m) return String(isoStr).substring(0, 16);
+                const months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+                const mon = months[Math.max(0, Math.min(11, parseInt(m[2], 10) - 1))];
+                return `${m[3]}-${mon} ${m[4]}`;
+            }
+
             async function fetchPositions() {
                 try {
                     const res = await fetch("/api/futures/positions");
@@ -716,7 +725,7 @@
                                 <td>₹${Number(p.t1_price).toFixed(2)}</td>
                                 <td>₹${Number(p.t2_price).toFixed(2)}</td>
                                 <td><span class="badge badge-blue">${p.gtt_status || "ACTIVE"}</span></td>
-                                <td style="color:var(--text-dim);">${(p.entered_at || "").substring(11, 16)}</td>
+                                <td style="color:var(--text-dim); font-family:var(--mono);">${formatEnteredAt(p.entered_at)}</td>
                             </tr>
                         `;
                     }).join("");
@@ -757,7 +766,7 @@
                                 <td>${w.lots} (size ${w.lot_size})</td>
                                 <td>₹${Number(riskPerLot).toLocaleString("en-IN", {maximumFractionDigits: 0})}</td>
                                 <td><span class="badge ${statusBadge}">${w.status}</span></td>
-                                <td style="color:var(--text-dim);">${w.skip_reason || "Ready for 09:30"}</td>
+                                <td style="color:var(--text-dim);">${w.skip_reason || (w.status === "TRIGGERED" ? "Executed" : "Ready for 09:30")}</td>
                             </tr>
                         `;
                     }).join("");
