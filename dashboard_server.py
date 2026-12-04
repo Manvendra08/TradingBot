@@ -275,6 +275,19 @@ def _db():
     return conn
 
 
+def _db_writable():
+    """Get a writable database connection for mutating operations."""
+    try:
+        from config.settings import DB_PATH as settings_db_path
+
+        db_p = settings_db_path
+    except ImportError:
+        db_p = DB_PATH
+    conn = sqlite3.connect(db_p, timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
 def _q(sql: str, params: tuple = ()):
     conn = None
     try:
@@ -2866,7 +2879,7 @@ async def delete_paper_trades(date_from: str = "", date_to: str = "", max_durati
 
     total_deleted = len(pt_to_del) + len(ml_to_del)
 
-    conn = _db()
+    conn = _db_writable()
     try:
         with conn:
             if pt_to_del:
@@ -2896,7 +2909,7 @@ async def delete_paper_trades(date_from: str = "", date_to: str = "", max_durati
 @app.delete("/api/paper_trades/{trade_id}", dependencies=[Depends(authenticate)])
 async def delete_paper_trade(trade_id: int):
     """Delete a single paper trade by ID."""
-    conn = _db()
+    conn = _db_writable()
     try:
         with conn:
             # Check trade exists
