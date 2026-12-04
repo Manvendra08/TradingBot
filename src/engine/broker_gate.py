@@ -102,9 +102,10 @@ def authorize_broker_execution(
         is_stockfut = True
 
     if is_stockfut:
+        from config.runtime_config import is_stockfut_live_enabled
         from config.stockfut_loader import load_stockfut_config
         sf_cfg = load_stockfut_config()
-        if not sf_cfg.get("stockfut_live_enabled", False):
+        if not is_protective_op and not (is_stockfut_live_enabled() or sf_cfg.get("stockfut_live_enabled", False)):
             return ExecutionAuthorization(
                 is_authorized=False,
                 is_shadow=False,

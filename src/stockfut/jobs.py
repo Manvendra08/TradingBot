@@ -42,7 +42,7 @@ from src.models.schema import (
     log_stockfut_decision,
     update_stockfut_watchlist_status,
 )
-from src.stockfut.executor import PaperExecutor
+from src.stockfut.executor import LiveExecutor, PaperExecutor
 from src.stockfut.exits import evaluate_future_exit
 from src.stockfut.features import compute_features, market_regime
 from src.stockfut.levels import build_zones
@@ -143,13 +143,13 @@ def job_stockfut_morning_execution() -> None:
 
     cfg = load_stockfut_config()
     client = get_kite_data_client()
-    executor = PaperExecutor(cfg=cfg)
+    paper_exec = PaperExecutor(cfg=cfg)
+    live_exec = LiveExecutor(cfg=cfg, kite_client=client)
 
-    # Step 1: Execute Daily Exits first
+    # Step 1: Execute Daily Exits first (routed by trade mode)
     open_trades = get_open_stockfut_trades()
     if open_trades:
         log.info("[STOCKFUT 09:30] Evaluating daily exits for %d open trades...", len(open_trades))
-        # Batch quote for open symbols
         symbols = [t["tradingsymbol"] for t in open_trades]
         quotes = client.get_futures_quotes(symbols)
 
@@ -161,7 +161,8 @@ def job_stockfut_morning_execution() -> None:
             dec = evaluate_future_exit(trade=trade, market=q)
             if dec:
                 log.info("[STOCKFUT 09:30] Trade #%d (%s) triggered %s (%s)", trade["id"], tsym, dec.rule, dec.action)
-                executor.apply_exit(trade["id"], decision=dec, quote=q)
+                ex = live_exec if str(trade.get("mode", "")).upper() in ("LIVE", "SHADOW") else paper_exec
+                ex.apply_exit(trade["id"], decision=dec, quote=q)
 
     # Step 2: Short buffer to allow fills to settle in position book
     time.sleep(2)
@@ -179,7 +180,15 @@ def job_stockfut_morning_execution() -> None:
         return
 
     refreshed_open = get_open_stockfut_trades()
-    open_symbols: Set[str] = {str(t["symbol"]).upper() for t in refreshed_open}
+    open_symbols: Set[str] = {
+        str(t["symbol"]).upper()
+        for t in refreshed_open
+        if (paper_on and str(t.get("mode", "")).upper() == "PAPER")
+        or (live_on and not paper_on and str(t.get("mode", "")).upper() in ("LIVE", "SHADOW"))
+    }
+    open_live_symbols: Set[str] = {
+        str(t["symbol"]).upper() for t in refreshed_open if str(t.get("mode", "")).upper() in ("LIVE", "SHADOW")
+    }
     sector_map = load_stockfut_sectors()
     equity = float(cfg.get("capital_reference", 10000000.0))
 
@@ -260,9 +269,15 @@ def job_stockfut_morning_execution() -> None:
             rejections.append({"symbol": row.symbol, "reason": f"{risk_reason}{suffix}"})
             continue
 
-        # Execute
-        trade_id = executor.enter(row, quote=quote, order_tag=f"SF_PAPER_0930_{row.symbol}")
-        if trade_id:
+        # Execute (Paper and/or Live when enabled)
+        paper_tid = paper_exec.enter(row, quote=quote, order_tag=f"SF_PAPER_0930_{row.symbol}") if paper_on else None
+        live_tid = None
+        if live_on and row.symbol.upper() not in open_live_symbols:
+            live_tid = live_exec.enter(row, quote=quote, order_tag=f"SF_LIVE_0930_{row.symbol}")
+            if live_tid:
+                open_live_symbols.add(row.symbol.upper())
+
+        if paper_tid or live_tid:
             update_stockfut_watchlist_status(r_dict["id"], status="TRIGGERED")
             fills.append({
                 "tradingsymbol": row.tradingsymbol,
@@ -366,7 +381,9 @@ def job_stockfut_midday_retry() -> None:
     rt_cfg = load_runtime_config()
     if rt_cfg.get("trading_paused", False):
         return
-    if not is_stockfut_paper_enabled() and not is_stockfut_live_enabled():
+    paper_on = is_stockfut_paper_enabled()
+    live_on = is_stockfut_live_enabled()
+    if not paper_on and not live_on:
         return
 
     today_date = datetime.now(IST).date()
@@ -391,7 +408,8 @@ def job_stockfut_midday_retry() -> None:
     log.info("[STOCKFUT 12:20] Evaluating %d RETRY setups...", len(retry_rows))
     cfg = load_stockfut_config()
     client = get_kite_data_client()
-    executor = PaperExecutor(cfg=cfg)
+    paper_exec = PaperExecutor(cfg=cfg)
+    live_exec = LiveExecutor(cfg=cfg, kite_client=client)
     sector_map = load_stockfut_sectors()
     equity = float(cfg.get("capital_reference", 10000000.0))
 
@@ -407,7 +425,15 @@ def job_stockfut_midday_retry() -> None:
     current_regime = _compute_live_regime(client)
 
     refreshed_open = get_open_stockfut_trades()
-    open_symbols: Set[str] = {str(t["symbol"]).upper() for t in refreshed_open}
+    open_symbols: Set[str] = {
+        str(t["symbol"]).upper()
+        for t in refreshed_open
+        if (paper_on and str(t.get("mode", "")).upper() == "PAPER")
+        or (live_on and not paper_on and str(t.get("mode", "")).upper() in ("LIVE", "SHADOW"))
+    }
+    open_live_symbols: Set[str] = {
+        str(t["symbol"]).upper() for t in refreshed_open if str(t.get("mode", "")).upper() in ("LIVE", "SHADOW")
+    }
     fills: List[Dict[str, Any]] = []
     rejections: List[Dict[str, Any]] = []
 
@@ -465,8 +491,14 @@ def job_stockfut_midday_retry() -> None:
             rejections.append({"symbol": row.symbol, "reason": combined})
             continue
 
-        trade_id = executor.enter(row, quote=quote, order_tag=f"SF_PAPER_1220_RETRY_{row.symbol}")
-        if trade_id:
+        paper_tid = paper_exec.enter(row, quote=quote, order_tag=f"SF_PAPER_1220_RETRY_{row.symbol}") if paper_on else None
+        live_tid = None
+        if live_on and row.symbol.upper() not in open_live_symbols:
+            live_tid = live_exec.enter(row, quote=quote, order_tag=f"SF_LIVE_1220_RETRY_{row.symbol}")
+            if live_tid:
+                open_live_symbols.add(row.symbol.upper())
+
+        if paper_tid or live_tid:
             update_stockfut_watchlist_status(r_dict["id"], status="TRIGGERED")
             fills.append({
                 "tradingsymbol": row.tradingsymbol,
@@ -704,16 +736,17 @@ def _evaluate_intraday_paper_exits(now_dt: Optional[datetime] = None) -> None:
     if t_now < dt_time(9, 15) or t_now > dt_time(15, 30):
         return
 
-    open_paper = get_open_stockfut_trades(mode="PAPER")
-    if not open_paper:
+    open_trades = get_open_stockfut_trades()
+    if not open_trades:
         return
 
-    symbols = sorted({str(t["tradingsymbol"]) for t in open_paper if t.get("tradingsymbol")})
+    symbols = sorted({str(t["tradingsymbol"]) for t in open_trades if t.get("tradingsymbol")})
     if not symbols:
         return
 
     try:
-        quotes = get_kite_data_client().get_futures_quotes(symbols)
+        client = get_kite_data_client()
+        quotes = client.get_futures_quotes(symbols)
     except Exception as e:
         log.warning("[STOCKFUT INTRADAY] Quote fetch failed: %s", e)
         return
@@ -722,10 +755,11 @@ def _evaluate_intraday_paper_exits(now_dt: Optional[datetime] = None) -> None:
         return
 
     cfg = load_stockfut_config()
-    executor = PaperExecutor(cfg=cfg)
+    paper_exec = PaperExecutor(cfg=cfg)
+    live_exec = LiveExecutor(cfg=cfg, kite_client=client)
     allowed_rules = {"HARD_STOP", "T1_HIT", "T2_HIT", "EXPIRY"}
 
-    for trade in open_paper:
+    for trade in open_trades:
         tsym = str(trade.get("tradingsymbol", ""))
         q = quotes.get(tsym)
         if not q or float(q.get("price") or 0.0) <= 0.0:
@@ -747,7 +781,8 @@ def _evaluate_intraday_paper_exits(now_dt: Optional[datetime] = None) -> None:
             "[STOCKFUT INTRADAY] Trade #%d (%s) triggered %s (%s) @ ₹%.2f",
             trade["id"], tsym, dec.rule, dec.action, ltp,
         )
-        executor.apply_exit(trade["id"], decision=dec, quote=q, asof=now_ist)
+        ex = live_exec if str(trade.get("mode", "")).upper() in ("LIVE", "SHADOW") else paper_exec
+        ex.apply_exit(trade["id"], decision=dec, quote=q, asof=now_ist)
 
         try:
             updated = get_stockfut_trade_by_id(trade["id"]) or trade
