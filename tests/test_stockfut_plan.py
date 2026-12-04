@@ -96,7 +96,7 @@ def test_short_is_mirror_of_long():
     assert plan["sl"] == 1027.0
     assert plan["t1"] == 951.0
     assert plan["t2"] == 901.0
-    assert plan["r_t1"] >= 1.5
+    assert plan["r_t1"] >= 1.4
 
 
 def test_tight_support_sl_and_bluesky_fallback():
@@ -106,8 +106,8 @@ def test_tight_support_sl_and_bluesky_fallback():
     plan = calculate_future_sl_target(entry=1000.0, side="LONG", zones=zones, atr=20.0)
     assert plan is not None
     assert plan["sl"] == 989.0
-    assert plan["r_t1"] == 1.5
-    assert plan["t1"] == 1016.5
+    assert plan["r_t1"] == 1.4
+    assert plan["t1"] == 1015.4
     assert plan["t2"] == 1027.5
 
     # Shorter than 0.55x ATR (e.g. 0.45x ATR) still rejected

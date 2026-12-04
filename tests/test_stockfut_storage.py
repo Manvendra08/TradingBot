@@ -26,14 +26,14 @@ def test_loader_fails_closed_on_bad_json(tmp_path: Path):
     cfg = load_stockfut_config(bad_file)
     assert cfg["stockfut_live_enabled"] is False
     assert cfg["min_lots"] == DEFAULT_STOCKFUT_CONFIG["min_lots"]
-    assert cfg["target_r_ratio"] == 1.5
+    assert cfg["target_r_ratio"] == 1.4
 
 
 def test_loader_loads_valid_config():
     cfg = load_stockfut_config()
     assert cfg["stockfut_live_enabled"] is False
     assert cfg["min_lots"] == 2
-    assert cfg["target_r_ratio"] == 1.5
+    assert cfg["target_r_ratio"] == 1.4
     assert "STRONG_BULL" in cfg["matrix_permissions"]
     sectors = load_stockfut_sectors()
     assert sectors.get("RELIANCE") == "OIL_GAS"

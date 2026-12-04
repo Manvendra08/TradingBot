@@ -412,10 +412,10 @@ def build_watchlist(
     """
     config = cfg or load_stockfut_config()
     budget_pct = float(config.get("risk_budget_pct", 0.75))
-    target_r_ratio = float(config.get("target_r_ratio", 1.5))
+    target_r_ratio = float(config.get("target_r_ratio", 1.4))
     min_sl_atr = float(config.get("sl_atr_min", 0.55))
     max_sl_atr = float(config.get("sl_atr_max", 2.0))
-    opp_buf = float(config.get("opposing_zone_atr_buffer", 0.5))
+    opp_buf = float(config.get("opposing_zone_atr_buffer", 0.35))
     max_risk_mult = float(config.get("max_risk_multiplier", 1.25))
     excluded = {s.upper() for s in (exclude_symbols or set())}
 

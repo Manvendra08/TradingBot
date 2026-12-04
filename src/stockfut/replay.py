@@ -370,11 +370,8 @@ class ReplayEngine:
         max_risk_mult = float(self.cfg.get("max_risk_multiplier", 1.25))
         min_sl_atr = float(self.cfg.get("sl_atr_min", 0.55))
         max_sl_atr = float(self.cfg.get("sl_atr_max", 2.0))
-        opp_buf = float(self.cfg.get("opposing_zone_atr_buffer", 0.5))
-        target_r_ratio = float(self.cfg.get("target_r_ratio", 1.5))
-        min_sl_atr = float(self.cfg.get("sl_atr_min", 0.55))
-        max_sl_atr = float(self.cfg.get("sl_atr_max", 2.0))
-        opp_buf = float(self.cfg.get("opposing_zone_atr_buffer", 0.5))
+        opp_buf = float(self.cfg.get("opposing_zone_atr_buffer", 0.35))
+        target_r_ratio = float(self.cfg.get("target_r_ratio", 1.4))
 
         armed_queue: List[WatchRow] = []
 
@@ -568,7 +565,7 @@ class ReplayEngine:
         max_risk_mult = float(self.cfg.get("max_risk_multiplier", 1.25))
         min_sl_atr = float(self.cfg.get("sl_atr_min", 0.55))
         max_sl_atr = float(self.cfg.get("sl_atr_max", 2.0))
-        opp_buf = float(self.cfg.get("opposing_zone_atr_buffer", 0.5))
+        opp_buf = float(self.cfg.get("opposing_zone_atr_buffer", 0.35))
 
         for d_idx in range(start_idx, len(all_dates)):
             curr_date = all_dates[d_idx]

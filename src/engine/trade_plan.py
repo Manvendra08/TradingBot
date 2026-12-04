@@ -859,10 +859,10 @@ def calculate_future_sl_target(
     side: str,
     zones: list,
     atr: float,
-    target_r_ratio: float = 1.5,
+    target_r_ratio: float = 1.4,
     min_sl_atr: float = 0.55,
     max_sl_atr: float = 2.0,
-    opposing_zone_atr_buffer: float = 0.5,
+    opposing_zone_atr_buffer: float = 0.35,
 ) -> dict | None:
     """
     Calculate price-level stop loss, T1, and T2 for stock futures swing trades.
