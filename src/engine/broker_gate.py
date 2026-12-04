@@ -135,18 +135,36 @@ def authorize_broker_execution(
     # a symbol that was removed from the monitor list while a trade was open.
     # Kill switches (shadow mode, broker disabled) still block ALL operations.
     from config.runtime_config import get_symbol_execution_target
-    if operation != "EXIT" and (
-        symbol not in enabled_symbols
-        or get_symbol_execution_target(symbol, config) not in ("both", "broker")
-    ):
-        return ExecutionAuthorization(
-            is_authorized=False,
-            is_shadow=False,
-            symbol=symbol,
-            operation=operation,
-            reason=f"Symbol {symbol} not enabled for broker/shadow execution",
-            config_snapshot=config
-        )
+    if operation != "EXIT":
+        if is_stockfut:
+            targets = config.get("symbol_execution_targets")
+            explicit_target = targets.get(symbol) if (isinstance(targets, dict) and symbol in targets) else None
+            stockfut_enabled = (
+                "STOCKFUT" in enabled_symbols
+                and get_symbol_execution_target("STOCKFUT", config) in ("both", "broker")
+            )
+            symbol_allowed = (
+                (symbol in enabled_symbols or stockfut_enabled)
+                and (
+                    get_symbol_execution_target(symbol, config) in ("both", "broker")
+                    if explicit_target is not None
+                    else stockfut_enabled
+                )
+            )
+        else:
+            symbol_allowed = (
+                symbol in enabled_symbols
+                and get_symbol_execution_target(symbol, config) in ("both", "broker")
+            )
+        if not symbol_allowed:
+            return ExecutionAuthorization(
+                is_authorized=False,
+                is_shadow=False,
+                symbol=symbol,
+                operation=operation,
+                reason=f"Symbol {symbol} not enabled for broker/shadow execution",
+                config_snapshot=config
+            )
 
     expiry_str = scan_context.get("expiry") if isinstance(scan_context, dict) else None
     if not _is_market_open(symbol, expiry_str=expiry_str, operation=operation):
@@ -230,7 +248,8 @@ def authorize_broker_execution(
             health_reports = monitor.check_edge_health(strategy_filter={"symbol": symbol})
             if health_reports:
                 h = health_reports[0]
-                if (
+                # Guard: health_score can be None if insufficient trade history (n < MIN_HEALTH_TRADES)
+                if h.health_score is not None and (
                     h.health_score < 35
                     and h.win_rate_trend != "INSUFFICIENT_HISTORY"
                     and (h.win_rate_trend == "DECLINING" or h.pnl_trend == "DECLINING" or h.current_win_rate < 0.40)

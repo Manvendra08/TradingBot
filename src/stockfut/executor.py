@@ -239,10 +239,49 @@ class LiveExecutor:
     def __init__(self, cfg: Optional[Dict[str, Any]] = None, kite_client: Any = None):
         self.cfg = cfg or load_stockfut_config()
         self._kite_client = kite_client
+        self._tick_cache: Dict[str, float] = {}
 
     def _get_kite(self):
         client = self._kite_client or get_kite_data_client()
         return getattr(client, "kite", None) if client else None
+
+    def _resolve_tick_size(self, tradingsymbol: str) -> float:
+        """Resolve contract tick size from cached NFO instruments (fallback 0.05)."""
+        ts_upper = str(tradingsymbol or "").upper().strip()
+        if ts_upper in self._tick_cache:
+            return self._tick_cache[ts_upper]
+        tick = 0.05
+        try:
+            client = self._kite_client or get_kite_data_client()
+            if client and hasattr(client, "get_instruments"):
+                for inst in client.get_instruments("NFO"):
+                    if str(inst.get("tradingsymbol", "")).upper() == ts_upper:
+                        t_val = float(inst.get("tick_size") or 0.05)
+                        if t_val > 0:
+                            tick = t_val
+                        break
+        except Exception as e:
+            log.debug("Tick size lookup failed for %s: %s", ts_upper, e)
+        self._tick_cache[ts_upper] = tick
+        return tick
+
+    @staticmethod
+    def _get_live_broker_position_qty(kite: Any, tradingsymbol: str) -> Optional[int]:
+        """Return signed NFO broker net quantity for tradingsymbol, or None if unavailable."""
+        if not kite or not hasattr(kite, "positions"):
+            return None
+        try:
+            ts_upper = str(tradingsymbol or "").upper().strip()
+            for p in (kite.positions() or {}).get("net", []):
+                if (
+                    str(p.get("exchange", "")).upper() == "NFO"
+                    and str(p.get("tradingsymbol", "")).upper() == ts_upper
+                ):
+                    return int(p.get("quantity", 0) or 0)
+            return 0
+        except Exception as e:
+            log.warning("Failed checking broker position qty for %s: %s", tradingsymbol, e)
+            return None
 
     @staticmethod
     def _parse_gtt_ids(raw: Any) -> List[str]:
@@ -295,16 +334,19 @@ class LiveExecutor:
         if not gtt_auth.is_authorized and not gtt_auth.is_shadow:
             raise RuntimeError(f"GTT authorization denied: {gtt_auth.reason}")
 
-        sl_buf = max(0.05, float(self.cfg.get("gtt_sl_limit_buffer_atr", 0.3)) * max(atr_est, 1.0))
+        tick_size = self._resolve_tick_size(tradingsymbol)
+        sl_buf = max(tick_size, float(self.cfg.get("gtt_sl_limit_buffer_atr", 0.3)) * max(atr_est, 1.0))
+        tgt_buf = max(tick_size, 0.10)
         is_sell_exit = exit_tx_type.upper() == "SELL"
-        sl_limit = max(0.05, sl - sl_buf) if is_sell_exit else (sl + sl_buf)
-        t1_limit = max(0.05, t1 - 0.10) if is_sell_exit else (t1 + 0.10)
-        t2_limit = max(0.05, t2 - 0.10) if is_sell_exit else (t2 + 0.10)
+        sl_limit = max(tick_size, sl - sl_buf) if is_sell_exit else (sl + sl_buf)
+        t1_limit = max(tick_size, t1 - tgt_buf) if is_sell_exit else (t1 + tgt_buf)
+        t2_limit = max(tick_size, t2 - tgt_buf) if is_sell_exit else (t2 + tgt_buf)
 
         gtt_ids: List[str] = []
         if t1_lots > 0 and t1 > 0:
             gid1 = place_kite_gtt(
                 kite,
+                symbol=symbol,
                 exchange="NFO",
                 tradingsymbol=tradingsymbol,
                 transaction_type=exit_tx_type,
@@ -313,7 +355,7 @@ class LiveExecutor:
                 limit_prices=[sl_limit, t1_limit],
                 last_price=last_price,
                 shadow_mode=shadow_mode,
-                tick_size=0.05,
+                tick_size=tick_size,
             )
             if gid1:
                 gtt_ids.append(str(gid1))
@@ -321,6 +363,7 @@ class LiveExecutor:
         if t2_lots > 0 and t2 > 0:
             gid2 = place_kite_gtt(
                 kite,
+                symbol=symbol,
                 exchange="NFO",
                 tradingsymbol=tradingsymbol,
                 transaction_type=exit_tx_type,
@@ -329,7 +372,7 @@ class LiveExecutor:
                 limit_prices=[sl_limit, t2_limit],
                 last_price=last_price,
                 shadow_mode=shadow_mode,
-                tick_size=0.05,
+                tick_size=tick_size,
             )
             if gid2:
                 gtt_ids.append(str(gid2))
@@ -399,16 +442,19 @@ class LiveExecutor:
             "status": "PENDING",
         })
 
+        tick_size = self._resolve_tick_size(row.tradingsymbol)
         try:
             order_id = place_kite_order(
                 kite,
+                symbol=row.symbol,
                 exchange="NFO",
                 tradingsymbol=row.tradingsymbol,
                 transaction_type=entry_tx,
                 quantity=total_qty,
                 shadow_mode=shadow_mode,
                 expected_price=ltp,
-                tick_size=0.05,
+                tick_size=tick_size,
+                lot_size=row.lot_size,
                 best_bid=quote.get("bid"),
                 best_ask=quote.get("ask"),
             )
@@ -450,13 +496,15 @@ class LiveExecutor:
                 try:
                     flat_id = place_kite_order(
                         kite,
+                        symbol=row.symbol,
                         exchange="NFO",
                         tradingsymbol=row.tradingsymbol,
                         transaction_type=exit_tx,
                         quantity=total_qty,
                         shadow_mode=False,
                         expected_price=fill_price,
-                        tick_size=0.05,
+                        tick_size=tick_size,
+                        lot_size=row.lot_size,
                     )
                     confirm_order_fill(kite, flat_id, shadow_mode=False)
                 except Exception as flat_exc:
@@ -570,21 +618,82 @@ class LiveExecutor:
         if decision.action not in ("PARTIAL_T1", "EXIT_ALL"):
             return
 
-        self._cancel_gtts(kite, old_gtts, shadow_mode=shadow_mode)
         qty_to_close = (decision.lots * lot_size) if decision.action == "PARTIAL_T1" else int(trade["remaining_qty"])
         if qty_to_close <= 0:
             return
 
+        if not shadow_mode:
+            broker_qty = self._get_live_broker_position_qty(kite, str(trade["tradingsymbol"]))
+            if broker_qty is not None:
+                same_dir = (side == "LONG" and broker_qty > 0) or (side == "SHORT" and broker_qty < 0)
+                if broker_qty == 0 or not same_dir:
+                    log.warning(
+                        "[%s] LiveExecutor skipping %s for #%d: broker already flat/opposite (qty=%d); syncing DB",
+                        symbol, decision.rule, trade_id, broker_qty,
+                    )
+                    self._cancel_gtts(kite, old_gtts, shadow_mode=False)
+                    close_stockfut_trade(
+                        trade_id=trade_id,
+                        exit_price=ltp or entry_price,
+                        exit_time=now_iso,
+                        exit_reason=f"RECONCILE_FLAT_{decision.rule}",
+                        pnl=float(trade.get("pnl", 0.0)),
+                        pnl_r=float(trade.get("pnl_r", 0.0)),
+                        gross_pnl=float(trade.get("gross_pnl", 0.0)),
+                        tx_costs=float(trade.get("tx_costs", 0.0)),
+                    )
+                    return
+
+                abs_b_qty = abs(broker_qty)
+                if decision.action == "PARTIAL_T1":
+                    t2_target_qty = max(0, int(trade.get("t2_lots", 0)) * lot_size)
+                    if t2_target_qty > 0 and abs_b_qty <= t2_target_qty:
+                        log.info(
+                            "[%s] LiveExecutor #%d T1 already booked on broker (rem=%d); updating runner SL GTT only",
+                            symbol, trade_id, abs_b_qty,
+                        )
+                        self._cancel_gtts(kite, old_gtts, shadow_mode=False)
+                        new_sl = decision.new_sl or float(trade["sl"])
+                        rem_lots = max(0, abs_b_qty // lot_size)
+                        new_gtts = self._place_protection_gtts(
+                            kite=kite,
+                            symbol=symbol,
+                            tradingsymbol=trade["tradingsymbol"],
+                            exit_tx_type=exit_tx,
+                            sl=new_sl,
+                            t1=0.0,
+                            t2=float(trade["t2"]),
+                            t1_lots=0,
+                            t2_lots=rem_lots,
+                            lot_size=lot_size,
+                            last_price=ltp or entry_price,
+                            atr_est=initial_risk_per_share or 1.0,
+                            shadow_mode=False,
+                        ) if rem_lots > 0 else []
+                        update_stockfut_trade(trade_id, {
+                            "remaining_qty": abs_b_qty,
+                            "status": "PARTIAL",
+                            "sl": new_sl,
+                            "gtt_ids": new_gtts,
+                        })
+                        return
+                qty_to_close = min(qty_to_close, abs_b_qty)
+
+        self._cancel_gtts(kite, old_gtts, shadow_mode=shadow_mode)
+        tick_size = self._resolve_tick_size(str(trade["tradingsymbol"]))
+
         try:
             oid = place_kite_order(
                 kite,
+                symbol=symbol,
                 exchange="NFO",
                 tradingsymbol=trade["tradingsymbol"],
                 transaction_type=exit_tx,
                 quantity=qty_to_close,
                 shadow_mode=shadow_mode,
                 expected_price=ltp or entry_price,
-                tick_size=0.05,
+                tick_size=tick_size,
+                lot_size=lot_size,
                 best_bid=quote.get("bid"),
                 best_ask=quote.get("ask"),
             )

@@ -123,4 +123,4 @@ def test_live_executor_apply_exit_cancels_gtts_and_closes():
     closed = get_stockfut_trade_by_id(tid)
     assert closed["status"] == "CLOSED"
     assert closed["exit_price"] == 1185.0
-    assert closed["exit_reason"] == "T2_HIT"
+    assert closed["exit_reason"] == "RECONCILE_FLAT_T2_HIT"

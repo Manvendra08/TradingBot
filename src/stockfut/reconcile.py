@@ -9,7 +9,9 @@ Implements Section 6.3 & Task 14:
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional
@@ -24,6 +26,26 @@ from src.models.schema import (
 
 log = logging.getLogger("stockfut.reconcile")
 IST = timezone(timedelta(hours=5, minutes=30))
+_INDEX_FUT_PREFIXES = ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY")
+
+
+def base_symbol_from_fut(tradingsymbol: str) -> str:
+    """Extract underlying NSE symbol from an NFO stock future tradingsymbol."""
+    ts = str(tradingsymbol or "").upper().strip()
+    return re.sub(r"\d{2}[A-Z]{3}FUT$", "", ts) or ts
+
+
+def extract_nfo_stockfut_positions(net_positions: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Filter broker net positions down to non-zero NFO single-stock futures keyed by tradingsymbol."""
+    broker_fut_map: Dict[str, Dict[str, Any]] = {}
+    for p in net_positions or []:
+        exch = str(p.get("exchange", "")).upper()
+        tsym = str(p.get("tradingsymbol", "")).upper()
+        qty = int(p.get("quantity", 0) or 0)
+        if exch == "NFO" and tsym.endswith("FUT") and qty != 0:
+            if not any(tsym.startswith(idx) for idx in _INDEX_FUT_PREFIXES):
+                broker_fut_map[tsym] = p
+    return broker_fut_map
 
 
 @dataclass
@@ -85,16 +107,7 @@ class StockfutReconciler:
             return report
 
         # Filter broker positions to NFO stock futures only
-        broker_fut_map: Dict[str, Dict[str, Any]] = {}
-        for p in net_positions:
-            exch = str(p.get("exchange", "")).upper()
-            tsym = str(p.get("tradingsymbol", "")).upper()
-            qty = int(p.get("quantity", 0))
-
-            if exch == "NFO" and tsym.endswith("FUT") and qty != 0:
-                # Exclude index futures
-                if not any(tsym.startswith(idx) for idx in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY")):
-                    broker_fut_map[tsym] = p
+        broker_fut_map = extract_nfo_stockfut_positions(net_positions)
 
         # Get DB open trades in LIVE mode
         db_trades = get_open_stockfut_trades(mode="LIVE")
@@ -107,6 +120,18 @@ class StockfutReconciler:
                 report.is_clean = False
                 log.warning("[RECONCILE] DB trade #%d (%s) open but broker is FLAT", trade["id"], tsym)
                 if auto_fix_db:
+                    raw_gtts = trade.get("gtt_ids")
+                    try:
+                        gids = json.loads(raw_gtts) if isinstance(raw_gtts, str) and raw_gtts.strip() else (raw_gtts if isinstance(raw_gtts, list) else [])
+                    except Exception:
+                        gids = []
+                    if gids:
+                        from src.engine.live_trading import cancel_kite_gtt
+                        for gid in gids:
+                            try:
+                                cancel_kite_gtt(k, str(gid), shadow_mode=False)
+                            except Exception as g_exc:
+                                log.debug("[RECONCILE] Failed cancelling orphan GTT %s: %s", gid, g_exc)
                     close_stockfut_trade(
                         trade_id=trade["id"],
                         exit_price=trade.get("entry_price", 0.0),
@@ -146,7 +171,11 @@ class StockfutReconciler:
                 report.is_clean = False
                 log.warning("[RECONCILE] Quantity mismatch for %s: DB=%d, Broker=%d", tsym, db_qty, b_qty)
                 if auto_fix_db:
-                    update_stockfut_trade(trade["id"], {"remaining_qty": b_qty})
+                    updates: Dict[str, Any] = {"remaining_qty": b_qty}
+                    total_qty = int(trade.get("lots", 1)) * int(trade.get("lot_size", 1))
+                    if b_qty < total_qty and str(trade.get("status", "")).upper() == "OPEN":
+                        updates["status"] = "PARTIAL"
+                    update_stockfut_trade(trade["id"], updates)
 
         if report.is_clean:
             report.summary = "ALL_MATCHED"
@@ -163,6 +192,6 @@ def reconcile_startup() -> ReconcileReport:
 
 
 def reconcile_periodic() -> ReconcileReport:
-    """Run 15-minute periodic reconciliation."""
+    """Run 15-minute periodic reconciliation (syncs LIVE DB state with broker)."""
     reconciler = StockfutReconciler()
-    return reconciler.reconcile(auto_fix_db=False)
+    return reconciler.reconcile(auto_fix_db=True)

@@ -4,7 +4,7 @@ Implements Section 5:
 - Net directional exposure <= 60% of gross notional
 - Gross notional <= 2x capital
 - Gap stress test: 5% adverse gap on open positions + candidate <= 6% of capital
-- Margin headroom >= 40% free
+- Margin headroom >= 5% free
 - Daily loss limit (2% of equity, realized + unrealized)
 - Weekly loss limit (4% of equity)
 - Consecutive losses breaker (3 consecutive losses)
@@ -77,7 +77,7 @@ def check_entry(
     max_net_pct = float(config.get("max_net_directional_pct", 0.60))
     max_gross_mult = float(config.get("max_gross_notional_mult", 2.0))
     gap_stress_cap_pct = float(config.get("gap_stress_loss_cap_pct", 0.06))
-    margin_min_pct = float(config.get("margin_headroom_min_pct", 0.40))
+    margin_min_pct = float(config.get("margin_headroom_min_pct", 0.05))
 
     # 1. Max positions
     if len(open_positions) >= max_open:

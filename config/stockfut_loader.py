@@ -42,7 +42,7 @@ DEFAULT_STOCKFUT_CONFIG: Dict[str, Any] = {
     "max_net_directional_pct": 1.0,
     "max_gross_notional_mult": 2.0,
     "gap_stress_loss_cap_pct": 0.06,
-    "margin_headroom_min_pct": 0.40,
+    "margin_headroom_min_pct": 0.05,
     "daily_loss_limit_pct": 0.02,
     "weekly_loss_limit_pct": 0.04,
     "consecutive_loss_limit": 3,

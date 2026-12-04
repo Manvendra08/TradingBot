@@ -47,7 +47,12 @@ from src.stockfut.exits import evaluate_future_exit
 from src.stockfut.features import compute_features, market_regime
 from src.stockfut.levels import build_zones
 from src.stockfut.portfolio_risk import check_entry
-from src.stockfut.reconcile import reconcile_periodic, reconcile_startup
+from src.stockfut.reconcile import (
+    base_symbol_from_fut,
+    extract_nfo_stockfut_positions,
+    reconcile_periodic,
+    reconcile_startup,
+)
 from src.stockfut.setups import (
     bias_label,
     build_watchlist,
@@ -129,6 +134,160 @@ def job_stockfut_morning_refresh() -> None:
         log.error("[STOCKFUT 08:45] Morning refresh failed: %s", e)
 
 
+def _load_execution_contexts(client: Any, live_on: bool, rt_cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Load separated PAPER and LIVE/Broker risk & dedupe contexts."""
+    all_open = get_open_stockfut_trades()
+    paper_open = [t for t in all_open if str(t.get("mode", "")).upper() == "PAPER"]
+    live_open = [t for t in all_open if str(t.get("mode", "")).upper() in ("LIVE", "SHADOW")]
+    open_paper_symbols: Set[str] = {str(t["symbol"]).upper() for t in paper_open}
+    open_live_symbols: Set[str] = {str(t["symbol"]).upper() for t in live_open}
+    live_risk_positions: List[Dict[str, Any]] = list(live_open)
+
+    broker_sync_ok = True
+    free_margin_pct: Optional[float] = None
+    is_shadow = bool(rt_cfg.get("live_shadow_mode", False))
+
+    if live_on and not is_shadow:
+        kite = getattr(client, "kite", None) if client else None
+        if not kite or not hasattr(kite, "positions"):
+            broker_sync_ok = False
+            log.warning("[STOCKFUT] Kite client unavailable for broker position sync; blocking live entries (fail-closed)")
+        else:
+            try:
+                net_positions = (kite.positions() or {}).get("net", [])
+                broker_fut_map = extract_nfo_stockfut_positions(net_positions)
+                db_live_tsyms = {str(t.get("tradingsymbol", "")).upper() for t in live_open}
+                for tsym, b_pos in broker_fut_map.items():
+                    b_sym = base_symbol_from_fut(tsym)
+                    open_live_symbols.add(b_sym)
+                    if tsym not in db_live_tsyms:
+                        qty = int(b_pos.get("quantity", 0) or 0)
+                        px = float(b_pos.get("average_price") or b_pos.get("last_price") or 0.0)
+                        live_risk_positions.append({
+                            "symbol": b_sym,
+                            "tradingsymbol": tsym,
+                            "side": "LONG" if qty > 0 else "SHORT",
+                            "remaining_qty": abs(qty),
+                            "entry_price": px,
+                        })
+            except Exception as e:
+                broker_sync_ok = False
+                log.warning("[STOCKFUT] Broker position sync failed (%s); blocking live entries (fail-closed)", e)
+
+        if kite and hasattr(kite, "margins"):
+            try:
+                m = kite.margins("equity") or {}
+                net_avail = float(m.get("net") or 0.0)
+                debits = float((m.get("utilised") or {}).get("debits") or 0.0)
+                total_limit = net_avail + max(0.0, debits)
+                free_margin_pct = max(0.0, min(1.0, net_avail / total_limit)) if total_limit > 0 else 0.0
+            except Exception as e:
+                log.warning("[STOCKFUT] Kite margin fetch failed: %s", e)
+
+    return {
+        "paper_open": paper_open,
+        "live_open": live_open,
+        "open_paper_symbols": open_paper_symbols,
+        "open_live_symbols": open_live_symbols,
+        "live_risk_positions": live_risk_positions,
+        "broker_sync_ok": broker_sync_ok,
+        "free_margin_pct": free_margin_pct,
+    }
+
+
+def _execute_candidate_entry(
+    row: WatchRow,
+    quote: Dict[str, Any],
+    cfg: Dict[str, Any],
+    equity: float,
+    sector_map: Dict[str, str],
+    paper_on: bool,
+    live_on: bool,
+    paper_exec: PaperExecutor,
+    live_exec: LiveExecutor,
+    ctx: Dict[str, Any],
+    window_tag: str,
+) -> Tuple[Optional[int], Optional[int], str, str]:
+    """Evaluate per-mode risk checks and execute PAPER/LIVE entries independently."""
+    sym_upper = row.symbol.upper()
+    c_cand = {
+        "symbol": row.symbol,
+        "side": row.side,
+        "lots": row.lots,
+        "lot_size": row.lot_size,
+        "entry_price": float(quote["price"]),
+    }
+
+    paper_tid: Optional[int] = None
+    paper_reason = ""
+    if paper_on:
+        if sym_upper in ctx["open_paper_symbols"]:
+            paper_reason = "ALREADY_OPEN"
+        else:
+            ok_p, rsn_p = check_entry(c_cand, ctx["paper_open"], equity=equity, cfg=cfg, sector_map=sector_map)
+            if ok_p:
+                paper_tid = paper_exec.enter(row, quote=quote, order_tag=f"SF_PAPER_{window_tag}_{row.symbol}")
+                if paper_tid:
+                    ctx["open_paper_symbols"].add(sym_upper)
+                    ctx["paper_open"].append({
+                        "symbol": row.symbol,
+                        "side": row.side,
+                        "lots": row.lots,
+                        "lot_size": row.lot_size,
+                        "remaining_qty": row.lots * row.lot_size,
+                        "entry_price": float(quote["price"]),
+                    })
+                else:
+                    paper_reason = "PAPER_ENTRY_FAILED"
+            else:
+                paper_reason = rsn_p
+
+    live_tid: Optional[int] = None
+    live_reason = ""
+    if live_on:
+        if not ctx["broker_sync_ok"]:
+            live_reason = "BROKER_SYNC_FAILED"
+        elif sym_upper in ctx["open_live_symbols"]:
+            live_reason = "ALREADY_OPEN_BROKER_OR_DB"
+        else:
+            ok_l, rsn_l = check_entry(
+                c_cand,
+                ctx["live_risk_positions"],
+                equity=equity,
+                cfg=cfg,
+                free_margin_pct=ctx["free_margin_pct"],
+                sector_map=sector_map,
+            )
+            if ok_l:
+                live_tid = live_exec.enter(row, quote=quote, order_tag=f"SF_LIVE_{window_tag}_{row.symbol}")
+                if live_tid:
+                    ctx["open_live_symbols"].add(sym_upper)
+                    ctx["live_risk_positions"].append({
+                        "symbol": row.symbol,
+                        "tradingsymbol": row.tradingsymbol,
+                        "side": row.side,
+                        "lots": row.lots,
+                        "lot_size": row.lot_size,
+                        "remaining_qty": row.lots * row.lot_size,
+                        "entry_price": float(quote["price"]),
+                    })
+                else:
+                    live_reason = "LIVE_ORDER_OR_GATE_BLOCKED"
+            else:
+                live_reason = rsn_l
+
+        if not live_tid and live_reason:
+            log.info("[STOCKFUT %s] Live entry skipped for %s: %s", window_tag, row.symbol, live_reason)
+            log_stockfut_decision(
+                kind="LIVE_SKIP",
+                symbol=row.symbol,
+                payload={"window": window_tag, "reason": live_reason},
+                snapshot_id=row.snapshot_id,
+            )
+
+    return paper_tid, live_tid, paper_reason, live_reason
+
+
 def job_stockfut_morning_execution() -> None:
     """
     09:30 IST: Sequential Morning Routine:
@@ -179,16 +338,7 @@ def job_stockfut_morning_execution() -> None:
         log.info("[STOCKFUT 09:30] Stock Futures paper and live execution disabled; skipping entries")
         return
 
-    refreshed_open = get_open_stockfut_trades()
-    open_symbols: Set[str] = {
-        str(t["symbol"]).upper()
-        for t in refreshed_open
-        if (paper_on and str(t.get("mode", "")).upper() == "PAPER")
-        or (live_on and not paper_on and str(t.get("mode", "")).upper() in ("LIVE", "SHADOW"))
-    }
-    open_live_symbols: Set[str] = {
-        str(t["symbol"]).upper() for t in refreshed_open if str(t.get("mode", "")).upper() in ("LIVE", "SHADOW")
-    }
+    ctx = _load_execution_contexts(client=client, live_on=live_on, rt_cfg=rt_cfg)
     sector_map = load_stockfut_sectors()
     equity = float(cfg.get("capital_reference", 10000000.0))
 
@@ -223,7 +373,10 @@ def job_stockfut_morning_execution() -> None:
 
     for r_dict in armed_rows:
         row = _watchlist_dict_to_row(r_dict)
-        if row.symbol.upper() in open_symbols:
+        sym_upper = row.symbol.upper()
+        paper_already = (not paper_on) or (sym_upper in ctx["open_paper_symbols"])
+        live_already = (not live_on) or (sym_upper in ctx["open_live_symbols"])
+        if paper_already and live_already:
             update_stockfut_watchlist_status(r_dict["id"], status="SKIPPED", skip_reason="ALREADY_OPEN")
             rejections.append({"symbol": row.symbol, "reason": "ALREADY_OPEN"})
             continue
@@ -251,31 +404,19 @@ def job_stockfut_morning_execution() -> None:
             rejections.append({"symbol": row.symbol, "reason": f"{open_reason}{suffix}"})
             continue
 
-        # Portfolio risk check (with sector map)
-        c_cand = {
-            "symbol": row.symbol,
-            "side": row.side,
-            "lots": row.lots,
-            "lot_size": row.lot_size,
-            "entry_price": float(quote["price"]),
-        }
-        passed_risk, risk_reason = check_entry(
-            c_cand, refreshed_open, equity=equity, cfg=cfg, sector_map=sector_map
+        paper_tid, live_tid, paper_reason, live_reason = _execute_candidate_entry(
+            row=row,
+            quote=quote,
+            cfg=cfg,
+            equity=equity,
+            sector_map=sector_map,
+            paper_on=paper_on,
+            live_on=live_on,
+            paper_exec=paper_exec,
+            live_exec=live_exec,
+            ctx=ctx,
+            window_tag="0930",
         )
-        if not passed_risk:
-            next_status = "RETRY" if is_retryable_skip(risk_reason) else "SKIPPED"
-            update_stockfut_watchlist_status(r_dict["id"], status=next_status, skip_reason=risk_reason)
-            suffix = " (RETRY @ 12:20)" if next_status == "RETRY" else ""
-            rejections.append({"symbol": row.symbol, "reason": f"{risk_reason}{suffix}"})
-            continue
-
-        # Execute (Paper and/or Live when enabled)
-        paper_tid = paper_exec.enter(row, quote=quote, order_tag=f"SF_PAPER_0930_{row.symbol}") if paper_on else None
-        live_tid = None
-        if live_on and row.symbol.upper() not in open_live_symbols:
-            live_tid = live_exec.enter(row, quote=quote, order_tag=f"SF_LIVE_0930_{row.symbol}")
-            if live_tid:
-                open_live_symbols.add(row.symbol.upper())
 
         if paper_tid or live_tid:
             update_stockfut_watchlist_status(r_dict["id"], status="TRIGGERED")
@@ -288,11 +429,20 @@ def job_stockfut_morning_execution() -> None:
                 "sl_price": row.sl,
                 "t1_price": row.t1,
             })
-            refreshed_open = get_open_stockfut_trades()
-            open_symbols.add(row.symbol.upper())
+            if live_on and not live_tid and live_reason:
+                rejections.append({"symbol": f"{row.symbol} (LIVE)", "reason": live_reason})
+        else:
+            combined_reason = paper_reason or live_reason or "RISK_SKIPPED"
+            if paper_reason and live_reason and paper_reason != live_reason:
+                combined_reason = f"PAPER: {paper_reason} | LIVE: {live_reason}"
+            retry_candidate = is_retryable_skip(paper_reason) or is_retryable_skip(live_reason)
+            next_status = "RETRY" if retry_candidate else "SKIPPED"
+            update_stockfut_watchlist_status(r_dict["id"], status=next_status, skip_reason=combined_reason)
+            suffix = " (RETRY @ 12:20)" if next_status == "RETRY" else ""
+            rejections.append({"symbol": row.symbol, "reason": f"{combined_reason}{suffix}"})
 
     try:
-        send_morning_execution_alert(today_str, fills, rejections, refreshed_open)
+        send_morning_execution_alert(today_str, fills, rejections, get_open_stockfut_trades())
     except Exception as e:
         log.warning("[STOCKFUT 09:30] Morning alert failed: %s", e)
 
@@ -424,16 +574,7 @@ def job_stockfut_midday_retry() -> None:
         events_dict = {}
     current_regime = _compute_live_regime(client)
 
-    refreshed_open = get_open_stockfut_trades()
-    open_symbols: Set[str] = {
-        str(t["symbol"]).upper()
-        for t in refreshed_open
-        if (paper_on and str(t.get("mode", "")).upper() == "PAPER")
-        or (live_on and not paper_on and str(t.get("mode", "")).upper() in ("LIVE", "SHADOW"))
-    }
-    open_live_symbols: Set[str] = {
-        str(t["symbol"]).upper() for t in refreshed_open if str(t.get("mode", "")).upper() in ("LIVE", "SHADOW")
-    }
+    ctx = _load_execution_contexts(client=client, live_on=live_on, rt_cfg=rt_cfg)
     fills: List[Dict[str, Any]] = []
     rejections: List[Dict[str, Any]] = []
 
@@ -448,7 +589,10 @@ def job_stockfut_midday_retry() -> None:
     for r_dict in retry_rows:
         row = _watchlist_dict_to_row(r_dict)
         prev_skip = r_dict.get("skip_reason")
-        if row.symbol.upper() in open_symbols:
+        sym_upper = row.symbol.upper()
+        paper_already = (not paper_on) or (sym_upper in ctx["open_paper_symbols"])
+        live_already = (not live_on) or (sym_upper in ctx["open_live_symbols"])
+        if paper_already and live_already:
             combined = _combine_skip_reason(prev_skip, "ALREADY_OPEN")
             update_stockfut_watchlist_status(r_dict["id"], status="EXPIRED", skip_reason=combined)
             rejections.append({"symbol": row.symbol, "reason": combined})
@@ -475,28 +619,19 @@ def job_stockfut_midday_retry() -> None:
             rejections.append({"symbol": row.symbol, "reason": combined})
             continue
 
-        c_cand = {
-            "symbol": row.symbol,
-            "side": row.side,
-            "lots": row.lots,
-            "lot_size": row.lot_size,
-            "entry_price": float(quote["price"]),
-        }
-        passed_risk, risk_reason = check_entry(
-            c_cand, refreshed_open, equity=equity, cfg=cfg, sector_map=sector_map
+        paper_tid, live_tid, paper_reason, live_reason = _execute_candidate_entry(
+            row=row,
+            quote=quote,
+            cfg=cfg,
+            equity=equity,
+            sector_map=sector_map,
+            paper_on=paper_on,
+            live_on=live_on,
+            paper_exec=paper_exec,
+            live_exec=live_exec,
+            ctx=ctx,
+            window_tag="1220_RETRY",
         )
-        if not passed_risk:
-            combined = _combine_skip_reason(prev_skip, risk_reason)
-            update_stockfut_watchlist_status(r_dict["id"], status="EXPIRED", skip_reason=combined)
-            rejections.append({"symbol": row.symbol, "reason": combined})
-            continue
-
-        paper_tid = paper_exec.enter(row, quote=quote, order_tag=f"SF_PAPER_1220_RETRY_{row.symbol}") if paper_on else None
-        live_tid = None
-        if live_on and row.symbol.upper() not in open_live_symbols:
-            live_tid = live_exec.enter(row, quote=quote, order_tag=f"SF_LIVE_1220_RETRY_{row.symbol}")
-            if live_tid:
-                open_live_symbols.add(row.symbol.upper())
 
         if paper_tid or live_tid:
             update_stockfut_watchlist_status(r_dict["id"], status="TRIGGERED")
@@ -509,12 +644,19 @@ def job_stockfut_midday_retry() -> None:
                 "sl_price": row.sl,
                 "t1_price": row.t1,
             })
-            refreshed_open = get_open_stockfut_trades()
-            open_symbols.add(row.symbol.upper())
+            if live_on and not live_tid and live_reason:
+                rejections.append({"symbol": f"{row.symbol} (LIVE)", "reason": live_reason})
+        else:
+            curr_reason = paper_reason or live_reason or "RISK_SKIPPED"
+            if paper_reason and live_reason and paper_reason != live_reason:
+                curr_reason = f"PAPER: {paper_reason} | LIVE: {live_reason}"
+            combined = _combine_skip_reason(prev_skip, curr_reason)
+            update_stockfut_watchlist_status(r_dict["id"], status="EXPIRED", skip_reason=combined)
+            rejections.append({"symbol": row.symbol, "reason": combined})
 
     try:
         send_morning_execution_alert(
-            today_str, fills, rejections, refreshed_open, window_label="12:20 IST RETRY"
+            today_str, fills, rejections, get_open_stockfut_trades(), window_label="12:20 IST RETRY"
         )
     except Exception as e:
         log.warning("[STOCKFUT 12:20] Midday retry alert failed: %s", e)
@@ -733,7 +875,8 @@ def _evaluate_intraday_paper_exits(now_dt: Optional[datetime] = None) -> None:
     """
     now_ist = now_dt or datetime.now(IST)
     t_now = now_ist.time()
-    if t_now < dt_time(9, 15) or t_now > dt_time(15, 30):
+    close_cutoff = dt_time(15, 45) if now_ist.date() >= date(2026, 12, 7) else dt_time(15, 30)
+    if t_now < dt_time(9, 15) or t_now > close_cutoff:
         return
 
     open_trades = get_open_stockfut_trades()
@@ -798,11 +941,11 @@ def _evaluate_intraday_paper_exits(now_dt: Optional[datetime] = None) -> None:
 
 
 def job_stockfut_reconcile() -> None:
-    """15-minute periodic intraday exit monitor + broker reconciliation."""
+    """15-minute periodic broker reconciliation + intraday exit monitor."""
     if not is_trading_day():
         return
-    _evaluate_intraday_paper_exits()
     reconcile_periodic()
+    _evaluate_intraday_paper_exits()
 
 
 def register_stockfut_jobs(scheduler: Any) -> None:

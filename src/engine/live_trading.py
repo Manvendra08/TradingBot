@@ -565,6 +565,7 @@ def place_kite_order(
     is_hedge: bool = False,
     dte: int | None = None,
     marketable: bool = False,
+    lot_size: int | None = None,
     **kwargs,
 ) -> str:
     # ── Fat-Finger & Quantity Sanity Pre-Flight Guard ─────────────────
@@ -579,20 +580,32 @@ def place_kite_order(
         from config.runtime_config import load_runtime_config
         base_sym = str(symbol or "").upper().split()[0]
         if not base_sym and tradingsymbol:
+            ts_upper = tradingsymbol.upper()
             for s in ("BANKNIFTY", "NIFTY", "NATURALGAS", "CRUDEOIL", "GOLD", "SILVER", "SENSEX", "MIDCPNIFTY"):
-                if tradingsymbol.upper().startswith(s):
+                if ts_upper.startswith(s):
                     base_sym = s
                     break
-        lot_size = LOT_SIZES.get(symbol, LOT_SIZES.get(base_sym, 1))
-        if lot_size <= 0:
-            lot_size = 1
+        resolved_lot = int(lot_size) if lot_size and int(lot_size) > 0 else 0
+        if resolved_lot <= 0:
+            resolved_lot = int(LOT_SIZES.get(symbol, LOT_SIZES.get(base_sym, 0)) or 0)
+        if resolved_lot <= 0 and exchange == "NFO" and tradingsymbol:
+            try:
+                from src.fetchers.kite_fetcher import get_kite_data_client
+                ts_upper = tradingsymbol.upper()
+                for inst in get_kite_data_client().get_instruments("NFO"):
+                    if str(inst.get("tradingsymbol", "")).upper() == ts_upper:
+                        resolved_lot = int(inst.get("lot_size") or 0)
+                        break
+            except Exception:
+                pass
+        effective_lot_size = resolved_lot if resolved_lot > 0 else 1
         cfg = load_runtime_config()
         max_lots = int(cfg.get("live_max_lots_per_order") or 25)
-        max_allowed_qty = max_lots * lot_size
+        max_allowed_qty = max_lots * effective_lot_size
         if quantity > max_allowed_qty:
             err_msg = (
                 f"FAT-FINGER GUARD: Order quantity {quantity} for {exchange}:{tradingsymbol} "
-                f"exceeds maximum allowed {max_allowed_qty} ({max_lots} lots of {lot_size}). Order rejected."
+                f"exceeds maximum allowed {max_allowed_qty} ({max_lots} lots of {effective_lot_size}). Order rejected."
             )
             log.critical(err_msg)
             raise ValueError(err_msg)
