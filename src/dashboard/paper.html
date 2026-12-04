@@ -696,6 +696,17 @@
                 background: rgba(0, 229, 160, 0.14) !important;
             }
 
+            .btn.danger {
+                border-color: var(--red) !important;
+                color: var(--red) !important;
+                background: rgba(239, 68, 68, 0.06) !important;
+            }
+            .btn.danger:hover {
+                background: rgba(239, 68, 68, 0.14) !important;
+                border-color: var(--red) !important;
+                color: var(--red) !important;
+            }
+
             [data-theme="light"] .btn {
                 background: #fff !important;
                 border-color: #cbd5e1 !important;
@@ -4199,7 +4210,7 @@
                 const tb = document.getElementById("trades-body");
                 if (!pageRows.length) {
                     tb.innerHTML =
-                        '<tr><td colspan="18"><div class="empty-state"><div class="empty-icon">📭</div>No trades found</div></td></tr>';
+                        '<tr><td colspan="19"><div class="empty-state"><div class="empty-icon">📭</div>No trades found</div></td></tr>';
                     return;
                 }
                 tb.innerHTML = pageRows
@@ -4230,6 +4241,9 @@
       <td class="${pc(t.pnl_rupees)} t-mono">${signRs(t.pnl_rupees)}</td>
       <td class="${pc(t.pnl_points)} t-mono" style="font-size:10px;color:var(--text-dim)">${sign(t.pnl_points)}</td>
       <td class="L">${vtag(t.verdict_label || t.reason, t.verdict_explanation)}</td>
+      <td style="text-align:center;">
+        <button class="btn btn-sm danger" onclick="deletePaperTrade(${t.id})" title="Delete trade #${t.id}">🗑️</button>
+      </td>
     </tr>
     <tr id="details-${idx}" style="display:${isExp ? 'table-row' : 'none'};">
       <td colspan="17" style="padding:0;border:none;">
@@ -4684,6 +4698,34 @@
                     }
                 } catch (e) {
                     alert("Error closing trade: " + e.message);
+                }
+            }
+
+            async function deletePaperTrade(tradeId) {
+                if (!confirm(`Are you sure you want to permanently delete paper trade #${tradeId}?\n\nThis cannot be undone.`)) return;
+                try {
+                    const res = await fetch(`/api/paper_trades/${tradeId}`, { method: "DELETE" });
+                    const data = await res.json();
+                    if (data.ok) {
+                        await loadAll();
+                        const t = document.createElement("div");
+                        t.textContent = `✓ Deleted trade #${tradeId}`;
+                        Object.assign(t.style, {
+                            position: "fixed", bottom: "24px", right: "24px", zIndex: "99999",
+                            background: "#059669", color: "#fff", padding: "10px 18px",
+                            borderRadius: "8px", fontFamily: "monospace", fontSize: "13px",
+                            boxShadow: "0 4px 16px rgba(0,0,0,.3)", transition: "opacity .4s",
+                        });
+                        document.body.appendChild(t);
+                        setTimeout(() => {
+                            t.style.opacity = "0";
+                            setTimeout(() => t.remove(), 400);
+                        }, 2500);
+                    } else {
+                        alert("Delete failed: " + (data.error || "Unknown error"));
+                    }
+                } catch (e) {
+                    alert("Error deleting trade: " + e.message);
                 }
             }
 

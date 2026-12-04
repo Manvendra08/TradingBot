@@ -2893,6 +2893,40 @@ async def delete_paper_trades(date_from: str = "", date_to: str = "", max_durati
     }
 
 
+@app.delete("/api/paper_trades/{trade_id}", dependencies=[Depends(authenticate)])
+async def delete_paper_trade(trade_id: int):
+    """Delete a single paper trade by ID."""
+    conn = _db()
+    try:
+        with conn:
+            # Check trade exists
+            row = conn.execute(
+                "SELECT id FROM paper_trades WHERE id = ?", (trade_id,)
+            ).fetchone()
+            if not row:
+                return JSONResponse(
+                    {"ok": False, "error": f"Paper trade {trade_id} not found"},
+                    status_code=404,
+                )
+
+            # Clear audit references
+            conn.execute(
+                "UPDATE decision_audit SET trade_id = NULL WHERE trade_id = ?",
+                (trade_id,),
+            )
+            conn.execute(
+                "DELETE FROM trade_autopsies WHERE trade_id = ?", (trade_id,)
+            )
+            conn.execute(
+                "DELETE FROM paper_trades WHERE id = ?", (trade_id,)
+            )
+            conn.commit()
+    finally:
+        conn.close()
+
+    return {"ok": True, "deleted": 1, "trade_id": trade_id}
+
+
 @app.get("/api/paper_equity")
 async def get_paper_equity(symbol: str = ""):
     clauses = ["((status = 'CLOSED' OR status LIKE 'CLOSED_%') OR status IN ('Dead Trade', 'TF-1H-Cross'))"]
