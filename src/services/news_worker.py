@@ -198,10 +198,9 @@ def _news_jev_flag(name: str, default: str = "false") -> bool:
 
 
 def _format_prompt_headlines(items: list[dict], limit: int = 6) -> list[str]:
-    """Format headlines with IST publish times for sentiment prompts.
+    """Format headlines (with optional lead summary) and IST publish times for sentiment prompts.
 
-    Undated ICICIDirect commentary shows as 'time n/a' and is explicitly
-    de-prioritized in the system prompts.
+    Undated commentary shows as 'time n/a' and is explicitly de-prioritized in the prompts.
     """
     headlines: list[str] = []
     for idx, item in enumerate(items[:limit], 1):
@@ -211,7 +210,11 @@ def _format_prompt_headlines(items: list[dict], limit: int = 6) -> list[str]:
         provider = (item.get("provider") or "").strip()
         time_str = _headline_time_ist(item.get("published_at"))
         tag = f"{provider}, {time_str}" if provider else time_str
-        headlines.append(f"{idx}. [{tag}] {title}")
+        summary = " ".join(str(item.get("summary") or "").split()).strip()
+        if summary and summary.lower() != title.lower():
+            headlines.append(f"{idx}. [{tag}] {title} — {summary[:180]}")
+        else:
+            headlines.append(f"{idx}. [{tag}] {title}")
     return headlines
 
 

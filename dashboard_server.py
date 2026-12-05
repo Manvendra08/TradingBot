@@ -244,11 +244,6 @@ except Exception:
     get_chart_fetcher = None
 
 _SCANX_HEATMAP_API = "https://ow-scanx-analytics.dhan.co/customscan/fetchdt"
-_TV_NEWS_API = (
-    "https://news-mediator.tradingview.com/public/news-flow/v2/news"
-    "?filter=lang%3Aen&filter=symbol%3AMCX%3ANATURALGAS1!"
-    "&client=landing&streaming=false&user_prostatus=non_pro"
-)
 _SCANX_INDEX_IDS = {"NIFTY": "13", "BANKNIFTY": "25"}
 _EXT_CACHE: dict[str, dict] = {}
 _MCX_SYMBOLS = {"NATURALGAS", "CRUDEOIL", "GOLD", "SILVER"}
@@ -535,73 +530,6 @@ def _synthetic_chart_payload(symbol: str) -> dict:
     return out
 
 
-def _news_sentiment_score(title: str) -> int:
-    t = (title or "").lower()
-
-    # Commodity-context overrides: supply-increase = bearish, demand-increase = bullish.
-    # These patterns take priority over generic keyword scoring because "storage rises"
-    # and "inventories rise" are fundamentally bearish in commodity markets (supply build).
-    _NG_SUPPLY_BEARISH = [
-        r"storage\s+(?:rises?|builds?|increases?|grows?|climbs?|expands?)",
-        r"inject(?:ion|s|ed|ing)\s+(?:rises?|increases?|grows?|climbs?)",
-        r"(?:inventories?|stockpiles?|stocks?)\s+(?:rises?|builds?|increases?|grows?|climbs?|expand|swell)",
-        r"(?:production|output)\s+(?:rises?|increases?|grows?|climbs?|jumps?|surges?|hits?)",
-        r"(?:supply|supplies)\s+(?:rises?|increases?|grows?|climbs?|glut|ample|abundant|surplus)",
-        r"(?:high|record|ample|ample|sufficient)\s+(?:supply|storage|inventor)",
-        r"(?:eases?|cools?|drops?|falls?|retreats?|declines?|tumbles?|plunges?)\s+to\s+\w*\s*(?:low|bottom|trough)",
-        r"(?:two|three|four|five|six)-month\s+low",
-        r"(?:low|bottom|trough)\s+(?:on|amid|as)\s+(?:rising|increased|ample|high)",
-    ]
-    _NG_DEMAND_BULLISH = [
-        r"demand\s+(?:rises?|increases?|grows?|climbs?|surges?|jumps?|soars?|spikes?)",
-        r"(?:cold|freezing|winter|polar|arctic|icy)\s+(?:weather|forecast|snap|wave|blast|temperatures?)",
-        r"heating\s+(?:degree|demand|needs?|season|loads?)",
-        r"(?:LNG|liquefied)\s+(?:exports?|demand|shipments?|cargoes?)\s+(?:rises?|increases?|grow|climb|surge|jump|hit|record)",
-        r"(?:exports?|exporting)\s+(?:rises?|increases?|grows?|climbs?|surges?)",
-        r"(?:freeze|freezing|cold|winter)\s+(?:drives?|fuels?|boosts?|supports?|lifts?)\s+(?:prices?|demand|rall)",
-    ]
-    for pat in _NG_SUPPLY_BEARISH:
-        if re.search(pat, t):
-            return -1
-    for pat in _NG_DEMAND_BULLISH:
-        if re.search(pat, t):
-            return 1
-
-    # Generic keyword fallback (non-commodity-aware)
-    pos = [
-        "rally",
-        "rises",
-        "rise",
-        "gain",
-        "surge",
-        "jump",
-        "bullish",
-        "tight",
-        "demand",
-        "up",
-    ]
-    neg = [
-        "fall",
-        "falls",
-        "drop",
-        "retreat",
-        "decline",
-        "slump",
-        "bearish",
-        "oversupply",
-        "cools",
-        "down",
-    ]
-    score = 0
-    for w in pos:
-        if w in t:
-            score += 1
-    for w in neg:
-        if w in t:
-            score -= 1
-    return score
-
-
 def _dir_label(score: float) -> str:
     if score >= 0.35:
         return "BULLISH"
@@ -615,58 +543,17 @@ def _fetch_natgas_news() -> dict:
     if cached is not None:
         return cached
     try:
-        res = requests.get(
-            _TV_NEWS_API, timeout=20, headers={"User-Agent": "Mozilla/5.0"}
-        )
-        res.raise_for_status()
-        payload = res.json() if res.content else {}
-        items = payload.get("items") if isinstance(payload, dict) else []
-        cutoff = int(time.time()) - 86400
-        rows = []
-        for item in items or []:
-            pub = int(item.get("published") or 0)
-            if pub < cutoff:
-                continue
-            title = str(item.get("title") or "").strip()
-            prov_val = item.get("provider")
-            if isinstance(prov_val, dict):
-                provider = (prov_val.get("name") or "").strip()
-            elif isinstance(prov_val, str):
-                provider = prov_val.strip()
-            else:
-                provider = ""
-            story_path = str(item.get("storyPath") or "").strip()
-            story_url = (
-                f"https://in.tradingview.com{story_path}"
-                if story_path.startswith("/")
-                else ""
-            )
-            rows.append(
-                {
-                    "title": title,
-                    "provider": provider,
-                    "published": pub,
-                    "published_at": datetime.fromtimestamp(
-                        pub, timezone.utc
-                    ).isoformat(),
-                    "url": story_url,
-                    "score": _news_sentiment_score(title),
-                }
-            )
-        rows.sort(key=lambda x: x["published"], reverse=True)
-        current_items = rows[:5]
-        current_score = (
-            (sum(r["score"] for r in current_items) / len(current_items))
-            if current_items
-            else 0.0
-        )
-        day_score = (sum(r["score"] for r in rows) / len(rows)) if rows else 0.0
+        from src.fetchers.news_fetcher import fetch_news
+
+        data = fetch_news("NATURALGAS") or {}
+        day_score = _safe_float(data.get("news_score_day"), 0.0)
+        cur_score = _safe_float(data.get("news_score_current"), 0.0)
         out = {
-            "items": rows[:20],
-            "count_24h": len(rows),
-            "current_news_direction": _dir_label(current_score),
+            "items": list(data.get("items") or []),
+            "count_24h": int(data.get("count_24h") or 0),
+            "current_news_direction": data.get("current_news_direction") or _dir_label(cur_score),
             "potential_news_direction": _dir_label(day_score),
-            "news_score_current": round(current_score, 3),
+            "news_score_current": round(cur_score, 3),
             "news_score_day": round(day_score, 3),
         }
         return _cache_set("natgas_news", out)

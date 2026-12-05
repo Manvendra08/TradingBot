@@ -11,9 +11,14 @@ Supports:
 Returns: {items, count_24h, current_news_direction, news_score_current}
 """
 
+import html
 import logging
+import re
 import time
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from urllib.parse import quote
 
 import requests
 from bs4 import BeautifulSoup
@@ -34,8 +39,41 @@ _SYMBOL_NEWSAPI_QUERIES: dict[str, str] = {
     "CRUDEOIL": "\"Crude Oil\" AND (MCX OR commodity)",
 }
 
-# ── TradingView News API ──────────────────────────────────────────────────
-_TV_NEWS_API = "https://news-headlines.tradingview.com/v2/view/headlines/symbol?client=web&lang=en&category=base&symbol=MCX:NATURALGAS1!"
+# ── TradingView News API (news-mediator live feed) ────────────────────────
+_TV_NEWS_MEDIATOR = (
+    "https://news-mediator.tradingview.com/public/news-flow/v2/news"
+    "?filter=lang%3Aen&filter=symbol%3A{symbol}&client=landing&streaming=false&user_prostatus=non_pro"
+)
+
+# ── Natural Gas Trusted RSS Sources ───────────────────────────────────────
+_NGI_RSS_URL = "https://www.naturalgasintel.com/feed/"
+_YAHOO_NG_RSS_URL = "https://feeds.finance.yahoo.com/rss/2.0/headline?s=NG=F&region=US&lang=en-US"
+_GOOGLE_NEWS_NG_QUERY = (
+    '("natural gas" OR "Henry Hub" OR NYMEX) '
+    '(weather OR storage OR EIA OR LNG OR freeze OR warm OR production OR pipeline) '
+    '(site:naturalgasintel.com OR site:fxempire.com OR site:oilprice.com OR '
+    'site:reuters.com OR site:barchart.com OR site:investing.com OR '
+    'site:wsj.com OR site:rigzone.com) when:2d'
+)
+_GOOGLE_NEWS_NG_RSS_URL = (
+    f"https://news.google.com/rss/search?q={quote(_GOOGLE_NEWS_NG_QUERY)}&hl=en-US&gl=US&ceid=US:en"
+)
+
+_NG_NOISE_PATTERNS = (
+    re.compile(r"\bcftc\s+(?:disaggregated\s+)?commitments\b", re.I),
+    re.compile(r"\b(?:q[1-4]|first|second|third|fourth)[- ]quarter\s+(?:results|earnings|revenue)\b", re.I),
+    re.compile(r"\b(?:key takeaways for long-term investors|dividend|stock split)\b", re.I),
+    re.compile(r"\bposts?\s+\$[\d.,]+[mb]\s+of\s+total\b", re.I),
+    re.compile(r"\bwhat\s+\$[\d,]+\s+in\b", re.I),
+    re.compile(r"\b(?:passive\s+income|income\s+machine|should\s+you\s+buy|better\s+buy|stocks?\s+to\s+buy|billion\s+backlog)\b", re.I),
+)
+
+_NG_RELEVANCE_RE = re.compile(
+    r"\b(?:natural\s+gas|nat[-\s]?gas|natgas|henry\s+hub|nymex|mcx|lng|eia|"
+    r"hdd|cdd|feedgas|rig\s+count|"
+    r"gas\s+(?:prices?|futures?|demand|supply|production|output|storage|pipeline|glut|draw|build))\b",
+    re.I,
+)
 
 # ── In-memory cache ──────────────────────────────────────────────────────
 _cache: dict[str, tuple[float, dict]] = {}
@@ -95,9 +133,6 @@ _NEG_WORDS = [
     "glut",
 ]
 
-
-import re
-
 # Commodity-context overrides for NATURALGAS:
 # Differentiates between actual supply gluts vs standard seasonal injections.
 # In injection season (Apr-Oct), storage builds are normal; builds below expectations
@@ -105,7 +140,11 @@ import re
 
 # Price action overrides (authoritative direction of price movement)
 _NG_PRICE_BEARISH = [
-    r"(?:natural\s+gas|gas|prices?|futures?|nymex|mcx|henry\s+hub)\s+(?:tumbles?|tumbled|plunges?|plunged|slumps?|slumped|slides?|slid|drops?|dropped|fell|falls?|crashes?|crashed|tanks?|tanked|sinks?|sank)",
+    r"(?:natural\s+gas|nat[-\s]?gas|gas|prices?|futures?|nymex|mcx|henry\s+hub)\s+(?:tumbles?|tumbled|plunges?|plunged|slumps?|slumped|slides?|slid|drops?|dropped|fell|falls?|crashes?|crashed|tanks?|tanked|sinks?|sank|fades?|faded|retreats?|retreated)",
+    r"(?:spot|futures?|gas)\s+price\s+(?:slump|slide|drop|selloff|sell-off|rout)",
+    r"(?:rally|gains?|surge|rebound|winning\s+streak)\s+(?:fades?|faded|stalls?|stalled|fizzles?|fizzled|snaps?|snapped)",
+    r"(?:give|gives|gave)\s+back\s+(?:some\s+)?gains?",
+    r"(?:weighs?|weighed|pressures?|pressured)\s+on\s+(?:nat[-\s]?gas|natural\s+gas|gas)?\s*(?:prices?|futures?)",
     r"(?:tumbles?|tumbled|plunges?|plunged|slumps?|slumped|slides?|slid|drops?|dropped|fell|falls?|crashes?|crashed|tanks?|tanked|sinks?|sank)\s+(?:more than|over|by)?\s*\d+%",
     r"(?:sharp|heavy|steep|severe)\s+(?:sell-off|selling|slide|drop|fall|decline|retreat)",
     r"(?:long\s+unwinding|liquidation\s+pressure|bearish\s+breakdown)",
@@ -146,8 +185,9 @@ _NG_STORAGE_BEARISH = [
 ]
 
 _NG_DEMAND_BEARISH = [
-    r"(?:mild|milder|warm|warmer|above[- ]normal|unseasonabl[ey]\s+warm)\s+(?:weather|temperatures?|forecasts?|conditions?|outlook|trends?|pattern|winter)",
+    r"(?:mild|milder|warm|warmer|above[- ]normal|unseasonabl[ey]\s+warm)\s+(?:us\s+)?(?:weather|temperatures?|temps?|forecasts?|conditions?|outlook|trends?|pattern|winter)",
     r"(?:weather|forecast|model)\s+(?:shifts?|turns?|reverses?|trends?)\s+(?:mild|warmer|bearish)",
+    r"scant\s+(?:freezing|cold|heating)",
     r"(?:weak|slumping|lagging|falling|reduced|lower|soft|tepid|sluggish)\s+(?:heating\s+demand|cooling\s+demand|gas\s+demand|feedgas|consumption|demand)",
     r"(?:heating|cooling|feedgas|gas)\s+demand\s+(?:drops?|falls?|plunges?|slumps?|dips?|declines?|evaporates?|contracts?)",
     r"demand\s+(?:destruction|slump|weakness|plunge)",
@@ -234,7 +274,7 @@ def _fetch_tv_commodity_news(symbol: str) -> dict:
     if not stream_sym:
         return _empty_news()
 
-    url = f"https://news-headlines.tradingview.com/v2/view/headlines/symbol?client=web&lang=en&category=base&symbol={stream_sym}"
+    url = _TV_NEWS_MEDIATOR.format(symbol=quote(stream_sym, safe=""))
 
     try:
         from requests.adapters import HTTPAdapter
@@ -311,7 +351,7 @@ def _fetch_tv_commodity_news(symbol: str) -> dict:
         )
         day_score = (sum(r["score"] for r in rows) / len(rows)) if rows else 0.0
         return {
-            "items": rows[:10],
+            "items": rows[:15],
             "count_24h": len(rows),
             "current_news_direction": _dir_label(current_score),
             "news_score_current": round(current_score, 3),
@@ -524,113 +564,139 @@ def _fetch_icici_commentary() -> list[dict]:
         log.info("ICICIDirect fetch failed (possibly blocked by WAF): %s", e)
     return rows
 
-# ── X.com & TradingEconomics Scrapers ──────────────────────────────────────
+# ── Natural Gas Trusted RSS Scrapers & Noise Filtering ────────────────────
 
-def _fetch_x_nginews() -> list[dict]:
-    """Fetch tweets from @NGInews via X Syndication API."""
-    url = "https://syndication.twitter.com/srv/timeline-profile/screen-name/NGInews"
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    }
-    rows = []
-    cutoff = int(time.time()) - (2 * 86400)
+
+def _is_noisy_ng_item(title: str, summary: str = "") -> bool:
+    """Reject CFTC boilerplate, corporate earnings PR, and off-topic items."""
+    text = f"{title} {summary}".strip()
+    if any(pat.search(text) for pat in _NG_NOISE_PATTERNS):
+        return True
+    return not _NG_RELEVANCE_RE.search(text)
+
+
+def _clean_rss_summary(raw_desc: str, title: str) -> str:
+    """Strip HTML tags/Google News link boilerplate from an RSS description."""
+    if not raw_desc or "news.google.com/rss/articles" in raw_desc:
+        return ""
+    text = BeautifulSoup(html.unescape(raw_desc), "html.parser").get_text(" ", strip=True)
+    text = " ".join(text.split()).strip()
+    if not text or text.lower() == title.lower():
+        return ""
+    return text[:220]
+
+
+def _parse_rss_timestamp(pub_str: str) -> int | None:
+    """Parse RFC-822 or ISO-8601 feed timestamps to UTC epoch seconds."""
+    if not pub_str:
+        return None
+    raw = pub_str.strip()
     try:
-        import re
-        import json
-        res = requests.get(url, headers=headers, timeout=10)
-        if res.status_code == 200:
-            m = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.+?)</script>', res.text)
-            if m:
-                data = json.loads(m.group(1))
-                props = data.get('props', {})
-                pageProps = props.get('pageProps', {})
-                timeline = pageProps.get('timeline', {})
-                entries = timeline.get('entries', [])
-                for entry in entries:
-                    content = entry.get('content', {})
-                    tweet = content.get('tweet')
-                    if tweet:
-                        text = tweet.get('text') or tweet.get('full_text')
-                        created_at_str = tweet.get('created_at')
-                        if text:
-                            text = re.sub(r'https://t\.co/\S+', '', text).strip()
-                            pub_ts = int(time.time())
-                            if created_at_str:
-                                try:
-                                    dt = datetime.strptime(created_at_str, "%a %b %d %H:%M:%S %z %Y")
-                                    pub_ts = int(dt.timestamp())
-                                except Exception:
-                                    pass
-                            
-                            if pub_ts < cutoff:
-                                continue
-                            
-                            rows.append({
-                                "title": text,
-                                "provider": "X / @NGInews",
-                                "published": pub_ts,
-                                "published_at": datetime.fromtimestamp(pub_ts, timezone.utc).isoformat(),
-                                "url": f"https://x.com/NGInews/status/{tweet.get('id_str')}" if tweet.get('id_str') else "",
-                                "score": _news_sentiment_score(text),
-                            })
-    except Exception as e:
-        log.warning("X scraping failed: %s", e)
-    return rows
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp())
+    except Exception:
+        pass
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp())
+    except Exception:
+        return None
 
 
-def _fetch_te_naturalgas() -> list[dict]:
-    """Fetch Natural Gas news from TradingEconomics via fast HTTP request."""
-    url = "https://tradingeconomics.com/commodity/natural-gas"
-    rows = []
-    cutoff = int(time.time()) - (2 * 86400)
+def _fetch_rss_feed(
+    url: str,
+    default_provider: str,
+    cutoff_sec: int = 2 * 86400,
+    max_items: int = 15,
+    filter_ng: bool = True,
+) -> list[dict]:
+    """Fetch and normalize an RSS/Atom feed into standard news_fetcher items."""
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
     }
+    rows: list[dict] = []
+    cutoff = int(time.time()) - cutoff_sec
     try:
         res = requests.get(url, headers=headers, timeout=10)
-        if res.status_code != 200:
+        if res.status_code != 200 or not res.content:
+            log.debug("[news_fetcher] RSS %s returned HTTP %s", default_provider, res.status_code)
             return rows
 
-        soup = BeautifulSoup(res.text, "html.parser")
-        items = soup.find_all("div", class_="te-stream-repeater")
-        for item in items:
-            a_tag = item.find("a")
-            if not a_tag:
+        root = ET.fromstring(res.content)
+        entries = root.findall(".//item")
+        is_atom = False
+        if not entries:
+            entries = root.findall(".//{http://www.w3.org/2005/Atom}entry")
+            is_atom = True
+
+        for entry in entries:
+            if is_atom:
+                raw_title = entry.findtext("{http://www.w3.org/2005/Atom}title") or ""
+                pub_raw = (
+                    entry.findtext("{http://www.w3.org/2005/Atom}published")
+                    or entry.findtext("{http://www.w3.org/2005/Atom}updated")
+                    or ""
+                )
+                desc_raw = entry.findtext("{http://www.w3.org/2005/Atom}summary") or ""
+                link_el = entry.find("{http://www.w3.org/2005/Atom}link")
+                link = (link_el.get("href") or "") if link_el is not None else ""
+                src_el = None
+            else:
+                raw_title = entry.findtext("title") or ""
+                pub_raw = entry.findtext("pubDate") or entry.findtext("{http://purl.org/dc/elements/1.1/}date") or ""
+                desc_raw = entry.findtext("description") or ""
+                link = (entry.findtext("link") or "").strip()
+                src_el = entry.find("source")
+
+            title = " ".join(html.unescape(raw_title).split()).strip()
+            if not title:
                 continue
-            title = a_tag.text.strip()
-            href = a_tag.get("href")
 
-            desc_div = item.find("div", class_="comment")
-            description = desc_div.text.strip() if desc_div else ""
+            provider = (src_el.text or "").strip() if src_el is not None and src_el.text else default_provider
+            # Google News RSS appends " - <Publisher>" to the title; strip it so cross-source dedup matches
+            if src_el is not None and provider and title.endswith(f" - {provider}"):
+                title = title[: -len(provider) - 3].strip()
+            if " | " in provider:
+                provider = provider.split(" | ")[-1].strip()
 
-            date_el = item.find(class_="te-stream-date")
-            date_str = date_el.text.strip() if date_el else ""
-
-            pub_ts = int(time.time())
-            if date_str:
-                try:
-                    dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-                    pub_ts = int(dt.timestamp())
-                except Exception:
-                    pass
-
-            if pub_ts < cutoff:
+            pub_ts = _parse_rss_timestamp(pub_raw)
+            if pub_ts is not None and pub_ts < cutoff:
                 continue
 
-            article_url = f"https://tradingeconomics.com{href}" if href and href.startswith("/") else (href or "")
+            summary = _clean_rss_summary(desc_raw, title)
+            if filter_ng and _is_noisy_ng_item(title, summary):
+                continue
 
-            rows.append({
+            item: dict = {
                 "title": title,
-                "provider": "TradingEconomics",
+                "provider": provider,
                 "published": pub_ts,
-                "published_at": datetime.fromtimestamp(pub_ts, timezone.utc).isoformat(),
-                "url": article_url,
-                "score": _news_sentiment_score(title + " " + description),
-            })
-    except Exception as e:
-        log.warning("[news_fetcher] TradingEconomics fetch failed: %s", e)
+                "published_at": datetime.fromtimestamp(pub_ts, timezone.utc).isoformat() if pub_ts is not None else None,
+                "url": link,
+                "score": _news_sentiment_score(f"{title} {summary}".strip()),
+            }
+            if summary:
+                item["summary"] = summary
+            rows.append(item)
+            if len(rows) >= max_items:
+                break
+    except Exception as exc:
+        log.warning("[news_fetcher] RSS fetch failed for %s: %s", default_provider, exc)
     return rows
+
+
+def _fetch_ng_rss_sources() -> list[dict]:
+    """Fetch NATURALGAS news from verified primary & desk RSS feeds."""
+    items: list[dict] = []
+    items.extend(_fetch_rss_feed(_NGI_RSS_URL, "Natural Gas Intelligence", max_items=10, filter_ng=True))
+    items.extend(_fetch_rss_feed(_YAHOO_NG_RSS_URL, "Yahoo Finance", max_items=10, filter_ng=True))
+    items.extend(_fetch_rss_feed(_GOOGLE_NEWS_NG_RSS_URL, "Google News Energy", max_items=15, filter_ng=True))
+    return items
 
 
 # ── Public API ───────────────────────────────────────────────────────────
@@ -667,20 +733,24 @@ def fetch_news(symbol: str) -> dict:
             "reason": "NSE/BSE symbols use mathematical constituent sentiment instead of news",
         }
 
-    # Step 1: Fetch symbol-specific primary source (MCX Commodities)
+    # Step 1: Fetch symbol-specific primary sources (MCX Commodities)
     primary_items: list[dict] = []
     if sym in ("NATURALGAS", "CRUDEOIL"):
         tv_result = _fetch_tv_commodity_news(sym)
         primary_items = tv_result.get("items", [])
         if sym == "NATURALGAS":
-            te_items = _fetch_te_naturalgas()
-            x_items = _fetch_x_nginews()
-            primary_items = primary_items + te_items + x_items
+            primary_items = [
+                it for it in primary_items
+                if not _is_noisy_ng_item(it.get("title", ""), it.get("summary", ""))
+            ]
+            primary_items.extend(_fetch_ng_rss_sources())
 
-    # Step 2: Supplement with NewsAPI.org for commodity symbols
+    # Step 2: Supplement with NewsAPI.org (only as empty-pool fallback for NATURALGAS
+    # since free-tier NewsAPI has ~24h delay and high noise on gas queries)
     newsapi_items = []
     if sym not in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"):
-        newsapi_items = _fetch_newsapi_news(sym)
+        if sym != "NATURALGAS" or not primary_items:
+            newsapi_items = _fetch_newsapi_news(sym)
 
     # Step 3: Merge — deduplicate by title (fuzzy), prefer primary source order
     seen_titles: set[str] = set()
