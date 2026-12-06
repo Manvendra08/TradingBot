@@ -84,8 +84,8 @@ def test_a3_ai_veto_derived_in_full_mode():
     """A3 FIX: In full mode, AI recommendation NO_TRADE or HIGH risk rating derives a veto."""
     from src.engine.decision_pipeline import step_ai_alignment, PipelineContext
 
-    # Mock runtime config to full mode
-    with patch("config.runtime_config.load_runtime_config", return_value={"live_ai_decision_mode": "full"}):
+    # Mock strategy_registry.get_ai_mode to full mode
+    with patch("src.engine.strategy_registry.get_ai_mode", return_value="full"):
         # 1. AI recommends NO_TRADE -> VETO
         ctx_no_trade = PipelineContext(
             engine="CORE_OI",
@@ -180,6 +180,8 @@ def test_a14_fail_closed_on_missing_trade_decision():
         "trade_decision": None,
     }
     with patch("src.engine.paper_trading._is_market_open", return_value=True), \
+         patch("src.engine.paper_trading.monitor_paper_trades", return_value=[]), \
+         patch("src.engine.paper_trading.get_open_paper_trade", return_value=None), \
          patch("src.engine.trade_decision.make_trade_decision", return_value=None):
         res = run_paper_trading("NIFTY", {"underlying": 24500.0, "expiry": "2026-10-29"}, "dig", intel)
         assert res.get("action") == "BLOCKED_DECISION"

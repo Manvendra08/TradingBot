@@ -55,7 +55,9 @@
     "mcx_no_naked": {
       "enabled": true,
       "replacement": {
-        "SHORT_STRANGLE": "IRON_CONDOR"
+        "SHORT_STRANGLE": "IRON_CONDOR",
+        "SHORT_STRADDLE": "IRON_CONDOR",
+        "JADE_LIZARD": "BULL_PUT_SPREAD"
       }
     },
     "event_window": {
@@ -210,7 +212,7 @@
     "SILVER": 1000.0
   },
   "credit_rules": {
-    "_doc": "Net credit \u00c3\u00b7 wing width rules (net of transaction costs)",
+    "_doc": "Net credit / wing width rules (net of transaction costs)",
     "min_credit_ratio_full_size": 0.3,
     "min_credit_ratio_half_size": 0.22,
     "reject_below_ratio": 0.22

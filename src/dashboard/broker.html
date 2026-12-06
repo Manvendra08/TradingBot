@@ -2569,6 +2569,34 @@
                 </div>
             </div>
 
+            <!-- Multi-Leg Strategy Books (Live / Shadow) -->
+            <div class="card accent-header no-clip" id="broker-multileg-card" style="width: 100%; display: none;">
+                <div class="card-title" style="display: flex; justify-content: space-between; align-items: center; width: 100%;">
+                    <div style="display: flex; align-items: center; gap: 8px;">
+                        <span>Multi-Leg Strategy Books</span>
+                        <span class="badge badge-live" id="broker-ml-count">0 Open</span>
+                    </div>
+                    <div id="broker-ml-pnl" style="font-family: var(--mono); font-size: 13px; font-weight: 700;">₹0.00</div>
+                </div>
+                <div class="multileg-table-container">
+                    <table style="width: 100% !important; table-layout: auto !important;">
+                        <thead>
+                            <tr>
+                                <th>Book ID</th>
+                                <th>Symbol / Exp</th>
+                                <th>Structure</th>
+                                <th>Legs Breakdown</th>
+                                <th>Net Prem</th>
+                                <th>Live P&amp;L</th>
+                                <th>Mode</th>
+                                <th style="text-align: right;">Action</th>
+                            </tr>
+                        </thead>
+                        <tbody id="broker-ml-tbody"></tbody>
+                    </table>
+                </div>
+            </div>
+
             <!-- Live Positions (100% full width) -->
             <div class="card accent-header no-clip" style="width: 100%;">
                 <div
@@ -2732,7 +2760,7 @@
                             </thead>
                             <tbody id="closed-trades-tbody">
                                 <tr>
-                                    <td colspan="10" class="empty-row">
+                                    <td colspan="9" class="empty-row">
                                         Loading execution logs...
                                     </td>
                                 </tr>
@@ -2844,6 +2872,30 @@
             }
             window.addEventListener("hashchange", checkSettingsHash);
 
+            function esc(s) {
+                return String(s ?? "")
+                    .replace(/&/g, "&amp;")
+                    .replace(/</g, "&lt;")
+                    .replace(/>/g, "&gt;")
+                    .replace(/"/g, "&quot;")
+                    .replace(/'/g, "&#39;");
+            }
+
+            async function parseJsonSafe(res) {
+                const text = await res.text();
+                try {
+                    return JSON.parse(text);
+                } catch {
+                    return { ok: false, message: text || `HTTP ${res.status}`, error: text || `HTTP ${res.status}` };
+                }
+            }
+
+            function formatLots(val) {
+                const n = parseFloat(val || 0);
+                if (isNaN(n)) return "0";
+                return Number.isInteger(n) ? String(n) : n.toFixed(2);
+            }
+
             function formatNumeric(val) {
                 if (
                     val === undefined ||
@@ -2950,6 +3002,7 @@
                 return Promise.all([
                     fetchBrokerStatus(),
                     fetchMargins(),
+                    fetchBrokerMultiLegBooks(),
                     fetchPositions(),
                     fetchOpenOrders(),
                     fetchClosedTrades(),
@@ -3449,6 +3502,100 @@
                 }
             }
 
+            async function fetchBrokerMultiLegBooks() {
+                const card = document.getElementById("broker-multileg-card");
+                const tbody = document.getElementById("broker-ml-tbody");
+                const badge = document.getElementById("broker-ml-count");
+                const totalEl = document.getElementById("broker-ml-pnl");
+                if (!card || !tbody) return;
+                try {
+                    const res = await fetch("/api/multi_leg_trades?status=OPEN");
+                    if (!res.ok) return;
+                    const allBooks = await res.json();
+                    const books = (Array.isArray(allBooks) ? allBooks : []).filter(
+                        (b) => String(b.trade_mode || "").toUpperCase() !== "PAPER"
+                    );
+                    if (!books.length) {
+                        card.style.display = "none";
+                        tbody.innerHTML = "";
+                        return;
+                    }
+                    card.style.display = "flex";
+                    if (badge) badge.textContent = `${books.length} Open`;
+
+                    let totalPnl = 0;
+                    tbody.innerHTML = books
+                        .map((b) => {
+                            const ref = String(b.book_id || (b.trade_ref && String(b.trade_ref) !== "0" ? b.trade_ref : b.id) || "").replace(/^#/, "");
+                            const pnl = parseFloat(b.total_pnl || 0);
+                            totalPnl += pnl;
+                            const pnlClass = pnl > 0 ? "pnl-green" : pnl < 0 ? "pnl-red" : "";
+                            const sign = pnl > 0 ? "+" : pnl < 0 ? "-" : "";
+                            const absPnl = Math.abs(pnl);
+                            const mode = String(b.trade_mode || "SHADOW").toUpperCase();
+                            const modeBadge = mode === "LIVE"
+                                ? `<span class="badge badge-live">LIVE</span>`
+                                : `<span class="badge badge-shadow">SHADOW</span>`;
+                            const legs = Array.isArray(b.legs) ? b.legs : [];
+                            const legsHtml = legs.length
+                                ? legs.map((l) => {
+                                    const lSide = String(l.side || "SELL").toUpperCase();
+                                    const lOpt = String(l.option_type || "CE").toUpperCase();
+                                    const lStatus = String(l.status || "OPEN").toUpperCase();
+                                    const lPnl = parseFloat(l.pnl || 0);
+                                    const lSign = lPnl > 0 ? "+" : lPnl < 0 ? "-" : "";
+                                    const lClass = lPnl > 0 ? "pnl-green" : lPnl < 0 ? "pnl-red" : "";
+                                    const lCmp = lStatus === "CLOSED" ? (l.exit_premium ?? l.cmp ?? l.entry_premium) : (l.cmp ?? l.entry_premium);
+                                    return `<div style="display:flex;align-items:center;gap:6px;font-size:11px;margin:2px 0;opacity:${lStatus === "CLOSED" ? 0.55 : 1};">
+                                        <span style="color:${lSide === "BUY" ? "var(--blue)" : "#ff9f1c"};font-weight:700;">${esc(lSide)}</span>
+                                        <span>${esc(l.lots || 1)}x <strong>${esc(l.strike)} ${esc(lOpt)}</strong></span>
+                                        <span style="color:var(--text-dim);">@ ${formatNumeric(l.entry_premium)} → ${formatNumeric(lCmp)}</span>
+                                        <span class="${lClass}" style="margin-left:auto;font-weight:600;">(${lSign}₹${Math.abs(lPnl).toLocaleString("en-IN", { maximumFractionDigits: 0 })})</span>
+                                    </div>`;
+                                }).join("")
+                                : `<span style="color:var(--text-dim);font-size:11px;">No legs</span>`;
+                            const struct = String(b.structure || b.strategy_type || "MULTILEG").replace(/_/g, " ");
+                            return `<tr>
+                                <td style="font-size:11px;color:var(--text-dim);">${esc(ref)}</td>
+                                <td><strong>${esc(b.symbol)}</strong>${b.expiry ? `<div style="font-size:11px;color:var(--text-dim);">${esc(b.expiry)}</div>` : ""}</td>
+                                <td><span style="font-weight:700;font-size:11px;">${esc(struct)}</span></td>
+                                <td style="min-width:260px;">${legsHtml}</td>
+                                <td>₹${formatNumeric(b.net_premium)}</td>
+                                <td class="pnl-cell ${pnlClass}">${sign}₹${absPnl.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                                <td>${modeBadge}</td>
+                                <td style="text-align:right;">
+                                    <button class="badge" style="cursor:pointer;background:rgba(255,51,85,0.12);color:var(--red);border:1px solid rgba(255,51,85,0.35);" data-ref="${esc(ref)}" onclick="closeBrokerMultiLegBook(this.dataset.ref)">✕ Close</button>
+                                </td>
+                            </tr>`;
+                        })
+                        .join("");
+
+                    if (totalEl) {
+                        const tSign = totalPnl > 0 ? "+" : totalPnl < 0 ? "-" : "";
+                        totalEl.textContent = `${tSign}₹${Math.abs(totalPnl).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+                        totalEl.className = totalPnl > 0 ? "pnl-green" : totalPnl < 0 ? "pnl-red" : "";
+                    }
+                } catch (err) {
+                    console.error("Error fetching broker multi-leg books:", err);
+                }
+            }
+
+            async function closeBrokerMultiLegBook(bookRef) {
+                const cleanRef = String(bookRef || "").replace(/^#/, "");
+                if (!cleanRef || !confirm(`Close multi-leg book ${cleanRef}? LIVE books will square off via the broker gate.`)) return;
+                try {
+                    const res = await fetch(`/api/multi_leg_trades/${encodeURIComponent(cleanRef)}/close`, { method: "POST" });
+                    const data = await parseJsonSafe(res);
+                    if (res.ok && data.ok) {
+                        await refreshAll();
+                    } else {
+                        alert("Failed to close book: " + (data.message || data.error || "Unknown error"));
+                    }
+                } catch (err) {
+                    alert("Error closing book: " + err.message);
+                }
+            }
+
             // Positions fetch
             function fetchPositions() {
                 fetch("/api/live_trades?status=OPEN")
@@ -3677,7 +3824,7 @@
                             positions: [],
                         };
                     }
-                    const lotsVal = parseInt(p.lots || 0);
+                    const lotsVal = parseFloat(p.lots || 0);
                     const signMultiplier = p.side === "BUY" ? 1 : -1;
                     groups[base].lots += lotsVal * signMultiplier;
 
@@ -3699,10 +3846,10 @@
                 let cardsHtml = "";
                 Object.keys(groups).forEach((base) => {
                     const g = groups[base];
-                    const pnlClass = g.pnl >= 0 ? "pnl-green" : "pnl-red";
+                    const pnlClass = g.pnl > 0 ? "pnl-green" : g.pnl < 0 ? "pnl-red" : "";
                     const borderClass =
                         g.pnl >= 0 ? "profit-border" : "loss-border";
-                    const sign = g.pnl >= 0 ? "+" : "-";
+                    const sign = g.pnl > 0 ? "+" : g.pnl < 0 ? "-" : "";
                     const absPnl = Math.abs(g.pnl);
                     const isExpanded = !!expandedSymbols[base];
 
@@ -3716,10 +3863,10 @@
                               : "var(--text-dim)";
 
                     cardsHtml += `
-      <div class="symbol-card ${borderClass} ${isExpanded ? "expanded" : ""}" onclick="toggleSymbolExpansion('${base}')" id="symbol-card-${base}">
+      <div class="symbol-card ${borderClass} ${isExpanded ? "expanded" : ""}" data-base="${esc(base)}" onclick="toggleSymbolExpansion(this.dataset.base)" id="symbol-card-${esc(base)}">
         <div class="symbol-card-header">
-          <span class="symbol-card-title">${base}</span>
-          <span class="symbol-card-lots" style="color:${lotsColor}; font-weight:700;">${lotsSign}${netLots} Lots/Qty</span>
+          <span class="symbol-card-title">${esc(base)}</span>
+          <span class="symbol-card-lots" style="color:${lotsColor}; font-weight:700;">${lotsSign}${formatLots(netLots)} Lots/Qty</span>
         </div>
         <div class="symbol-card-body">
           <div class="symbol-card-pnl ${pnlClass}">${sign}₹${absPnl.toLocaleString("en-IN", { minimumFractionDigits: 2 })}</div>
@@ -3758,9 +3905,9 @@
                 const renderRow = (p) => {
                     const base = getBaseSymbol(p.symbol);
                     const pnl = p.pnl_rupees || 0;
-                    const pnlClass = pnl >= 0 ? "pnl-green" : "pnl-red";
+                    const pnlClass = pnl > 0 ? "pnl-green" : pnl < 0 ? "pnl-red" : "";
                     const absPnl = Math.abs(pnl);
-                    const sign = pnl >= 0 ? "+" : "-";
+                    const sign = pnl > 0 ? "+" : pnl < 0 ? "-" : "";
 
                     const isShadow = p.trade_status === "SHADOW" || p.broker_status === "SHADOW";
                     const isLive = !isShadow && p.broker_status !== "REJECTED";
@@ -3804,7 +3951,7 @@
                     const lotsSign = p.side === "BUY" ? "+" : "-";
                     const lotsColor =
                         p.side === "BUY" ? "var(--blue)" : "var(--red)";
-                    const lotsDisplay = `<span style="color:${lotsColor}; font-weight:600;">${lotsSign}${p.lots}</span>`;
+                    const lotsDisplay = `<span style="color:${lotsColor}; font-weight:600;">${lotsSign}${formatLots(p.lots)}</span>`;
 
                     const slVal = formatNumeric(
                         p.sl_premium || p.sl_underlying,
@@ -3814,13 +3961,14 @@
                     );
 
                     return `
-      <tr class="position-row symbol-group-${base}">
+      <tr class="position-row symbol-group-${esc(base)}">
         <td>
-          <strong>${p.symbol}</strong>
-          ${p.expiry ? `<div style="font-size:11px; color:var(--text-dim); margin-top:2px;">${p.expiry}</div>` : ""}
+          <strong>${esc(p.symbol)}</strong>
+          ${p.expiry ? `<div style="font-size:11px; color:var(--text-dim); margin-top:2px;">${esc(p.expiry)}</div>` : ""}
+          ${p.book_id ? `<div style="font-size:10px; color:var(--accent); margin-top:2px;">${esc(p.structure || "MULTILEG")} · ${esc(p.book_id)}</div>` : ""}
         </td>
-        <td><span style="color:${p.side === "BUY" ? "var(--blue)" : "#ff9f1c"}; font-weight:600;">${p.side}</span> ${p.option_type}</td>
-        <td>${p.strike || "—"}</td>
+        <td><span style="color:${p.side === "BUY" ? "var(--blue)" : "#ff9f1c"}; font-weight:600;">${esc(p.side)}</span> ${esc(p.option_type)}</td>
+        <td>${esc(p.strike || "—")}</td>
         <td>${lotsDisplay}</td>
         <td>${formatNumeric(entry)}</td>
         <td>
@@ -4004,13 +4152,13 @@
 
                             html += `
           <tr>
-            <td style="color:var(--text-dim);">${timeStr}</td>
-            <td><strong>${o.tradingsymbol || "—"}</strong></td>
-            <td><span style="color:${sideColor}; font-weight:600;">${o.transaction_type}</span></td>
-            <td>${o.order_type}</td>
-            <td>${o.quantity}</td>
-            <td>${formatNumeric(o.price)} ${o.trigger_price ? `<br><span style="font-size:10px; color:var(--text-dim);">Trg: ${o.trigger_price}</span>` : ""}</td>
-            <td><span class="badge badge-open">${o.status}</span> <span style="font-size:10px; color:var(--text-dim);">${o.status_message}</span></td>
+            <td style="color:var(--text-dim);">${esc(timeStr)}</td>
+            <td><strong>${esc(o.tradingsymbol || "—")}</strong></td>
+            <td><span style="color:${sideColor}; font-weight:600;">${esc(o.transaction_type)}</span></td>
+            <td>${esc(o.order_type)}</td>
+            <td>${esc(o.quantity)}</td>
+            <td>${formatNumeric(o.price)} ${o.trigger_price ? `<br><span style="font-size:10px; color:var(--text-dim);">Trg: ${esc(o.trigger_price)}</span>` : ""}</td>
+            <td><span class="badge badge-open">${esc(o.status)}</span> <span style="font-size:10px; color:var(--text-dim);">${esc(o.status_message)}</span></td>
           </tr>
         `;
                         });
@@ -4047,8 +4195,8 @@
                         let html = "";
                         data.forEach((p) => {
                             const pnl = p.pnl_rupees || 0;
-                            const pnlClass = pnl >= 0 ? "pnl-green" : "pnl-red";
-                            const sign = pnl >= 0 ? "+" : "-";
+                            const pnlClass = pnl > 0 ? "pnl-green" : pnl < 0 ? "pnl-red" : "";
+                            const sign = pnl > 0 ? "+" : pnl < 0 ? "-" : "";
                             const absPnl = Math.abs(pnl);
 
                             const isShadow = p.trade_status === "SHADOW" || p.broker_status === "SHADOW";
@@ -4088,21 +4236,27 @@
                             const lotsSign = p.side === "BUY" ? "+" : "-";
                             const lotsColor =
                                 p.side === "BUY" ? "var(--blue)" : "var(--red)";
-                            const lotsDisplay = `<span style="color:${lotsColor}; font-weight:600;">${lotsSign}${p.lots}</span>`;
+                            const lotsDisplay = `<span style="color:${lotsColor}; font-weight:600;">${lotsSign}${formatLots(p.lots)}</span>`;
+                            const isMultileg = p.option_type === "MULTILEG" || p.setup_type === "MULTILEG";
+                            const legSummary = isMultileg && Array.isArray(p.legs) && p.legs.length
+                                ? `<div style="font-size:10px;color:var(--text-dim);margin-top:2px;">${p.legs.map((l) => `${esc(l.side)} ${esc(l.strike)} ${esc(l.option_type)}`).join(" / ")}</div>`
+                                : "";
+                            const reasonLabel = p.reason || String(p.status || "").replace("CLOSED_", "") || "CLOSED";
 
                             html += `
           <tr>
-            <td style="color:var(--text-dim);">${closeTime}</td>
+            <td style="color:var(--text-dim);">${esc(closeTime)}</td>
             <td>
-              <strong>${p.symbol}</strong>
-              ${p.expiry ? `<div style="font-size:11px; color:var(--text-dim); margin-top:2px;">${p.expiry}</div>` : ""}
+              <strong>${esc(p.symbol)}</strong>
+              ${p.expiry ? `<div style="font-size:11px; color:var(--text-dim); margin-top:2px;">${esc(p.expiry)}</div>` : ""}
+              ${legSummary}
             </td>
-            <td><span style="color:${p.side === "BUY" ? "var(--blue)" : "var(--red)"}">${p.side}</span> ${p.option_type}</td>
+            <td>${isMultileg ? `<span class="badge badge-closed">${esc(p.verdict_label || "MULTILEG")}</span>` : `<span style="color:${p.side === "BUY" ? "var(--blue)" : "var(--red)"}">${esc(p.side)}</span> ${esc(p.option_type)}`}</td>
             <td>${lotsDisplay}</td>
             <td>${p.option_type === "FUT" ? formatNumeric(p.entry_underlying) : (p.entry_premium != null ? formatNumeric(p.entry_premium) : "—")}</td>
             <td>${p.option_type === "FUT" ? formatNumeric(p.exit_underlying) : (p.exit_premium != null ? formatNumeric(p.exit_premium) : "—")}</td>
             <td class="pnl-cell ${pnlClass}">${sign}₹${absPnl.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
-            <td><span style="font-size:11px; background:var(--surface); padding:2px 6px; border-radius:4px; border:1.5px solid var(--border);">${p.reason || p.status.replace("CLOSED_", "")}</span></td>
+            <td><span style="font-size:11px; background:var(--surface); padding:2px 6px; border-radius:4px; border:1.5px solid var(--border);">${esc(reasonLabel)}</span></td>
             <td>${tradeModeHtml}</td>
           </tr>
         `;

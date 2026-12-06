@@ -6,7 +6,7 @@ using the core engine's data as raw material but reasoning beyond pure math.
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 import logging
 import re
 from typing import Optional
@@ -352,28 +352,6 @@ def _format_commodity_regime_intelligence(symbol: str, scan_context: dict) -> st
             if weather_dir != "neutral" or weather_z != 0.0 or storm:
                 lines.append(f"- Weather Factors   : Direction={weather_dir}, Z-Score={weather_z:+.2f}, Storm={'Active' if storm else 'Inactive'}")
 
-        # 5. Scheduled Bot Feed Output Format (Gemini Spark JSON Drive)
-        lines.append(
-            "- SCHEDULED BOT FEED FORMAT (Gemini Spark JSON Drive): After your JSON verdict, append a single raw JSON block wrapped in `[GEMINI_SPARK_JSON]` ... `[/GEMINI_SPARK_JSON]` representing the active setups.\n"
-            "  Example:\n"
-            "  [GEMINI_SPARK_JSON]\n"
-            "  {\n"
-            "    \"timestamp\": \"2026-10-01 20:25:00\",\n"
-            "    \"market_state\": \"OPEN\",\n"
-            "    \"symbol\": \"NATURALGAS 27-OCT-2026\",\n"
-            "    \"setups\": [\n"
-            "      {\n"
-            "        \"id\": \"NG_BUY_SMA50\",\n"
-            "        \"type\": \"BUY\",\n"
-            "        \"entry_zone\": { \"recommended\": 287.50 },\n"
-            "        \"stop_loss\": 289.00,\n"
-            "        \"targets\": [ { \"price\": 291.20 }, { \"price\": 293.90 } ]\n"
-            "      }\n"
-            "    ]\n"
-            "  }\n"
-            "  [/GEMINI_SPARK_JSON]"
-        )
-
     return "\n" + "\n".join(lines) + "\n"
 
 
@@ -438,7 +416,7 @@ def build_multileg_prompt(
         except Exception:
             pass
 
-    news_section = ""
+    news_parts: list[str] = []
     if is_nse_bse:
         cs = scan_context.get("contributor_sentiment")
         if not cs:
@@ -449,18 +427,20 @@ def build_multileg_prompt(
                 cs = None
         if cs:
             from src.engine.index_contributors import format_contributor_sentiment_text
-            news_section = f"\n{format_contributor_sentiment_text(cs)}\n"
-    elif news_data:
+            news_parts.append(format_contributor_sentiment_text(cs))
+    if news_data and news_data.get("items"):
         from src.engine.llm_enrichment import _sanitize_news_text
         direction = news_data.get("current_news_direction", "MIXED")
         score = news_data.get("news_score_current", 0)
         items = news_data.get("items", [])[:3]
-        news_section = f"\nNEWS: {direction} (score: {score})\n"
+        block = [f"NEWS: {direction} (score: {score})"]
         for item in items:
             title = _sanitize_news_text(item.get("title", ""), max_len=80)
             pub = item.get("published_at", "")
             time_str = pub[:16].replace("T", " ") if pub else "Unknown time"
-            news_section += f"  - [{time_str}] {title}\n"
+            block.append(f"  - [{time_str}] {title}")
+        news_parts.append("\n".join(block))
+    news_section = ("\n" + "\n".join(news_parts) + "\n") if news_parts else ""
 
     # Market regime
     regime = scan_context.get("market_regime", "unknown")
@@ -575,9 +555,18 @@ def build_multileg_prompt(
     # ── Pre-rank Candidate Strikes (Deterministic Python Pre-Filter) ───────
     from src.engine.multileg_strategy import get_candidate_strikes
     candidate_strikes = get_candidate_strikes(
-        option_rows, symbol, underlying, atm_strike, direction=verdict_label, top_k=10
+        option_rows, symbol, underlying, atm_strike, direction=norm_dir, top_k=10
     )
     candidate_strikes_section = _format_candidate_strikes_summary(candidate_strikes, underlying, atm_strike)
+
+    is_dec7_plus = datetime.now(IST).date() >= date(2026, 12, 7)
+    timings_str = (
+        "09:00–09:15 F&O Pre-open call auction | 15:30 continuous cash close (expiring index F&O stops 15:30) | "
+        "15:30–15:40 CAS price discovery | 15:45 remaining F&O close (Friday exits 15:40–15:45)"
+        if is_dec7_plus
+        else "09:00–09:15 F&O Pre-open call auction (09:00-09:08 entry, 09:08-09:12 matching, 09:12-09:15 buffer) | "
+             "15:15 cash continuous close for F&O stocks | 15:15–15:35 CAS price discovery | 15:40 derivative F&O close (extra 10 min window past 15:30 to hedge/adjust). Non-F&O cash trades to 15:30."
+    )
 
     # ── Heavyweights Sentiment ─────────────────────────────────────────────
     hw_sentiment = scan_context.get("index_weights_sentiment") or scan_context.get("heavyweight_intel")
@@ -608,7 +597,7 @@ OPTIONS MARKET MECHANICS (MANDATORY WRITER GROUND TRUTH — NEVER INVERT):
 • PCR = Total PE OI / Total CE OI. Rising PCR (e.g. 0.80 → 1.10) reflects heavier Put writing than Call writing → BULLISH accumulation. Lowering PCR (e.g. 1.20 → 0.60) reflects Put unwinding or heavy Call writing → BEARISH.
 • In your thesis and rationale, ALWAYS adhere to these mathematical facts.
 {commodity_intel}
-{hw_section}
+{hw_confluence_str}{hw_section}
 {candidate_strikes_section}
 CHAIN (use only strikes with OI>0 and LTP>0):
 {_format_full_option_chain(option_rows, atm_strike, underlying, dte=dte)}
@@ -626,10 +615,10 @@ CONSTRAINTS (non-negotiable):
   Currently active structure types: {active_types_str}.
   Do NOT propose any structure type that is already active (e.g. if IRON_CONDOR is active, another IRON_CONDOR is strictly prohibited — select an alternative viable structure like SHORT_STRANGLE, SPREAD, or NO_TRADE). Different structure types CAN be open concurrently.
 • HEAVYWEIGHT ALIGNMENT RULE: Never select a directional strategy that fights index heavyweight momentum. If index heavyweights are dragging down (e.g. Banks and Reliance negative), do NOT propose BULL_PUT_SPREAD; select BEAR_CALL_SPREAD, IRON_CONDOR, or NO_TRADE.
-• Price Discovery & Timings: 09:00–09:15 F&O Pre-open call auction (09:00-09:08 entry, 09:08-09:12 matching, 09:12-09:15 buffer) | 15:15 cash continuous close for F&O stocks | 15:15–15:35 CAS price discovery | 15:40 derivative F&O close (extra 10 min window past 15:30 to hedge/adjust). Non-F&O cash trades to 15:30.
+• Price Discovery & Timings: {timings_str}
 
 • {symbol} F&O ban status: CHECK_DOWNSTREAM → if BANNED, strategy_type="NO_TRADE", legs=[]
-• Weekly vs Monthly expiry: {"Weekly" if dte <= 7 else "Monthly"}. Weekly → 2 legs for strangles/straddles/spreads (or 4 legs for defined-risk IRON_CONDOR), tighter 15-20% profit target. Monthly → up to 4 legs, 30-50% target.
+• Weekly vs Monthly expiry: {"Weekly" if dte <= 7 else "Monthly"}. Weekly → 2 legs for strangles/straddles/spreads (or 4 legs for defined-risk IRON_CONDOR); Monthly → up to 4 legs. Target 40% of net credit (60% on expiry day).
 • SEBI STT on sell side: ~0.05% on premium for equity options, ~0.125% for commodity. Factor into max_profit estimate if not already netted.
 • SPAN margin is dynamic. If estimated margin + existing ₹{sum(float(b.get("margin_req") or b.get("margin") or 0) for b in (open_books or [])):,.0f} > ₹{MAX_SYMBOL_MARGIN:,.0f} → NO_TRADE.
 • Combined delta headroom: {MAX_NET_DELTA - abs(sum(float(b.get("net_delta") or 0) for b in (open_books or []))):.2f} remaining.
@@ -668,12 +657,12 @@ Condor/Spreads: all sold+bought legs liquid.
   * Minimum wing width (buy strike minus sell strike) — HARD validator floors, a proposal below these is auto-rejected:
     NIFTY >=0.50% of spot (approx 120 pts) | BANKNIFTY >=0.60% (approx 340 pts) | SENSEX >=0.60% (approx 450 pts) | NATURALGAS >=10 pts (2 strike steps) | CRUDEOIL >=50 pts.
     Prefer 1.5x these minimums whenever premium allows.
-  * Max Hedge Cost: Total debit spent on BUY wings MUST NOT exceed 60% of gross credit (up to 65% if credit/width ≥ 25%, or 70% if credit/width ≥ 35%; net credit ÷ wing width must be ≥ 22%).
+  * Max Hedge Cost: Total debit spent on BUY wings MUST NOT exceed 60% of gross credit (up to 65% if credit/width ≥ 25%, or 70% if credit/width ≥ 35%; net credit ÷ wing width MUST be ≥ 22%).
   * If NO liquid strikes for chosen strategy, emit NO_TRADE. A missed trade costs nothing, but valid setups should be proposed when risk-reward is coherent.
 
 Delta target: Follow the QUANT ENGINE MANDATE above strictly for short legs and long wings. NEVER select strikes exceeding the danger ceiling | Max pain={max_pain:.0f} as magnet | S/R for strike anchors.
 
-Risk: Max loss ≤ 3x net premium | Net delta near 0 | Profit target 30-50% max | Don't over-leg.
+Risk: Profit target 40% of net credit (60% on expiry day) | Net delta near 0 | Don't over-leg.
 - Set time decay exit DTE: 0 for weekly index options (hold to expiry day); DTE ≤ 2 for monthly/commodity options.
 
 CONFIDENCE CALIBRATION & ENGINE ALIGNMENT (0-100):
@@ -760,6 +749,8 @@ def build_multileg_exit_prompt(
     else:
         dte = 99
 
+    option_rows = scan_context.get("option_rows") or []
+
     try:
         from config.settings import LOT_SIZES
         lot_size = int(LOT_SIZES.get(symbol.upper().split()[0], 1))
@@ -779,13 +770,16 @@ def build_multileg_exit_prompt(
 
         # Step 1: Look up current premium from scan_context option_rows
         found_ltp = None
-        for row in scan_context.get("option_rows", []):
+        for row in option_rows:
+            row_exp = str(row.get("expiry") or "").strip()
+            if leg_expiry and row_exp and row_exp != leg_expiry:
+                continue
             if (abs(float(row.get("strike", 0)) - strike_val) < 0.01
                     and str(row.get("option_type") or "").upper() == opt_type_val):
                 ltp_val = float(row.get("ltp") or 0)
                 if ltp_val > 0 and (underlying <= 0 or is_valid_option_premium(strike_val, opt_type_val, ltp_val, underlying)):
                     found_ltp = ltp_val
-                break
+                    break
 
         # Step 2: Query latest DB option snapshot (exact same source as _build_real_leg_exits)
         if found_ltp is None and leg_expiry:
@@ -811,7 +805,8 @@ def build_multileg_exit_prompt(
                 entry_und = float(book.get("entry_underlying") or underlying)
                 und_move = underlying - entry_und
                 # C3 FIX: Stored deltas for short legs are negative. Contract delta for CE is always positive
-                delta = float(l.get("delta") or 0.25)
+                raw_d = l.get("delta")
+                delta = float(raw_d) if raw_d is not None else 0.25
                 delta_sign = abs(delta) if opt_type_val == "CE" else -abs(delta)
                 current_premium = max(0.05, entry_prem_val + delta_sign * und_move)
             else:
@@ -825,10 +820,14 @@ def build_multileg_exit_prompt(
         live_delta = None
         try:
             from src.engine.trade_plan import get_leg_delta
-            live_delta = get_leg_delta(strike=strike_val, option_type=opt_type_val, option_rows=option_rows)
+            exp_rows = [
+                r for r in option_rows
+                if not (leg_expiry and str(r.get("expiry") or "").strip() and str(r.get("expiry") or "").strip() != leg_expiry)
+            ]
+            live_delta = get_leg_delta(strike=strike_val, option_type=opt_type_val, option_rows=exp_rows)
         except Exception:
             pass
-        disp_delta = live_delta if live_delta is not None else float(l.get("delta", 0.0))
+        disp_delta = live_delta if live_delta is not None else float(l.get("delta") or 0.0)
 
         leg_lines.append(
             f"  {l['side']} {l['option_type']} {strike_val:.0f} | "
@@ -837,14 +836,14 @@ def build_multileg_exit_prompt(
             f"P&L: ₹{pnl:.0f} | Δ={disp_delta:.2f}"
         )
 
-    # Use explicit book total_pnl if non-zero, otherwise use freshly summed legs P&L + realized
+    # Use explicit book total_pnl when present, otherwise use freshly summed legs P&L + realized
     book_pnl_val = book.get("total_pnl")
-    total_pnl = float(book_pnl_val) if book_pnl_val is not None and abs(float(book_pnl_val)) > 0.01 else (calc_total_pnl + float(book.get("realized_pnl") or 0))
+    total_pnl = float(book_pnl_val) if book_pnl_val is not None else (calc_total_pnl + float(book.get("realized_pnl") or 0))
     net_premium = float(book.get("net_premium") or 0)
     adjustment_count = int(book.get("adjustment_count") or 0)
 
     # Calculate physical max profit in rupees for accurate percentage logic
-    _pt_lots = max((int(l.get("lots") or 1) for l in legs), default=1)
+    _pt_lots = min((int(l.get("lots") or 1) for l in legs), default=1)
     max_profit_points = float(book.get("max_profit") or net_premium)
     max_profit_rupees = max(max_profit_points * lot_size * _pt_lots, 1.0)
 
@@ -860,9 +859,14 @@ def build_multileg_exit_prompt(
         )
     profit_pct_of_max = min(max(raw_profit_pct, -5.0), 1.0)
 
-    is_weekly = symbol in ("NIFTY", "BANKNIFTY", "SENSEX")
+    is_weekly = symbol.upper().split()[0] in ("NIFTY", "BANKNIFTY", "SENSEX", "FINNIFTY", "MIDCPNIFTY")
     now_ist = datetime.now(IST)
     current_time_str = now_ist.strftime("%H:%M IST")
+    exit_timings_str = (
+        "15:30 cash continuous trading ends (expiring index F&O stops 15:30); CAS runs 15:30–15:40; remaining derivatives trade until 15:45 IST (Friday exits 15:40–15:45)."
+        if now_ist.date() >= date(2026, 12, 7)
+        else "15:15 cash continuous trading ends for F&O stocks; CAS runs 15:15–15:35; derivatives trade until 15:40 IST (use 15:30–15:40 for hedging/adjustments)."
+    )
 
     max_adj_reached = adjustment_count >= 3
     roll_targets_str = (
@@ -962,7 +966,7 @@ ROLL TARGETS:
 {roll_targets_str}
 
 EXIT DISCIPLINE (Indian context):
-• Price Discovery Timings: 15:15 cash continuous trading ends for F&O stocks; CAS runs 15:15–15:35; derivatives trade until 15:40 IST (use 15:30–15:40 for hedging/adjustments).
+• Price Discovery Timings: {exit_timings_str}
 • If profit_pct ≥ 50%: CLOSE is preferred. Only ADJUST if both legs delta < 0.10 AND DTE ≥ 5 AND no event in next 24h.
 • {symbol} pin risk: {'HIGH — expiry day after 14:00 IST and spot within 0.15% of short strike' if pin_risk_high else 'normal (early session / safe distance)'}.
 • {'Do NOT ADJUST within 4h of catalyst — close or hold only.' if event_within_4h else 'No event window restriction.'}

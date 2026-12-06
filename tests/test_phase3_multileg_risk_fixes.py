@@ -62,6 +62,7 @@ def test_c8_strangle_stop_loss_threshold():
         "structure": "SHORT_STRANGLE",
         "net_premium": 200.0,
         "stop_loss_pct": 1.5,
+        "time_decay_exit_dte": 25,
     }
     legs = [
         {"strike": 25000, "option_type": "CE", "side": "SELL", "lots": 2, "premium": 100.0},

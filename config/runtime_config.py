@@ -370,17 +370,22 @@ def is_stockfut_live_enabled() -> bool:
     cfg = load_runtime_config()
     if cfg.get("live_broker_disabled", True) or cfg.get("trading_paused", True):
         return False
+    if cfg.get("stockfut_live_enabled") is False:
+        return False
     strat_sf = (cfg.get("strategies") or {}).get("STOCKFUT", {})
     if strat_sf.get("enabled") is False:
         return False
     exec_mode = str(strat_sf.get("execution_mode") or "both").lower().strip()
     if exec_mode == "paper":
         return False
+    if "stockfut_live_enabled" in cfg and bool(cfg.get("stockfut_live_enabled")):
+        explicit_target = (cfg.get("symbol_execution_targets") or {}).get("STOCKFUT")
+        if explicit_target is not None and str(explicit_target).lower().strip() in ("paper", "off"):
+            return False
+        return True
     if get_symbol_execution_target("STOCKFUT", cfg) not in ("both", "broker"):
         return False
-    if "STOCKFUT" in cfg.get("live_enabled_broker_symbols", []):
-        return True
-    return bool(cfg.get("stockfut_live_enabled", False))
+    return "STOCKFUT" in cfg.get("live_enabled_broker_symbols", [])
 
 
 def is_stockfut_paper_enabled() -> bool:

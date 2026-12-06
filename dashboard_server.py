@@ -140,6 +140,19 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="NSEBOT Dashboard API", lifespan=lifespan)
 log = logging.getLogger("nsebot.dashboard")
 
+
+@app.exception_handler(Exception)
+async def _api_json_exception_handler(request: Request, exc: Exception):
+    """Return structured JSON instead of plain-text 500s for API routes."""
+    path = request.url.path or ""
+    if path.startswith("/api/") or path.startswith("/v1/"):
+        log.exception("Unhandled API error on %s %s: %s", request.method, path, exc)
+        return JSONResponse(
+            {"ok": False, "error": str(exc) or "Internal server error"},
+            status_code=500,
+        )
+    raise exc
+
 security = HTTPBasic(auto_error=False)
 
 
@@ -279,6 +292,9 @@ def _db_writable():
     except ImportError:
         db_p = DB_PATH
     conn = sqlite3.connect(db_p, timeout=30.0)
+    conn.execute("PRAGMA busy_timeout = 60000")
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA foreign_keys = ON")
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -538,14 +554,26 @@ def _dir_label(score: float) -> str:
     return "MIXED"
 
 
-def _fetch_natgas_news() -> dict:
-    cached = _cache_get("natgas_news", 600)
+def _fetch_symbol_news(symbol: str) -> dict:
+    """Fetch cached or live Tier-1 news & sentiment for a symbol (10-min dashboard cache)."""
+    sym_parts = (symbol or "").upper().strip().split()
+    sym = sym_parts[0] if sym_parts else ""
+    if not sym:
+        return {"items": [], "count_24h": 0, "current_news_direction": "MIXED", "potential_news_direction": "MIXED"}
+    cache_key = f"symbol_news:{sym}"
+    cached = _cache_get(cache_key, 600)
     if cached is not None:
         return cached
     try:
+        from src.services.news_worker import get_cached_news_sentiment
         from src.fetchers.news_fetcher import fetch_news
 
-        data = fetch_news("NATURALGAS") or {}
+        data = get_cached_news_sentiment(sym) or {}
+        age_min = data.get("age_minutes")
+        if not data.get("items") or (age_min is not None and age_min > 120):
+            fresh = fetch_news(sym) or {}
+            if fresh.get("items") or not data.get("items"):
+                data = fresh
         day_score = _safe_float(data.get("news_score_day"), 0.0)
         cur_score = _safe_float(data.get("news_score_current"), 0.0)
         out = {
@@ -556,15 +584,19 @@ def _fetch_natgas_news() -> dict:
             "news_score_current": round(cur_score, 3),
             "news_score_day": round(day_score, 3),
         }
-        return _cache_set("natgas_news", out)
+        return _cache_set(cache_key, out)
     except Exception as exc:
-        log.warning("natgas news fetch failed: %s", exc)
+        log.warning("news fetch failed for %s: %s", sym, exc)
         return {
             "items": [],
             "count_24h": 0,
             "current_news_direction": "MIXED",
             "potential_news_direction": "MIXED",
         }
+
+
+def _fetch_natgas_news() -> dict:
+    return _fetch_symbol_news("NATURALGAS")
 
 
 def _fetch_scanx_heatmap(symbol: str) -> dict:
@@ -1311,6 +1343,10 @@ def get_intelligence_summary(symbol: str):
         out["market_direction_potential"] = _dir_label(
             (combined * 0.7) + (chart_score * 0.3)
         )
+        idx_news = _fetch_symbol_news(sym)
+        out["news"] = idx_news
+        out["components"]["news_score_current"] = _safe_float(idx_news.get("news_score_current"), 0.0)
+        out["components"]["news_score_day"] = _safe_float(idx_news.get("news_score_day"), 0.0)
     else:
         # SENSEX or others
         gauge_score = 0.0
@@ -1332,6 +1368,11 @@ def get_intelligence_summary(symbol: str):
         out["market_direction_potential"] = _dir_label(
             (combo * 0.7) + (chart_score * 0.3)
         )
+        if sym in ("SENSEX", "FINNIFTY", "MIDCPNIFTY", "CRUDEOIL"):
+            idx_news = _fetch_symbol_news(sym)
+            out["news"] = idx_news
+            out["components"]["news_score_current"] = _safe_float(idx_news.get("news_score_current"), 0.0)
+            out["components"]["news_score_day"] = _safe_float(idx_news.get("news_score_day"), 0.0)
 
     return out
 
@@ -1828,8 +1869,18 @@ async def get_paper_trades(symbol: str = "", status: str = "", limit: int = 300)
         clauses_pt.append("symbol=?")
         params_pt.append(symbol.upper().strip())
     if status:
-        clauses_pt.append("status=? COLLATE NOCASE")
-        params_pt.append(status.strip())
+        st_u = status.strip().upper()
+        if st_u == "CLOSED":
+            clauses_pt.append(
+                "((status = 'CLOSED' OR status LIKE 'CLOSED_%') OR status IN ('Dead Trade', 'TF-1H-Cross'))"
+            )
+        elif st_u == "CLOSED_TARGET":
+            clauses_pt.append("UPPER(status) IN ('CLOSED_TARGET', 'CLOSED_PROFIT_TARGET')")
+        elif st_u == "CLOSED_SL":
+            clauses_pt.append("UPPER(status) IN ('CLOSED_SL', 'CLOSED_STOP_LOSS')")
+        else:
+            clauses_pt.append("status=? COLLATE NOCASE")
+            params_pt.append(status.strip())
 
     where_pt = f"WHERE {' AND '.join(clauses_pt)}" if clauses_pt else ""
 
@@ -1861,10 +1912,16 @@ async def get_paper_trades(symbol: str = "", status: str = "", limit: int = 300)
         st_u = status.strip().upper()
         if st_u == "OPEN":
             clauses_ml.append("status='OPEN'")
-        elif st_u in ("CLOSED", "CLOSED_TARGET", "CLOSED_SL", "CLOSED_MANUAL"):
-            clauses_ml.append("status != 'OPEN'")
+        elif st_u == "CLOSED":
+            clauses_ml.append(
+                "(status = 'CLOSED' OR status LIKE 'CLOSED_%')"
+            )
+        elif st_u == "CLOSED_TARGET":
+            clauses_ml.append("UPPER(status) IN ('CLOSED_TARGET', 'CLOSED_PROFIT_TARGET')")
+        elif st_u == "CLOSED_SL":
+            clauses_ml.append("UPPER(status) IN ('CLOSED_SL', 'CLOSED_STOP_LOSS')")
         else:
-            clauses_ml.append("status=?")
+            clauses_ml.append("status=? COLLATE NOCASE")
             params_ml.append(status.strip())
 
     where_ml = f"WHERE {' AND '.join(clauses_ml)}" if clauses_ml else ""
@@ -1902,8 +1959,8 @@ async def get_paper_trades(symbol: str = "", status: str = "", limit: int = 300)
                     exit_und = float(und_row[0]["price"])
 
         exit_prem = None
-        if ml.get("status") != "OPEN" and net_prem > 0 and total_lots > 0 and lot_size > 0:
-            exit_prem = round(max(0.0, net_prem - (tot_pnl / (lot_size * total_lots))), 2)
+        if ml.get("status") != "OPEN" and total_lots > 0 and lot_size > 0:
+            exit_prem = round(net_prem - (tot_pnl / (lot_size * total_lots)), 2)
 
         sell_cmp_sum = sum(float(l.get("cmp") or l.get("entry_premium") or 0.0) for l in legs if (l.get("side") or "SELL").upper() == "SELL")
         buy_cmp_sum = sum(float(l.get("cmp") or l.get("entry_premium") or 0.0) for l in legs if (l.get("side") or "SELL").upper() == "BUY")
@@ -2107,31 +2164,113 @@ def get_multi_leg_trades(status: str = "ALL", trade_mode: str = ""):
 
 
 def _find_open_ml_book(trade_ref: str):
-    """OPEN multi_leg_trades row by book_id, then trade_ref, then id (exact match wins)."""
+    """OPEN multi_leg_trades row by book_id, then non-zero trade_ref, then id (exact match wins)."""
     from src.models.schema import get_conn
 
     ref = str(trade_ref).strip().lstrip("#")
+    ml_id_ref = ref[3:] if ref.upper().startswith("ML-") else ref
     with get_conn(read_only=True) as conn:
         row = conn.execute(
-            "SELECT * FROM multi_leg_trades WHERE status='OPEN' AND (book_id=? OR trade_ref=? OR id=?) "
-            "ORDER BY (book_id=?) DESC, (trade_ref=?) DESC LIMIT 1",
-            (ref, ref, ref, ref, ref),
+            "SELECT * FROM multi_leg_trades WHERE status='OPEN' AND (book_id=? OR (trade_ref=? AND trade_ref != 0) OR id=?) "
+            "ORDER BY (book_id=?) DESC, (trade_ref=? AND trade_ref != 0) DESC LIMIT 1",
+            (ref, ref, ml_id_ref, ref, ref),
         ).fetchone()
     return dict(row) if row else None
 
 
+def _close_paper_trade_rows(trades_to_close: list[dict], reason: str = "Manual close via dashboard") -> tuple[list[int], float]:
+    """Close a list of OPEN paper_trades rows using latest spot/option chain CMP."""
+    from config.settings import LOT_SIZES
+    from src.engine.accounting import calculate_leg_pnl
+    from src.models.schema import close_paper_trade
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    closed_ids: list[int] = []
+    total_pnl = 0.0
+
+    for t_row in trades_to_close:
+        t_id = int(t_row["id"])
+        if t_id in closed_ids:
+            continue
+        symbol = str(t_row.get("symbol") or "").upper().strip()
+        base_sym = symbol.split()[0] if symbol else ""
+        option_type = str(t_row.get("option_type") or "").upper().strip()
+        strike = t_row.get("strike")
+        entry_underlying = float(t_row.get("entry_underlying") or 0.0)
+
+        res_und = _q(
+            "SELECT price FROM underlying_price WHERE (symbol=? OR symbol=?) ORDER BY fetched_at DESC LIMIT 1",
+            (symbol, base_sym),
+        )
+        exit_und = float(res_und[0]["price"]) if res_und else entry_underlying
+
+        if option_type in ("CE", "PE") and strike is not None:
+            try:
+                strike_val = float(strike)
+            except (ValueError, TypeError):
+                strike_val = 0.0
+            expiry = str(t_row.get("expiry") or "").strip()
+            if expiry:
+                res_opt = _q(
+                    "SELECT ltp FROM option_chain_snapshots WHERE (symbol=? OR symbol=?) AND expiry=? AND ABS(strike - ?) < 0.01 AND option_type=? AND ltp IS NOT NULL AND ltp > 0 ORDER BY fetched_at DESC LIMIT 1",
+                    (symbol, base_sym, expiry, strike_val, option_type),
+                )
+            else:
+                res_opt = _q(
+                    "SELECT ltp FROM option_chain_snapshots WHERE (symbol=? OR symbol=?) AND ABS(strike - ?) < 0.01 AND option_type=? AND ltp IS NOT NULL AND ltp > 0 ORDER BY fetched_at DESC LIMIT 1",
+                    (symbol, base_sym, strike_val, option_type),
+                )
+            exit_prem = float(res_opt[0]["ltp"]) if res_opt else float(t_row.get("entry_premium") or 0.0)
+            entry_val = float(t_row.get("entry_premium") or 0.0)
+        else:
+            exit_prem = exit_und
+            entry_val = entry_underlying
+
+        lot_size = LOT_SIZES.get(symbol, LOT_SIZES.get(base_sym, 1))
+        total_pnl += calculate_leg_pnl(
+            entry_premium=entry_val,
+            current_or_exit_premium=exit_prem,
+            side=str(t_row.get("side") or "BUY"),
+            lots=int(t_row.get("lots") or 1),
+            lot_size=lot_size,
+        )
+
+        close_paper_trade(
+            trade_id=t_id,
+            closed_at=now_iso,
+            exit_underlying=exit_und,
+            exit_premium=exit_prem,
+            status="CLOSED_MANUAL",
+            reason=reason,
+        )
+        closed_ids.append(t_id)
+
+    return closed_ids, round(total_pnl, 2)
+
+
 @app.post("/api/multi_leg_trades/{trade_ref}/close", dependencies=[Depends(authenticate)])
 def close_multi_leg_trade_endpoint(trade_ref: str):
-    """Close an OPEN multi-leg book (history kept). LIVE books square off via the broker gate."""
-    from datetime import datetime, timezone
-
+    """Close an OPEN multi-leg book or TFSS leg_group_id (history kept). LIVE books square off via the broker gate."""
     from config.settings import LOT_SIZES
     from src.models.schema import close_book, get_open_book_legs
 
     book = _find_open_ml_book(trade_ref)
     if not book:
+        ref = str(trade_ref).strip().lstrip("#")
+        tfss_rows = _q(
+            "SELECT * FROM paper_trades WHERE status='OPEN' AND (leg_group_id=? OR leg_group_id=?)",
+            (str(trade_ref).strip(), ref),
+        )
+        if tfss_rows:
+            closed_ids, total_pnl = _close_paper_trade_rows(tfss_rows, reason="Closed via dashboard")
+            return {
+                "ok": True,
+                "message": f"TFSS group {ref} closed ({len(closed_ids)} leg(s))",
+                "closed_ids": closed_ids,
+                "total_pnl": total_pnl,
+            }
         return JSONResponse(
-            {"ok": False, "message": f"No OPEN multi-leg book {trade_ref} (TFSS paper legs close individually)"},
+            {"ok": False, "message": f"No OPEN multi-leg book {trade_ref}"},
             status_code=404,
         )
     symbol = book.get("symbol") or ""
@@ -2176,15 +2315,46 @@ def close_multi_leg_trade_endpoint(trade_ref: str):
 
 @app.delete("/api/multi_leg_trades/{trade_ref}", dependencies=[Depends(authenticate)])
 def delete_multi_leg_trade_endpoint(trade_ref: str):
-    from src.models.schema import delete_multi_leg_trade
+    from src.models.schema import delete_multi_leg_trade, get_conn
 
-    # Hard-delete destroys history and orphans legs; OPEN books must be closed first.
-    if _find_open_ml_book(trade_ref):
+    raw_ref = str(trade_ref).strip()
+    ref = raw_ref.lstrip("#")
+    ml_id_ref = ref[3:] if ref.upper().startswith("ML-") else ref
+
+    # Hard-delete destroys history and orphans legs; OPEN books/TFSS groups must be closed first.
+    if _find_open_ml_book(raw_ref):
         return JSONResponse(
             {"ok": False, "message": f"Book {trade_ref} is OPEN — close it via POST /api/multi_leg_trades/{{ref}}/close"},
             status_code=409,
         )
-    delete_multi_leg_trade(trade_ref)
+    open_tfss = _q(
+        "SELECT id FROM paper_trades WHERE status='OPEN' AND (leg_group_id=? OR leg_group_id=?) LIMIT 1",
+        (raw_ref, ref),
+    )
+    if open_tfss:
+        return JSONResponse(
+            {"ok": False, "message": f"TFSS group {trade_ref} is OPEN — close it via POST /api/multi_leg_trades/{{ref}}/close"},
+            status_code=409,
+        )
+
+    with get_conn(read_only=True) as conn:
+        ml_row = conn.execute(
+            "SELECT id, book_id FROM multi_leg_trades WHERE book_id=? OR (trade_ref=? AND trade_ref != 0) OR id=? "
+            "ORDER BY (book_id=?) DESC LIMIT 1",
+            (ref, ref, ml_id_ref, ref),
+        ).fetchone()
+    tfss_exists = _q(
+        "SELECT id FROM paper_trades WHERE leg_group_id=? OR leg_group_id=? LIMIT 1",
+        (raw_ref, ref),
+    )
+    if not ml_row and not tfss_exists:
+        return JSONResponse(
+            {"ok": False, "error": f"Multi-leg trade {trade_ref} not found"},
+            status_code=404,
+        )
+
+    resolved_ref = (ml_row["book_id"] or str(ml_row["id"])) if ml_row else ref
+    delete_multi_leg_trade(resolved_ref)
     return {"ok": True, "message": f"Multi-leg trade {trade_ref} deleted"}
 
 
@@ -2236,7 +2406,7 @@ async def get_paper_summary(symbol: str = ""):
         st = ml.get("status", "CLOSED")
         pnl = float(ml.get("total_pnl") or 0.0)
         is_open = st == "OPEN"
-        is_closed = not is_open
+        is_closed = (st == "CLOSED" or str(st).startswith("CLOSED_"))
         ml_trade_dict = {
             "id": f"ML-{ml['id']}",
             "opened_at": ml.get("opened_at"),
@@ -2599,9 +2769,6 @@ def _calculate_consecutive_wins(where: str, params: tuple) -> int:
 @app.post("/api/paper_trades/close", dependencies=[Depends(authenticate)])
 async def manual_close_paper_trade(trade_id: int = Query(...)):
     import re
-    from datetime import datetime, timezone
-
-    from src.models.schema import close_live_trade, close_paper_trade, get_conn
 
     rows = _q("SELECT * FROM paper_trades WHERE id=?", (trade_id,))
     if not rows:
@@ -2624,98 +2791,51 @@ async def manual_close_paper_trade(trade_id: int = Query(...)):
             short_id = int(m.group(1))
             shorts = _q("SELECT * FROM paper_trades WHERE id=? AND status='OPEN'", (short_id,))
             trades_to_close.extend(shorts)
-
-    now_iso = datetime.now(timezone.utc).isoformat()
-    closed_ids = []
-
-    for t_row in trades_to_close:
-        t_id = t_row["id"]
-        if t_id in closed_ids:
-            continue
-        symbol = str(t_row.get("symbol") or "").upper().strip()
-        option_type = str(t_row.get("option_type") or "").upper().strip()
-        strike = t_row.get("strike")
-        entry_underlying = float(t_row.get("entry_underlying") or 0.0)
-
-        # 1. Fetch latest underlying price
-        exit_und = None
-        res_und = _q(
-            "SELECT price FROM underlying_price WHERE symbol=? ORDER BY fetched_at DESC LIMIT 1",
-            (symbol,),
-        )
-        if res_und:
-            exit_und = res_und[0]["price"]
-        else:
-            exit_und = entry_underlying
-
-        # 2. Fetch exit premium
-        exit_prem = None
-        if option_type in ("CE", "PE") and strike is not None:
-            try:
-                strike_val = float(strike)
-            except (ValueError, TypeError):
-                strike_val = 0.0
-            base_sym = symbol.split()[0]
-            expiry = str(t_row.get("expiry") or "").strip()
-            res_opt = None
-            if expiry:
-                res_opt = _q(
-                    "SELECT ltp FROM option_chain_snapshots WHERE (symbol=? OR symbol=?) AND expiry=? AND ABS(strike - ?) < 0.01 AND option_type=? AND ltp IS NOT NULL AND ltp > 0 ORDER BY fetched_at DESC LIMIT 1",
-                    (symbol, base_sym, expiry, strike_val, option_type),
+        if leg_gid:
+            opened_min = str(row.get("opened_at") or "")[:16]
+            if opened_min:
+                siblings = _q(
+                    "SELECT * FROM paper_trades WHERE status='OPEN' AND leg_group_id=? AND substr(opened_at, 1, 16)=? AND reason NOT LIKE '%paired with short leg #%'",
+                    (leg_gid, opened_min),
                 )
-            else:
-                res_opt = _q(
-                    "SELECT ltp FROM option_chain_snapshots WHERE (symbol=? OR symbol=?) AND ABS(strike - ?) < 0.01 AND option_type=? AND ltp IS NOT NULL AND ltp > 0 ORDER BY fetched_at DESC LIMIT 1",
-                    (symbol, base_sym, strike_val, option_type),
-                )
-            if res_opt:
-                exit_prem = res_opt[0]["ltp"]
-            else:
-                exit_prem = float(t_row.get("entry_premium") or 0.0)
-        else:
-            # FUT
-            exit_prem = exit_und
+                trades_to_close.extend(siblings)
 
-        # Check if the trade actually belongs to live_trades
-        is_live = False
-        with get_conn() as conn:
-            res = conn.execute(
-                "SELECT 1 FROM live_trades WHERE id=?", (t_id,)
-            ).fetchone()
-            if res:
-                is_live = True
-
-        if is_live:
-            close_live_trade(
-                trade_id=t_id,
-                closed_at=now_iso,
-                exit_underlying=exit_und,
-                exit_premium=exit_prem,
-                status="CLOSED_MANUAL",
-                reason="Manual close via dashboard",
-            )
-        else:
-            close_paper_trade(
-                trade_id=t_id,
-                closed_at=now_iso,
-                exit_underlying=exit_und,
-                exit_premium=exit_prem,
-                status="CLOSED_MANUAL",
-                reason="Manual close via dashboard",
-            )
-        closed_ids.append(t_id)
-
+    closed_ids, _ = _close_paper_trade_rows(trades_to_close, reason="Manual close via dashboard")
     return {"ok": True, "trade_id": trade_id, "closed_ids": closed_ids}
 
 
 @app.delete("/api/paper_trades", dependencies=[Depends(authenticate)])
-async def delete_paper_trades(date_from: str = "", date_to: str = "", max_duration_minutes: float = None):
+async def delete_paper_trades(
+    date_from: str = "",
+    date_to: str = "",
+    max_duration_minutes: float = None,
+    trade_ids: str = "",
+):
     """
-    Delete paper trades by date range and/or maximum duration.
+    Delete paper trades by explicit trade_ids, date range, and/or maximum duration.
     date_from / date_to: ISO date strings e.g. '2026-05-01' or '2026-05-26T23:59:59'
     max_duration_minutes: delete trades with duration (closed_at - opened_at) < max_duration_minutes
-    At least one of date_from, date_to, or max_duration_minutes must be provided.
+    At least one of trade_ids, date_from, date_to, or max_duration_minutes must be provided.
     """
+    if trade_ids:
+        try:
+            pt_to_del = [int(x.strip()) for x in trade_ids.split(",") if x.strip()]
+        except ValueError:
+            return JSONResponse({"ok": False, "error": "Invalid trade_ids list"}, status_code=400)
+        if not pt_to_del:
+            return JSONResponse({"ok": False, "error": "No valid trade_ids provided"}, status_code=400)
+        conn = _db_writable()
+        try:
+            with conn:
+                ph_pt = ",".join("?" for _ in pt_to_del)
+                conn.execute(f"UPDATE decision_audit SET trade_id = NULL WHERE trade_id IN ({ph_pt})", tuple(pt_to_del))
+                conn.execute(f"DELETE FROM trade_autopsies WHERE trade_id IN ({ph_pt})", tuple(pt_to_del))
+                cur = conn.execute(f"DELETE FROM paper_trades WHERE id IN ({ph_pt})", tuple(pt_to_del))
+                deleted_cnt = cur.rowcount
+        finally:
+            conn.close()
+        return {"ok": True, "deleted": deleted_cnt, "paper_deleted": deleted_cnt, "multileg_deleted": 0}
+
     if not date_from and not date_to and max_duration_minutes is None:
         return JSONResponse(
             {"ok": False, "error": "Provide at least date_from, date_to, or max_duration_minutes"},
@@ -2748,7 +2868,9 @@ async def delete_paper_trades(date_from: str = "", date_to: str = "", max_durati
         else:
             pt_to_del.append(r["id"])
 
-    ml_rows = _q(f"SELECT id, opened_at, closed_at FROM multi_leg_trades {where_pt}", tuple(params))
+    ml_clauses = ["trade_mode = 'PAPER'"] + clauses
+    where_ml = "WHERE " + " AND ".join(ml_clauses)
+    ml_rows = _q(f"SELECT id, opened_at, closed_at FROM multi_leg_trades {where_ml}", tuple(params))
     ml_to_del = []
     for r in ml_rows:
         if max_duration_minutes is not None:
@@ -3649,28 +3771,28 @@ def get_live_trades(symbol: str = "", status: str = "", limit: int = 300):
                 and float(p.get("lots") or p.get("quantity", 0)) != 0
             ]
 
+        real_tsyms_map = {
+            (p["tradingsymbol"].upper(), p["side"].upper()): p
+            for p in real_positions
+            if p.get("tradingsymbol")
+        }
+        real_keys_map = {
+            (
+                p["symbol"].upper(),
+                p["option_type"].upper(),
+                float(p["strike"]) if p.get("strike") is not None else None,
+                p["side"].upper(),
+            ): p
+            for p in real_positions
+            if not p.get("tradingsymbol")
+        }
+
+        from src.engine.symbol_resolver import resolve_instrument
+
         if shadow_mode:
             db_rows = _q("SELECT * FROM live_trades WHERE status='OPEN'")
             _enrich_open_trades_with_live_pnl(db_rows)
             _enrich_trade_details(db_rows)
-
-            real_tsyms = {
-                (p["tradingsymbol"].upper(), p["side"].upper())
-                for p in real_positions
-                if p.get("tradingsymbol")
-            }
-            real_keys = {
-                (
-                    p["symbol"].upper(),
-                    p["option_type"].upper(),
-                    float(p["strike"]) if p.get("strike") is not None else None,
-                    p["side"].upper(),
-                )
-                for p in real_positions
-                if not p.get("tradingsymbol")
-            }
-
-            from src.engine.symbol_resolver import resolve_instrument
 
             for row in db_rows:
                 strike_val = (
@@ -3691,7 +3813,7 @@ def get_live_trades(symbol: str = "", status: str = "", limit: int = 300):
 
                 is_duplicate = False
                 if db_tsym:
-                    if (db_tsym, row["side"].upper()) in real_tsyms:
+                    if (db_tsym, row["side"].upper()) in real_tsyms_map:
                         is_duplicate = True
                 else:
                     key = (
@@ -3700,96 +3822,108 @@ def get_live_trades(symbol: str = "", status: str = "", limit: int = 300):
                         strike_val,
                         row["side"].upper(),
                     )
-                    if key in real_keys:
+                    if key in real_keys_map:
                         is_duplicate = True
 
                 if not is_duplicate:
                     real_positions.append(row)
 
-            # Also include open multi-leg legs for SHADOW/LIVE mode
-            ml_rows = _q("SELECT * FROM multi_leg_trades WHERE status='OPEN' AND trade_mode IN ('SHADOW', 'LIVE')")
-            from config.settings import LOT_SIZES
-            from src.engine.accounting import calculate_leg_pnl
-            from src.engine.trade_plan import is_valid_option_premium
+        # Always include open multi-leg legs (LIVE always; SHADOW when shadow_mode is enabled)
+        ml_modes_sql = "('SHADOW', 'LIVE')" if shadow_mode else "('LIVE')"
+        ml_rows = _q(f"SELECT * FROM multi_leg_trades WHERE status='OPEN' AND trade_mode IN {ml_modes_sql}")
+        from config.settings import LOT_SIZES
+        from src.engine.accounting import calculate_leg_pnl
+        from src.engine.trade_plan import is_valid_option_premium
 
-            for ml in ml_rows:
-                ml_id = ml["id"]
-                ml_sym = (ml.get("symbol") or "").upper().strip()
-                ml_base = ml_sym.split()[0] if ml_sym else ""
-                ml_lot_size = LOT_SIZES.get(ml_sym, LOT_SIZES.get(ml_base, 1))
-                ml_mode = (ml.get("trade_mode") or "SHADOW").upper()
-                ml_struct = (ml.get("structure") or ml.get("strategy_type") or "MULTILEG").replace("_", " ")
+        for ml in ml_rows:
+            ml_id = ml["id"]
+            ml_sym = (ml.get("symbol") or "").upper().strip()
+            ml_base = ml_sym.split()[0] if ml_sym else ""
+            ml_lot_size = LOT_SIZES.get(ml_sym, LOT_SIZES.get(ml_base, 1))
+            ml_mode = (ml.get("trade_mode") or "SHADOW").upper()
+            ml_struct = (ml.get("structure") or ml.get("strategy_type") or "MULTILEG").replace("_", " ")
 
-                spot_res = _q("SELECT price FROM underlying_price WHERE (symbol=? OR symbol=?) ORDER BY fetched_at DESC LIMIT 1", (ml_sym, ml_base))
-                current_spot = float(spot_res[0]["price"]) if spot_res else float(ml.get("entry_underlying") or 0.0)
+            spot_res = _q("SELECT price FROM underlying_price WHERE (symbol=? OR symbol=?) ORDER BY fetched_at DESC LIMIT 1", (ml_sym, ml_base))
+            current_spot = float(spot_res[0]["price"]) if spot_res else float(ml.get("entry_underlying") or 0.0)
 
-                legs = _q("SELECT * FROM multi_leg_legs WHERE trade_id=? AND status='OPEN' ORDER BY strike, option_type", (ml_id,))
-                for leg in legs:
-                    leg_stk = float(leg.get("strike") or 0.0)
-                    leg_opt = (leg.get("option_type") or "CE").upper()
-                    leg_side = (leg.get("side") or "SELL").upper()
-                    entry_p = float(leg.get("entry_premium") or leg.get("entry_price") or 0.0)
-                    leg_lots = int(leg.get("lots") or 1)
-                    leg_exp = str(leg.get("expiry") or ml.get("expiry") or "").strip()
+            legs = _q("SELECT * FROM multi_leg_legs WHERE trade_id=? AND status='OPEN' ORDER BY strike, option_type", (ml_id,))
+            for leg in legs:
+                leg_stk = float(leg.get("strike") or 0.0)
+                leg_opt = (leg.get("option_type") or "CE").upper()
+                leg_side = (leg.get("side") or "SELL").upper()
+                entry_p = float(leg.get("entry_premium") or leg.get("entry_price") or 0.0)
+                leg_lots = int(leg.get("lots") or 1)
+                leg_exp = str(leg.get("expiry") or ml.get("expiry") or "").strip()
 
-                    cmp_res = None
-                    if leg_exp and leg_stk > 0:
-                        cmp_res = _q(
-                            "SELECT ltp FROM option_chain_snapshots WHERE (symbol=? OR symbol=?) AND expiry=? AND ABS(strike - ?) < 0.01 AND option_type=? AND ltp IS NOT NULL AND ltp > 0 ORDER BY fetched_at DESC LIMIT 1",
-                            (ml_sym, ml_base, leg_exp, leg_stk, leg_opt),
-                        )
-
-                    leg_cmp = entry_p
-                    if cmp_res:
-                        raw_ltp = float(cmp_res[0]["ltp"])
-                        if current_spot > 0:
-                            if is_valid_option_premium(leg_stk, leg_opt, raw_ltp, current_spot):
-                                leg_cmp = raw_ltp
-                        else:
-                            leg_cmp = raw_ltp
-
-                    leg_pnl = calculate_leg_pnl(
-                        entry_premium=entry_p,
-                        current_or_exit_premium=leg_cmp,
-                        side=leg_side,
-                        lots=leg_lots,
-                        lot_size=ml_lot_size,
+                cmp_res = None
+                if leg_exp and leg_stk > 0:
+                    cmp_res = _q(
+                        "SELECT ltp FROM option_chain_snapshots WHERE (symbol=? OR symbol=?) AND expiry=? AND ABS(strike - ?) < 0.01 AND option_type=? AND ltp IS NOT NULL AND ltp > 0 ORDER BY fetched_at DESC LIMIT 1",
+                        (ml_sym, ml_base, leg_exp, leg_stk, leg_opt),
                     )
 
-                    resolved_leg = None
-                    if leg_exp:
-                        resolved_leg = resolve_instrument(ml_sym, leg_exp, leg_stk, leg_opt)
-                    leg_tsym = resolved_leg["tradingsymbol"].upper() if (resolved_leg and resolved_leg.get("tradingsymbol")) else ""
+                leg_cmp = entry_p
+                if cmp_res:
+                    raw_ltp = float(cmp_res[0]["ltp"])
+                    if current_spot > 0:
+                        if is_valid_option_premium(leg_stk, leg_opt, raw_ltp, current_spot):
+                            leg_cmp = raw_ltp
+                    else:
+                        leg_cmp = raw_ltp
 
-                    is_dup_leg = False
-                    if leg_tsym and (leg_tsym, leg_side) in real_tsyms:
-                        is_dup_leg = True
-                    elif (ml_sym, leg_opt, leg_stk, leg_side) in real_keys:
-                        is_dup_leg = True
+                leg_pnl = calculate_leg_pnl(
+                    entry_premium=entry_p,
+                    current_or_exit_premium=leg_cmp,
+                    side=leg_side,
+                    lots=leg_lots,
+                    lot_size=ml_lot_size,
+                )
 
-                    if not is_dup_leg:
-                        real_positions.append({
-                            "id": f"ML-LEG-{leg['id']}",
-                            "book_id": ml.get("book_id"),
-                            "symbol": ml_sym,
-                            "expiry": leg_exp,
-                            "option_type": leg_opt,
-                            "side": leg_side,
-                            "strike": leg_stk,
-                            "lots": leg_lots,
-                            "lot_size": ml_lot_size,
-                            "entry_premium": entry_p,
-                            "cmp": round(leg_cmp, 2),
-                            "pnl_rupees": round(leg_pnl, 2),
-                            "trade_status": ml_mode,
-                            "broker_status": ml_mode,
-                            "exit_mode": "BOT",
-                            "verdict_label": f"{ml_struct} ({leg_side} {leg_stk} {leg_opt})",
-                            "setup_type": "MULTILEG",
-                            "status": "OPEN",
-                            "opened_at": ml.get("opened_at"),
-                            "reason": ml.get("entry_reason") or ml.get("reason") or "Multi-leg strategy",
-                        })
+                resolved_leg = None
+                if leg_exp:
+                    resolved_leg = resolve_instrument(ml_sym, leg_exp, leg_stk, leg_opt)
+                leg_tsym = resolved_leg["tradingsymbol"].upper() if (resolved_leg and resolved_leg.get("tradingsymbol")) else ""
+
+                matched_pos = None
+                if leg_tsym and (leg_tsym, leg_side) in real_tsyms_map:
+                    matched_pos = real_tsyms_map[(leg_tsym, leg_side)]
+                elif (ml_sym, leg_opt, leg_stk, leg_side) in real_keys_map:
+                    matched_pos = real_keys_map[(ml_sym, leg_opt, leg_stk, leg_side)]
+
+                if matched_pos is not None:
+                    matched_pos.setdefault("book_id", ml.get("book_id"))
+                    matched_pos.setdefault("trade_ref", ml.get("trade_ref"))
+                    matched_pos.setdefault("structure", ml_struct)
+                    matched_pos.setdefault("setup_type", "MULTILEG")
+                    matched_pos.setdefault("ml_trade_id", ml_id)
+                    if not matched_pos.get("expiry") or matched_pos.get("expiry") == "—":
+                        matched_pos["expiry"] = leg_exp
+                else:
+                    real_positions.append({
+                        "id": f"ML-LEG-{leg['id']}",
+                        "book_id": ml.get("book_id"),
+                        "trade_ref": ml.get("trade_ref"),
+                        "structure": ml_struct,
+                        "ml_trade_id": ml_id,
+                        "symbol": ml_sym,
+                        "expiry": leg_exp,
+                        "option_type": leg_opt,
+                        "side": leg_side,
+                        "strike": leg_stk,
+                        "lots": leg_lots,
+                        "lot_size": ml_lot_size,
+                        "entry_premium": entry_p,
+                        "cmp": round(leg_cmp, 2),
+                        "pnl_rupees": round(leg_pnl, 2),
+                        "trade_status": ml_mode,
+                        "broker_status": ml_mode,
+                        "exit_mode": "BOT",
+                        "verdict_label": f"{ml_struct} ({leg_side} {leg_stk} {leg_opt})",
+                        "setup_type": "MULTILEG",
+                        "status": "OPEN",
+                        "opened_at": ml.get("opened_at"),
+                        "reason": ml.get("entry_reason") or ml.get("reason") or "Multi-leg strategy",
+                    })
 
         if symbol:
             sym_upper = symbol.upper().strip()
@@ -3823,6 +3957,57 @@ def get_live_trades(symbol: str = "", status: str = "", limit: int = 300):
     _enrich_trade_details(rows)
 
     if status.upper() == "CLOSED":
+        from config.settings import LOT_SIZES
+
+        ml_modes_sql = "('SHADOW', 'LIVE')" if shadow_mode else "('LIVE')"
+        ml_clauses = [
+            "(status = 'CLOSED' OR status LIKE 'CLOSED_%')",
+            "status != 'QUARANTINED'",
+            f"trade_mode IN {ml_modes_sql}",
+        ]
+        ml_params: list = []
+        if symbol:
+            ml_clauses.append("symbol=?")
+            ml_params.append(symbol.upper().strip())
+        ml_closed_rows = _q(
+            f"SELECT * FROM multi_leg_trades WHERE {' AND '.join(ml_clauses)} ORDER BY closed_at DESC LIMIT ?",
+            (*ml_params, int(limit)),
+        )
+        for ml in ml_closed_rows:
+            ml_legs = _q("SELECT * FROM multi_leg_legs WHERE trade_id=? ORDER BY strike, option_type", (ml["id"],))
+            total_lots = max((int(l.get("lots") or 1) for l in ml_legs), default=1)
+            net_prem = float(ml.get("net_premium") or 0.0)
+            tot_pnl = float(ml.get("total_pnl") or 0.0)
+            sym = (ml.get("symbol") or "").upper()
+            base_sym = sym.split()[0] if sym else ""
+            lot_size = LOT_SIZES.get(sym, LOT_SIZES.get(base_sym, 1))
+            exit_prem = round(net_prem - (tot_pnl / (lot_size * total_lots)), 2) if (total_lots > 0 and lot_size > 0) else None
+            ml_mode = (ml.get("trade_mode") or "SHADOW").upper()
+            ml_struct = (ml.get("structure") or ml.get("strategy_type") or "MULTILEG").replace("_", " ")
+            rows.append({
+                "id": f"ML-{ml['id']}",
+                "book_id": ml.get("book_id"),
+                "symbol": sym,
+                "expiry": ml.get("expiry"),
+                "side": "SELL",
+                "option_type": "MULTILEG",
+                "strike": None,
+                "lots": total_lots,
+                "entry_premium": net_prem,
+                "exit_premium": exit_prem,
+                "pnl_rupees": round(tot_pnl, 2),
+                "status": ml.get("status") or "CLOSED",
+                "opened_at": ml.get("opened_at"),
+                "closed_at": ml.get("closed_at"),
+                "reason": ml.get("exit_reason") or ml.get("reason") or ml_struct,
+                "verdict_label": ml_struct,
+                "setup_type": "MULTILEG",
+                "trade_status": ml_mode,
+                "broker_status": ml_mode,
+                "exit_mode": "BOT",
+                "legs": ml_legs,
+            })
+
         from src.engine.live_trading import get_kite_client
 
         kite = get_kite_client()
@@ -3846,17 +4031,17 @@ def get_live_trades(symbol: str = "", status: str = "", limit: int = 300):
                     ]
 
                 rows.extend(unique_kite_closed)
-
-                def get_closed_at_key(x):
-                    ca = x.get("closed_at") or ""
-                    return ca.replace("T", " ").replace("Z", "")
-
-                rows.sort(key=get_closed_at_key, reverse=True)
-                rows = rows[:limit]
             except Exception as ke:
                 log.error(
                     "Failed to merge closed Kite positions in live_trades: %s", ke
                 )
+
+        def get_closed_at_key(x):
+            ca = x.get("closed_at") or ""
+            return ca.replace("T", " ").replace("Z", "")
+
+        rows.sort(key=get_closed_at_key, reverse=True)
+        rows = rows[:limit]
 
     return rows
 
@@ -4189,14 +4374,19 @@ def get_risk_metrics(mode: str = "live"):
         if available_cash <= 0.0:
             available_cash = 1000000.0  # fallback mock cash
     else:
-        # For paper: available_cash = 1,000,000 + closed_pnl
+        # For paper: available_cash = 1,000,000 + closed_pnl (single-leg + paper multi-leg)
         closed_pnl = 0.0
         with get_conn() as conn:
             row = conn.execute(
                 "SELECT SUM(pnl_rupees) AS total FROM paper_trades WHERE ((status = 'CLOSED' OR status LIKE 'CLOSED_%') OR status IN ('Dead Trade', 'TF-1H-Cross'))"
             ).fetchone()
             if row and row["total"] is not None:
-                closed_pnl = float(row["total"])
+                closed_pnl += float(row["total"])
+            ml_row = conn.execute(
+                "SELECT SUM(total_pnl) AS total FROM multi_leg_trades WHERE trade_mode='PAPER' AND (status = 'CLOSED' OR status LIKE 'CLOSED_%') AND status != 'QUARANTINED'"
+            ).fetchone()
+            if ml_row and ml_row["total"] is not None:
+                closed_pnl += float(ml_row["total"])
         available_cash = 1000000.0 + closed_pnl
 
     # 2. Fetch open positions & calculate MTM (total_open_pnl)
@@ -4207,12 +4397,21 @@ def get_risk_metrics(mode: str = "live"):
         except Exception as e:
             log.error("Failed to get live trades in risk_metrics: %s", e)
     else:
-        # Paper open trades
+        # Paper open trades (single-leg + open paper multi-leg books)
         with get_conn() as conn:
             open_rows = conn.execute(
                 "SELECT * FROM paper_trades WHERE status='OPEN'"
             ).fetchall()
             open_positions = [dict(r) for r in open_rows]
+            ml_open_rows = conn.execute(
+                "SELECT * FROM multi_leg_trades WHERE status='OPEN' AND trade_mode='PAPER'"
+            ).fetchall()
+            for ml in ml_open_rows:
+                ml_d = dict(ml)
+                ml_d["id"] = f"ML-{ml_d['id']}"
+                ml_d["option_type"] = "MULTILEG"
+                ml_d["is_multileg"] = True
+                open_positions.append(ml_d)
             _enrich_open_trades_with_live_pnl(open_positions)
             _enrich_trade_details(open_positions)
 
@@ -4244,6 +4443,7 @@ def get_risk_metrics(mode: str = "live"):
 
     # 4. Profit Factor
     table_name = "live_trades" if mode == "live" else "paper_trades"
+    ml_mode_filter = "trade_mode IN ('LIVE', 'SHADOW')" if mode == "live" else "trade_mode = 'PAPER'"
     total_wins = 0.0
     total_losses = 0.0
     with get_conn() as conn:
@@ -4251,13 +4451,25 @@ def get_risk_metrics(mode: str = "live"):
             f"SELECT SUM(pnl_rupees) AS total FROM {table_name} WHERE ((status = 'CLOSED' OR status LIKE 'CLOSED_%') OR status IN ('Dead Trade', 'TF-1H-Cross')) AND pnl_rupees > 0"
         ).fetchone()
         if wins_row and wins_row["total"] is not None:
-            total_wins = float(wins_row["total"])
+            total_wins += float(wins_row["total"])
+
+        ml_wins_row = conn.execute(
+            f"SELECT SUM(total_pnl) AS total FROM multi_leg_trades WHERE {ml_mode_filter} AND (status = 'CLOSED' OR status LIKE 'CLOSED_%') AND status != 'QUARANTINED' AND total_pnl > 0"
+        ).fetchone()
+        if ml_wins_row and ml_wins_row["total"] is not None:
+            total_wins += float(ml_wins_row["total"])
 
         losses_row = conn.execute(
             f"SELECT SUM(pnl_rupees) AS total FROM {table_name} WHERE ((status = 'CLOSED' OR status LIKE 'CLOSED_%') OR status IN ('Dead Trade', 'TF-1H-Cross')) AND pnl_rupees < 0"
         ).fetchone()
         if losses_row and losses_row["total"] is not None:
-            total_losses = abs(float(losses_row["total"]))
+            total_losses += abs(float(losses_row["total"]))
+
+        ml_losses_row = conn.execute(
+            f"SELECT SUM(total_pnl) AS total FROM multi_leg_trades WHERE {ml_mode_filter} AND (status = 'CLOSED' OR status LIKE 'CLOSED_%') AND status != 'QUARANTINED' AND total_pnl < 0"
+        ).fetchone()
+        if ml_losses_row and ml_losses_row["total"] is not None:
+            total_losses += abs(float(ml_losses_row["total"]))
 
     # 5. Daily Loss Limit %
     # Fetch realized daily PnL (closed today)
@@ -4269,7 +4481,13 @@ def get_risk_metrics(mode: str = "live"):
             (today_start,),
         ).fetchone()
         if row and row["total"] is not None:
-            db_today_closed_pnl = float(row["total"])
+            db_today_closed_pnl += float(row["total"])
+        ml_today_row = conn.execute(
+            f"SELECT SUM(total_pnl) AS total FROM multi_leg_trades WHERE {ml_mode_filter} AND closed_at >= ? AND (status = 'CLOSED' OR status LIKE 'CLOSED_%') AND status != 'QUARANTINED'",
+            (today_start,),
+        ).fetchone()
+        if ml_today_row and ml_today_row["total"] is not None:
+            db_today_closed_pnl += float(ml_today_row["total"])
 
     today_realized_pnl = db_today_closed_pnl
 
@@ -5445,8 +5663,14 @@ async def get_futures_overview():
     ]
     expectancy_r = (sum(r_multiples) / len(r_multiples)) if r_multiples else 0.0
 
+    from config.runtime_config import is_stockfut_live_enabled, load_runtime_config
+
     halted, halt_reason = is_halted()
-    mode = "LIVE" if cfg.get("stockfut_live_enabled", False) else "PAPER"
+    rt_cfg = load_runtime_config()
+    if is_stockfut_live_enabled():
+        mode = "SHADOW" if rt_cfg.get("live_shadow_mode", True) else "LIVE"
+    else:
+        mode = "PAPER"
     regime_row = _q("SELECT regime FROM stockfut_watchlist WHERE regime IS NOT NULL ORDER BY id DESC LIMIT 1")
     current_regime = regime_row[0]["regime"] if regime_row and regime_row[0].get("regime") else "NEUTRAL"
 
@@ -5461,8 +5685,10 @@ async def get_futures_overview():
         else 0.0,
         "gross_notional": risk_metrics["gross_notional"],
         "gross_notional_multiple": risk_metrics["gross_notional_multiple"],
+        "max_gross_notional_multiple": risk_metrics["max_gross_notional_multiple"],
         "net_direction": risk_metrics["net_direction"],
         "net_directional_pct": risk_metrics["net_directional_pct"],
+        "max_net_directional_pct": risk_metrics["max_net_directional_pct"],
         "today_pnl": today_realized_pnl,
         "active_positions_count": len(open_trades),
         "max_positions": risk_metrics["max_open_positions"],
@@ -5587,6 +5813,18 @@ async def get_futures_positions():
         pos["t2_price"] = float(t.get("t2", 0.0))
         pos["entered_at"] = t.get("entry_time", "")
         pos["unrealized_pnl"] = round(unrealized_pnl, 2)
+        raw_gtts = t.get("gtt_ids")
+        try:
+            gids = json.loads(raw_gtts) if isinstance(raw_gtts, str) and raw_gtts.strip() else (raw_gtts if isinstance(raw_gtts, list) else [])
+        except Exception:
+            gids = []
+        gids = [g for g in gids if g]
+        if str(t.get("mode", "PAPER")).upper() == "PAPER":
+            pos["gtt_status"] = "PAPER"
+        elif gids:
+            pos["gtt_status"] = f"ACTIVE ({len(gids)})"
+        else:
+            pos["gtt_status"] = "NONE"
         positions.append(pos)
 
     return {"count": len(positions), "positions": positions}
@@ -5595,10 +5833,18 @@ async def get_futures_positions():
 @app.get("/api/futures/trades")
 async def get_futures_trades(limit: int = 50, offset: int = 0):
     """Historical completed stock futures trades."""
-    trades = _q(
+    raw_trades = _q(
         "SELECT * FROM stockfut_trades WHERE status = 'CLOSED' ORDER BY exit_time DESC LIMIT ? OFFSET ?",
         (limit, offset),
     )
+    trades = []
+    for t in raw_trades:
+        row = dict(t)
+        row["closed_at"] = row.get("exit_time") or ""
+        row["direction"] = str(row.get("side") or "LONG").upper()
+        row["realized_pnl"] = float(row.get("pnl") or 0.0)
+        row["r_multiple_realized"] = row.get("pnl_r")
+        trades.append(row)
     total_row = _q("SELECT COUNT(*) as c FROM stockfut_trades WHERE status = 'CLOSED'")
     total = total_row[0]["c"] if total_row else 0
     return {"total": total, "trades": trades}
@@ -5686,10 +5932,31 @@ async def post_futures_pause(data: dict):
 @app.post("/api/futures/arm_live", dependencies=[Depends(authenticate)])
 async def post_futures_arm_live(data: dict):
     """Toggle stock futures between LIVE and PAPER modes."""
-    from config.runtime_config import update_runtime_config
+    from config.runtime_config import load_runtime_config, update_runtime_config
 
     enable_live = bool(data.get("stockfut_live_enabled", False))
-    update_runtime_config({"stockfut_live_enabled": enable_live})
+    cfg = load_runtime_config()
+    enabled_syms = [str(s) for s in (cfg.get("live_enabled_broker_symbols") or [])]
+    if enable_live and "STOCKFUT" not in enabled_syms:
+        enabled_syms.append("STOCKFUT")
+    elif not enable_live:
+        enabled_syms = [s for s in enabled_syms if s != "STOCKFUT"]
+
+    updates: dict = {
+        "stockfut_live_enabled": enable_live,
+        "live_enabled_broker_symbols": enabled_syms,
+    }
+    targets = cfg.get("symbol_execution_targets")
+    if isinstance(targets, dict) and "STOCKFUT" in targets:
+        new_targets = dict(targets)
+        paper_on = "STOCKFUT" in (cfg.get("paper_enabled_symbols") or [])
+        if enable_live:
+            new_targets["STOCKFUT"] = "both" if paper_on else "broker"
+        else:
+            new_targets["STOCKFUT"] = "paper" if paper_on else "off"
+        updates["symbol_execution_targets"] = new_targets
+
+    update_runtime_config(updates)
     return {"status": "SUCCESS", "stockfut_live_enabled": enable_live}
 
 
@@ -5699,18 +5966,55 @@ async def post_futures_flatten(data: dict):
     if not data.get("confirm", False):
         return JSONResponse({"status": "FAILED", "message": "Confirmation required (pass confirm: true)"}, status_code=400)
 
+    from config.stockfut_loader import load_stockfut_config
+    from src.fetchers.kite_fetcher import get_kite_data_client
     from src.models.schema import get_open_stockfut_trades
-    from src.stockfut.executor import PaperExecutor
+    from src.stockfut.executor import LiveExecutor, PaperExecutor
+    from src.stockfut.exits import ExitDecision
+    from src.stockfut.jobs import _EXECUTION_LOCK
 
-    open_trades = get_open_stockfut_trades()
-    executor = PaperExecutor()
+    cfg = load_stockfut_config()
+    client = get_kite_data_client()
+    paper_exec = PaperExecutor(cfg=cfg)
+    live_exec = LiveExecutor(cfg=cfg, kite_client=client)
+
     closed_count = 0
-    for t in open_trades:
-        entry_px = float(t.get("entry_price", 0.0))
-        executor.exit(t, exit_price=entry_px, exit_reason="MANUAL_OPERATOR_FLATTEN", lots=int(t.get("lots", 0)))
-        closed_count += 1
+    skipped_count = 0
+    with _EXECUTION_LOCK:
+        open_trades = get_open_stockfut_trades()
+        tsyms = sorted({str(t["tradingsymbol"]) for t in open_trades if t.get("tradingsymbol")})
+        quotes: dict[str, dict] = {}
+        if tsyms:
+            try:
+                quotes = client.get_futures_quotes(tsyms) or {}
+            except Exception as q_exc:
+                log.warning("Flatten quote fetch failed (falling back to entry_price): %s", q_exc)
 
-    return {"status": "SUCCESS", "message": f"Flattened {closed_count} open futures positions"}
+        for t in open_trades:
+            tsym = str(t.get("tradingsymbol", ""))
+            entry_px = float(t.get("entry_price") or 0.0)
+            q = quotes.get(tsym) or {"price": entry_px, "bid": entry_px, "ask": entry_px}
+            lot_size = max(1, int(t.get("lot_size") or 1))
+            rem_qty = int(t.get("remaining_qty") or (int(t.get("lots") or 1) * lot_size))
+            rem_lots = max(1, rem_qty // lot_size)
+            dec = ExitDecision(
+                rule="MANUAL_OPERATOR_FLATTEN",
+                action="EXIT_ALL",
+                lots=rem_lots,
+                reason="Manual operator emergency flatten",
+            )
+            ex = live_exec if str(t.get("mode", "")).upper() in ("LIVE", "SHADOW") else paper_exec
+            if ex.apply_exit(int(t["id"]), decision=dec, quote=q):
+                closed_count += 1
+            else:
+                skipped_count += 1
+
+    return {
+        "status": "SUCCESS" if skipped_count == 0 else "PARTIAL",
+        "closed_count": closed_count,
+        "skipped_count": skipped_count,
+        "message": f"Flattened {closed_count} open futures positions" + (f" ({skipped_count} skipped/blocked)" if skipped_count else ""),
+    }
 
 
 @app.get("/api/eod_report_pdf")

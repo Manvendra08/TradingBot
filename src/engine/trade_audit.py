@@ -220,6 +220,9 @@ def validate_multileg_entry_data(
     sell_prem_sum = 0.0
     buy_prem_sum = 0.0
 
+    base_lots = [int(leg.get("lots") or 1) for leg in (legs or []) if int(leg.get("lots") or 0) > 0]
+    min_lots = min(base_lots) if base_lots else 1
+
     for idx, leg in enumerate(legs or []):
         leg_prefix = f"leg_{idx}"
         l_side = str(leg.get("side") or "").strip().upper()
@@ -234,21 +237,23 @@ def validate_multileg_entry_data(
         if l_strike is None or l_strike <= 0:
             issues[f"{leg_prefix}_strike"] = leg.get("strike")
 
-        l_prem = _number(leg.get("entry_premium") or leg.get("premium"))
-        if l_prem is None or l_prem <= 0:
-            issues[f"{leg_prefix}_entry_premium"] = leg.get("entry_premium")
-        else:
-            if l_side == "SELL":
-                sell_prem_sum += l_prem
-            elif l_side == "BUY":
-                buy_prem_sum += l_prem
-
         try:
             l_lots = int(leg.get("lots") or 0)
             if l_lots <= 0:
                 issues[f"{leg_prefix}_lots"] = leg.get("lots")
         except (TypeError, ValueError):
+            l_lots = 0
             issues[f"{leg_prefix}_lots"] = leg.get("lots")
+
+        l_prem = _number(leg.get("entry_premium") or leg.get("premium"))
+        if l_prem is None or l_prem <= 0:
+            issues[f"{leg_prefix}_entry_premium"] = leg.get("entry_premium")
+        else:
+            ratio = max(1, l_lots // max(1, min_lots)) if l_lots > 0 else 1
+            if l_side == "SELL":
+                sell_prem_sum += l_prem * ratio
+            elif l_side == "BUY":
+                buy_prem_sum += l_prem * ratio
 
     # Net premium verification if provided
     stored_net = _number(trade.get("net_premium"))
@@ -332,6 +337,8 @@ def audit_multileg_entry(trade_id: int) -> None:
 
     sell_sum = 0.0
     buy_sum = 0.0
+    leg_lots_vals = [int(l["lots"] or 0) for l in legs if int(l["lots"] or 0) > 0]
+    min_lots = min(leg_lots_vals) if leg_lots_vals else 1
     for l in legs:
         lid = l["id"]
         side = str(l["side"] or "").upper()
@@ -349,10 +356,11 @@ def audit_multileg_entry(trade_id: int) -> None:
         if ep is None or ep <= 0:
             issues[f"leg_{lid}_entry_premium"] = l["entry_premium"]
         else:
+            ratio = max(1, lots // max(1, min_lots)) if lots > 0 else 1
             if side == "SELL":
-                sell_sum += ep
+                sell_sum += ep * ratio
             elif side == "BUY":
-                buy_sum += ep
+                buy_sum += ep * ratio
         if lots <= 0:
             issues[f"leg_{lid}_lots"] = l["lots"]
 
@@ -378,7 +386,7 @@ def audit_multileg_close(trade_id: int) -> None:
 
     with get_conn(read_only=True) as conn:
         book = conn.execute(
-            "SELECT id, symbol, structure, net_premium, total_pnl, status, exit_underlying FROM multi_leg_trades WHERE id=?",
+            "SELECT id, symbol, structure, strategy_type, max_loss, net_premium, total_pnl, status, exit_underlying FROM multi_leg_trades WHERE id=?",
             (trade_id,),
         ).fetchone()
         if not book:
@@ -392,12 +400,15 @@ def audit_multileg_close(trade_id: int) -> None:
     base_sym = symbol.upper().split()[0] if symbol else ""
     lot_size = LOT_SIZES.get(symbol, LOT_SIZES.get(base_sym, 1))
     exit_underlying = _number(book["exit_underlying"]) or 0.0
+    book_status = str(book["status"] or "").upper()
+    is_expiry_close = book_status == "CLOSED_EXPIRY"
 
     issues: dict[str, object] = {}
     computed_pnl = 0.0
     total_tx_costs = 0.0
     unclosed_legs: list[int] = []
     synthetic_exits: list[int] = []
+    unknown_exit_leg = False
 
     for l in legs:
         lid = int(l["id"])
@@ -412,6 +423,8 @@ def audit_multileg_close(trade_id: int) -> None:
 
         if exit_prem < 0:
             issues[f"leg_{lid}_negative_exit"] = exit_prem
+        elif exit_prem == 0.0 and not is_expiry_close:
+            unknown_exit_leg = True
 
         # Check for fallback dummy exit premium (where exit equals entry)
         if isclose(entry_prem, exit_prem, abs_tol=0.001):
@@ -432,10 +445,20 @@ def audit_multileg_close(trade_id: int) -> None:
             symbol=symbol,
         )
 
+    # Mirror close_book() defined-risk physical max-loss clamp before tx costs
+    struct = str(book["structure"] or book["strategy_type"] or "").upper()
+    is_defined_risk = any(s in struct for s in ("IRON_CONDOR", "SPREAD", "BULL_PUT_SPREAD", "BEAR_CALL_SPREAD"))
+    max_loss_pts = _number(book["max_loss"]) or 0.0
+    if is_defined_risk and max_loss_pts > 0 and legs:
+        max_lots = max((int(l["lots"] or 1) for l in legs), default=1)
+        physical_max_rupees = max_loss_pts * lot_size * max_lots
+        if computed_pnl < -physical_max_rupees:
+            computed_pnl = -physical_max_rupees
+
     computed_pnl -= total_tx_costs
 
     stored_pnl = _number(book["total_pnl"])
-    if stored_pnl is not None:
+    if stored_pnl is not None and not unknown_exit_leg:
         # If all legs had exit == entry but stored_pnl was significantly non-zero
         if len(synthetic_exits) == len(legs) and len(legs) > 0 and abs(stored_pnl) > 10.0:
             issues["synthetic_exit_anomaly"] = (

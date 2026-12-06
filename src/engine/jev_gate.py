@@ -101,7 +101,8 @@ def _build_state_text(
         parts.append(f"Max OI delta: {max_oi:.1f}%" if isinstance(max_oi, float) else f"Max OI delta: {max_oi}%")
 
     base_sym = symbol.upper().strip().split()[0]
-    if base_sym in {"NIFTY", "BANKNIFTY", "SENSEX", "FINNIFTY", "MIDCPNIFTY"}:
+    is_index = base_sym in {"NIFTY", "BANKNIFTY", "SENSEX", "FINNIFTY", "MIDCPNIFTY"}
+    if is_index:
         cs = scan_context.get("contributor_sentiment")
         if not cs:
             try:
@@ -119,38 +120,38 @@ def _build_state_text(
                 f"Draggers: {d.get('weight_pct', 0.0):.1f}% wt ({d.get('count_pct', 0.0):.1f}% count). "
                 f"Breadth: {cs.get('direction', 'MIXED')} ({cs.get('sentiment_score', 0.0):+.2f})"
             )
-    else:
-        # Commodities retain cached news evaluation
-        effective_news = news_data
-        if (not effective_news or effective_news.get("news_score_current") is None) and base_sym in {
-            "NATURALGAS", "CRUDEOIL", "GOLD", "SILVER", "COPPER"
-        }:
+
+    effective_news = news_data
+    if (not effective_news or effective_news.get("news_score_current") is None) and (
+        is_index or base_sym in {"NATURALGAS", "CRUDEOIL", "GOLD", "SILVER", "COPPER"}
+    ):
+        try:
+            from src.services.news_worker import get_cached_news_sentiment
+            cached = get_cached_news_sentiment(base_sym)
+            if cached:
+                effective_news = {**(effective_news or {}), **cached}
+        except Exception:
+            pass
+    if effective_news and not effective_news.get("bypassed"):
+        news_score = effective_news.get("news_score_current")
+        news_dir = effective_news.get("current_news_direction")
+        if news_score is not None:
             try:
-                from src.services.news_worker import get_cached_news_sentiment
-                cached = get_cached_news_sentiment(base_sym)
-                if cached:
-                    effective_news = {**(effective_news or {}), **cached}
-            except Exception:
+                dir_suffix = f" ({news_dir})" if news_dir else ""
+                label = "Index news score" if is_index else "MCX news score"
+                parts.append(f"{label}: {float(news_score):+.3f}{dir_suffix}")
+            except (TypeError, ValueError):
                 pass
-        if effective_news and not effective_news.get("bypassed"):
-            news_score = effective_news.get("news_score_current")
-            news_dir = effective_news.get("current_news_direction")
-            if news_score is not None:
-                try:
-                    dir_suffix = f" ({news_dir})" if news_dir else ""
-                    parts.append(f"MCX news score: {float(news_score):+.3f}{dir_suffix}")
-                except (TypeError, ValueError):
-                    pass
-            headlines = (
-                effective_news.get("items")
-                or effective_news.get("headlines")
-                or effective_news.get("articles")
-                or []
-            )
-            if headlines:
-                top = headlines[0]
-                title = top.get("title") or top.get("headline") or str(top)
-                parts.append(f"Top news: {title[:120]}")
+        headlines = (
+            effective_news.get("items")
+            or effective_news.get("headlines")
+            or effective_news.get("articles")
+            or []
+        )
+        if headlines:
+            top = headlines[0]
+            title = top.get("title") or top.get("headline") or str(top)
+            parts.append(f"Top news: {title[:120]}")
 
     return ". ".join(parts) + "."
 

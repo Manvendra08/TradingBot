@@ -5,12 +5,14 @@ Extracted from dashboard_server.py to allow the scan pipeline (not just the UI)
 to feed news context to the AI brain.
 
 Supports:
-  - NATURALGAS / CRUDEOIL: TradingView news API
-  - NIFTY / BANKNIFTY: (placeholder, extensible)
+  - NATURALGAS / CRUDEOIL: TradingView news API + NGI/Yahoo/Google Energy RSS
+  - NIFTY / BANKNIFTY / FINNIFTY / MIDCPNIFTY / SENSEX: TradingView index mediator
+    + RBI Press Releases + Hindu BusinessLine Stock Markets + Targeted Google News India
 
 Returns: {items, count_24h, current_news_direction, news_score_current}
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import html
 import logging
 import re
@@ -31,7 +33,7 @@ logging.getLogger("urllib3.connectionpool").setLevel(logging.ERROR)
 _NEWSAPI_BASE = "https://newsapi.org/v2/everything"
 from config.settings import IST, NEWSAPI_KEY as _NEWSAPI_KEY
 
-# Map symbols to NewsAPI search queries (Commodities only — NSE/BSE use constituent sentiment)
+# Map symbols to NewsAPI search queries (Commodities only — NSE/BSE use Tier-1 India feeds)
 _SYMBOL_NEWSAPI_QUERIES: dict[str, str] = {
     "NATURALGAS": "(\"Natural Gas\" OR \"Henry Hub\") AND (EIA OR storage OR weather OR LNG OR prices OR MCX)",
     "GOLD": "\"Gold\" AND (MCX OR commodity)",
@@ -43,6 +45,63 @@ _SYMBOL_NEWSAPI_QUERIES: dict[str, str] = {
 _TV_NEWS_MEDIATOR = (
     "https://news-mediator.tradingview.com/public/news-flow/v2/news"
     "?filter=lang%3Aen&filter=symbol%3A{symbol}&client=landing&streaming=false&user_prostatus=non_pro"
+)
+_TV_COMMODITY_SYMBOLS: dict[str, str] = {
+    "NATURALGAS": "NYMEX:NG1!",
+    "CRUDEOIL": "MCX:CRUDEOIL1!",
+}
+_TV_INDEX_SYMBOLS: dict[str, str] = {
+    "NIFTY": "NSE:NIFTY",
+    "BANKNIFTY": "NSE:BANKNIFTY",
+    "FINNIFTY": "NSE:BANKNIFTY",
+    "MIDCPNIFTY": "NSE:NIFTY",
+    "SENSEX": "BSE:SENSEX",
+}
+
+# ── India Equity & Macro Trusted RSS Sources ──────────────────────────────
+_NSE_BSE_INDEX_SYMBOLS = frozenset({"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"})
+_RBI_PRESS_RSS_URL = "https://www.rbi.org.in/pressreleases_rss.xml"
+_HINDU_BL_STOCKS_RSS_URL = "https://www.thehindubusinessline.com/markets/stock-markets/feeder/default.rss"
+_INDIA_PUBLISHERS_SITE_FILTER = (
+    "(site:economictimes.indiatimes.com OR site:livemint.com OR site:moneycontrol.com OR "
+    "site:business-standard.com OR site:cnbctv18.com OR site:ndtvprofit.com OR "
+    "site:thehindubusinessline.com OR site:reuters.com)"
+)
+_GOOGLE_NEWS_INDIA_BROAD_URL = (
+    f"https://news.google.com/rss/search?q="
+    f"{quote('(\"Nifty\" OR \"Sensex\" OR \"RBI\" OR \"SEBI\" OR \"FII\" OR \"Indian stock market\") ' + _INDIA_PUBLISHERS_SITE_FILTER + ' when:2d')}"
+    f"&hl=en-IN&gl=IN&ceid=IN:en"
+)
+_GOOGLE_NEWS_INDIA_BANK_URL = (
+    f"https://news.google.com/rss/search?q="
+    f"{quote('(\"Bank Nifty\" OR \"BankNifty\" OR \"Nifty Bank\" OR \"bank stocks\" OR (\"RBI\" AND (\"repo rate\" OR \"MPC\" OR \"liquidity\"))) ' + _INDIA_PUBLISHERS_SITE_FILTER + ' when:2d')}"
+    f"&hl=en-IN&gl=IN&ceid=IN:en"
+)
+
+_INDIA_NOISE_PATTERNS = (
+    re.compile(r"\b(?:multibagger|penny\s+stocks?|stocks?\s+to\s+buy|broker.?s?\s+call|target\s+price|stop[- ]loss)\b", re.I),
+    re.compile(r"\b(?:gold\s+rate\s+today|silver\s+rate\s+today|sovereign\s+gold|petrol\s+price|diesel\s+price)\b", re.I),
+    re.compile(r"\b(?:bitcoin|crypto|ethereum|ipl|cricket|isl\s+match|bollywood|trailer|box\s+office|mbbs|horoscope)\b", re.I),
+    re.compile(r"\b(?:ipo\s+allotment|gmp\s+today|grey\s+market\s+premium|turns\s+rs\s+\d+|turned\s+rs\s+\d+)\b", re.I),
+    re.compile(r"\b(?:form\s+4|sec\s+filing|passive\s+income|dividend\s+alert)\b", re.I),
+    re.compile(r"\b(?:bank\s+holidays?|branches?\s+(?:will\s+be\s+)?closed|(?:car|home|personal|auto)\s+loans?|loan\s+interest\s+rates?|emi\b|fixed\s+deposit|fd\s+rates?|credit\s+card|credit\s+score)\b", re.I),
+    re.compile(r"(?:\|\s*tag\s*\||(?:^|\s)[a-z0-9-]+(?:\+[a-z0-9-]+){2,})", re.I),
+)
+
+_INDIA_INDEX_RELEVANCE_RE = re.compile(
+    r"\b(?:nifty|bank\s*nifty|banknifty|sensex|finnifty|midcap|nse|bse|india\s+vix|"
+    r"rbi|mpc|repo\s+rate|reverse\s+repo|crr|slr|sebi|fii|dii|fpi|rupee|inr|"
+    r"gdp|inflation|cpi|wpi|pmi|bond\s+yields?|g-?sec|dalal\s+street|"
+    r"indian\s+(?:stocks?|equities|shares|markets?)|benchmark\s+(?:indices|index)|"
+    r"hdfc\s+bank|icici\s+bank|sbi|kotak|axis\s+bank|reliance|infosys|tcs|"
+    r"banking\s+stocks?|financial\s+stocks?|fed\s+rate|fomc|tariff)\b",
+    re.I,
+)
+
+_RBI_POLICY_RELEVANCE_RE = re.compile(
+    r"\b(?:mpc|monetary\s+policy|repo|reverse\s+repo|crr|slr|sdf|msf|liquidity|"
+    r"forex|fx\s+reserves|rupee|inflation|gdp|lending|nbfc|credit|rate\s+(?:cut|hike|hold|pause))\b",
+    re.I,
 )
 
 # ── Natural Gas Trusted RSS Sources ───────────────────────────────────────
@@ -206,8 +265,48 @@ _NG_DEMAND_BULLISH = [
 ]
 
 
-def _news_sentiment_score(title: str) -> int:
+def _news_sentiment_score(title: str, symbol: str = "") -> int:
     t = (title or "").lower()
+    sym_parts = (symbol or "").upper().strip().split()
+    sym = sym_parts[0] if sym_parts else ""
+
+    # India equity/index headlines: evaluate explicit index/market price direction first
+    # so e.g. "Markets stage sharp recovery after RBI hike" is not inverted by macro/NG words.
+    if sym in _NSE_BSE_INDEX_SYMBOLS:
+        eq_bear = (
+            r"(?:snaps?|wipes?\s+out|gives?\s+up|erases?|pares?|loses?)\s+(?:\d+[- ]day\s+)?(?:winning\s+(?:run|streak)|early\s+gains?|gains?|rally)",
+            r"(?:sensex|nifty|bank\s*nifty|markets?|equit(?:y|ies)|stocks?|banks?)\s+.*?"
+            r"(?:tumbles?|tumbled|plunges?|plunged|slumps?|slumped|slides?|slid|drops?|dropped|"
+            r"fell|falls?|crashes?|crashed|tanks?|tanked|sinks?|sank|retreats?|retreated|"
+            r"end(?:s|ed)?\s+lower|sell-?off|losses|skids?|drags?)",
+            r"(?:fii|fpi)\s+(?:selling|outflows?|dump|net\s+sellers?)",
+            r"(?:hawkish|rate\s+hike)\b(?!.*(?:recovery|rebound|higher|rise|rises|rose|gains?|rally|rallied))",
+        )
+        eq_bull = (
+            r"(?:sensex|nifty|bank\s*nifty|markets?|equit(?:y|ies)|stocks?|banks?)\s+.*?"
+            r"(?:rally|rallies|rallied|surges?|surged|jumps?|jumped|soars?|soared|climbs?|climbed|"
+            r"gains?|gained|rises?|rose|rebound|rebounds|recovery|recovers?|recovered|end(?:s|ed)?\s+higher|"
+            r"record\s+high|all[- ]time\s+high|winning\s+(?:run|streak))",
+            r"(?:fii|fpi)\s+(?:buying|inflows?|net\s+buyers?)",
+            r"(?:rate\s+cut|dovish|ltcg\s+relief|stimulus)",
+        )
+        for pat in eq_bear:
+            if re.search(pat, t):
+                return -1
+        for pat in eq_bull:
+            if re.search(pat, t):
+                return 1
+
+        score = 0
+        for w in _POS_WORDS:
+            if re.search(r"\b" + re.escape(w) + r"\b", t):
+                score += 1
+        for w in _NEG_WORDS:
+            if w in ("build", "builds", "ample", "surplus"):
+                continue  # NG storage semantics do not apply to equities
+            if re.search(r"\b" + re.escape(w) + r"\b", t):
+                score -= 1
+        return score
 
     # 1. Authoritative price-action movements in the headline or text take top priority
     for pat in _NG_PRICE_BEARISH:
@@ -263,14 +362,8 @@ def _dir_label(score: float) -> str:
 # ── Fetchers ─────────────────────────────────────────────────────────────
 
 
-def _fetch_tv_commodity_news(symbol: str) -> dict:
-    """Fetch TradingView commodity news headlines (last 24h)."""
-    # Map symbol to TradingView streaming symbol
-    tv_symbols = {
-        "NATURALGAS": "NYMEX:NG1!",
-        "CRUDEOIL": "MCX:CRUDEOIL1!",
-    }
-    stream_sym = tv_symbols.get(symbol)
+def _fetch_tv_news(symbol: str, stream_sym: str) -> dict:
+    """Fetch TradingView news headlines (last 48h) for any mapped TradingView symbol."""
     if not stream_sym:
         return _empty_news()
 
@@ -280,7 +373,6 @@ def _fetch_tv_commodity_news(symbol: str) -> dict:
         from requests.adapters import HTTPAdapter
         from urllib3.util.retry import Retry
 
-        # Configure retry strategy
         retry_strategy = Retry(
             total=2,
             backoff_factor=0.5,
@@ -291,7 +383,7 @@ def _fetch_tv_commodity_news(symbol: str) -> dict:
         session = requests.Session()
         session.mount("https://", adapter)
 
-        log.debug("[news] Sending request to TradingView for %s", symbol)
+        log.debug("[news] Sending request to TradingView for %s (%s)", symbol, stream_sym)
         res = session.get(
             url,
             timeout=20,
@@ -308,8 +400,6 @@ def _fetch_tv_commodity_news(symbol: str) -> dict:
         res.raise_for_status()
         payload = res.json() if res.content else {}
         items = payload.get("items") if isinstance(payload, dict) else []
-        # Commodities look back up to 48 hours to ensure recent headlines are not filtered out,
-        # but avoid sending excessively stale news to the LLM.
         cutoff = int(time.time()) - (2 * 86400)
         rows = []
         for item in items or []:
@@ -317,6 +407,8 @@ def _fetch_tv_commodity_news(symbol: str) -> dict:
             if pub < cutoff:
                 continue
             title = str(item.get("title") or "").strip()
+            if not title:
+                continue
             prov_val = item.get("provider")
             if isinstance(prov_val, dict):
                 provider = (prov_val.get("name") or "").strip()
@@ -339,7 +431,7 @@ def _fetch_tv_commodity_news(symbol: str) -> dict:
                         pub, timezone.utc
                     ).isoformat(),
                     "url": story_url,
-                    "score": _news_sentiment_score(title),
+                    "score": _news_sentiment_score(title, symbol=symbol),
                 }
             )
         rows.sort(key=lambda x: x["published"], reverse=True)
@@ -360,6 +452,16 @@ def _fetch_tv_commodity_news(symbol: str) -> dict:
     except Exception as exc:
         log.warning("news fetch failed for %s: %s", symbol, exc)
         return _empty_news()
+
+
+def _fetch_tv_commodity_news(symbol: str) -> dict:
+    """Fetch TradingView commodity news headlines (last 48h)."""
+    return _fetch_tv_news(symbol, _TV_COMMODITY_SYMBOLS.get(symbol, ""))
+
+
+def _fetch_tv_index_news(symbol: str) -> dict:
+    """Fetch TradingView NSE/BSE index news headlines (last 48h)."""
+    return _fetch_tv_news(symbol, _TV_INDEX_SYMBOLS.get(symbol, ""))
 
 
 def _empty_news() -> dict:
@@ -503,68 +605,7 @@ def _fetch_newsapi_news(symbol: str) -> list[dict]:
         return []
 
 
-# ── Commentary Scrapers ───────────────────────────────────────────────────
-
-
-def _fetch_icici_commentary() -> list[dict]:
-    """Fetch market commentary headlines from ICICI Direct.
-
-    The page uses <h4> tags for headlines and <div class="news_para"> for
-    summaries. The old scraper targeted <p>/<div>/<span>/<li> which pulled
-    in navigation text \u2014 this version targets the actual content structure.
-    """
-    url = "https://www.icicidirect.com/share-market-today/market-news-commentary"
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Connection": "close",
-    }
-    rows = []
-    try:
-        session = requests.Session()
-        res = session.get(url, headers=headers, timeout=5)
-        if res.status_code == 200:
-            soup = BeautifulSoup(res.text, "html.parser")
-
-            # Target h4 tags \u2014 ICICI puts actual headlines there
-            headlines = soup.find_all("h4")
-            for h in headlines:
-                t = h.get_text().strip().replace("\xa0", " ").replace("\u200b", "")
-                if len(t) < 20 or len(t) > 300:
-                    continue
-                # Skip generic/non-news headings
-                skip_patterns = [
-                    "quick wrap", "select date", "view all", "explore",
-                    "related", "popular", "trending", "see more",
-                ]
-                t_lower = t.lower()
-                if any(s in t_lower for s in skip_patterns):
-                    continue
-                t = " ".join(t.split())
-                title = t[:200] + "..." if len(t) > 200 else t
-                if not any(r["title"] == title for r in rows):
-                    rows.append(
-                        {
-                            "title": title,
-                            "provider": "ICICIDirect",
-                            # The commentary page does not expose publish times.
-                            # These used to be faked with time.time(), which
-                            # hoisted potentially days-old commentary above
-                            # genuinely fresh headlines in the recency sort and
-                            # misled the LLM sentiment verdict. Keep them undated;
-                            # fetch_news() appends undated items after dated ones.
-                            "published": None,
-                            "published_at": None,
-                            "url": url,
-                            "score": _news_sentiment_score(t),
-                        }
-                    )
-    except Exception as e:
-        log.info("ICICIDirect fetch failed (possibly blocked by WAF): %s", e)
-    return rows
-
-# ── Natural Gas Trusted RSS Scrapers & Noise Filtering ────────────────────
+# ── India Equity & NG RSS Scrapers & Noise Filtering ─────────────────────
 
 
 def _is_noisy_ng_item(title: str, summary: str = "") -> bool:
@@ -573,6 +614,16 @@ def _is_noisy_ng_item(title: str, summary: str = "") -> bool:
     if any(pat.search(text) for pat in _NG_NOISE_PATTERNS):
         return True
     return not _NG_RELEVANCE_RE.search(text)
+
+
+def _is_noisy_india_item(title: str, summary: str = "", rbi_only: bool = False) -> bool:
+    """Keep only high-signal Indian index/macro/policy headlines; drop promo/clickbait/sports."""
+    text = f"{title} {summary}".strip()
+    if any(pat.search(text) for pat in _INDIA_NOISE_PATTERNS):
+        return True
+    if rbi_only:
+        return not _RBI_POLICY_RELEVANCE_RE.search(text)
+    return not _INDIA_INDEX_RELEVANCE_RE.search(text)
 
 
 def _clean_rss_summary(raw_desc: str, title: str) -> str:
@@ -586,7 +637,7 @@ def _clean_rss_summary(raw_desc: str, title: str) -> str:
     return text[:220]
 
 
-def _parse_rss_timestamp(pub_str: str) -> int | None:
+def _parse_rss_timestamp(pub_str: str, naive_tz=timezone.utc) -> int | None:
     """Parse RFC-822 or ISO-8601 feed timestamps to UTC epoch seconds."""
     if not pub_str:
         return None
@@ -594,14 +645,14 @@ def _parse_rss_timestamp(pub_str: str) -> int | None:
     try:
         dt = parsedate_to_datetime(raw)
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+            dt = dt.replace(tzinfo=naive_tz)
         return int(dt.timestamp())
     except Exception:
         pass
     try:
         dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+            dt = dt.replace(tzinfo=naive_tz)
         return int(dt.timestamp())
     except Exception:
         return None
@@ -613,6 +664,9 @@ def _fetch_rss_feed(
     cutoff_sec: int = 2 * 86400,
     max_items: int = 15,
     filter_ng: bool = True,
+    item_filter=None,
+    symbol: str = "",
+    naive_tz=timezone.utc,
 ) -> list[dict]:
     """Fetch and normalize an RSS/Atom feed into standard news_fetcher items."""
     headers = {
@@ -664,12 +718,14 @@ def _fetch_rss_feed(
             if " | " in provider:
                 provider = provider.split(" | ")[-1].strip()
 
-            pub_ts = _parse_rss_timestamp(pub_raw)
+            pub_ts = _parse_rss_timestamp(pub_raw, naive_tz=naive_tz)
             if pub_ts is not None and pub_ts < cutoff:
                 continue
 
             summary = _clean_rss_summary(desc_raw, title)
             if filter_ng and _is_noisy_ng_item(title, summary):
+                continue
+            if item_filter is not None and item_filter(title, summary):
                 continue
 
             item: dict = {
@@ -678,7 +734,7 @@ def _fetch_rss_feed(
                 "published": pub_ts,
                 "published_at": datetime.fromtimestamp(pub_ts, timezone.utc).isoformat() if pub_ts is not None else None,
                 "url": link,
-                "score": _news_sentiment_score(f"{title} {summary}".strip()),
+                "score": _news_sentiment_score(f"{title} {summary}".strip(), symbol=symbol),
             }
             if summary:
                 item["summary"] = summary
@@ -699,6 +755,42 @@ def _fetch_ng_rss_sources() -> list[dict]:
     return items
 
 
+def _fetch_india_index_rss_sources(symbol: str) -> list[dict]:
+    """Fetch verified Indian market, RBI policy, and index news feeds in parallel."""
+    gnews_url = (
+        _GOOGLE_NEWS_INDIA_BANK_URL
+        if symbol in ("BANKNIFTY", "FINNIFTY")
+        else _GOOGLE_NEWS_INDIA_BROAD_URL
+    )
+    feed_specs = [
+        (gnews_url, "Google News India", 15, False, timezone.utc),
+        (_HINDU_BL_STOCKS_RSS_URL, "Hindu BusinessLine", 12, False, timezone.utc),
+        (_RBI_PRESS_RSS_URL, "RBI", 6, True, IST),
+    ]
+    items: list[dict] = []
+    with ThreadPoolExecutor(max_workers=len(feed_specs)) as pool:
+        futures = [
+            pool.submit(
+                _fetch_rss_feed,
+                url,
+                provider,
+                2 * 86400,
+                limit,
+                False,
+                lambda t, s, _rbi=rbi_only: _is_noisy_india_item(t, s, rbi_only=_rbi),
+                symbol,
+                feed_tz,
+            )
+            for url, provider, limit, rbi_only, feed_tz in feed_specs
+        ]
+        for fut in futures:
+            try:
+                items.extend(fut.result())
+            except Exception as exc:
+                log.debug("[news_fetcher] India RSS feed task failed: %s", exc)
+    return items
+
+
 # ── Public API ───────────────────────────────────────────────────────────
 
 
@@ -716,26 +808,30 @@ def fetch_news(symbol: str) -> dict:
             "news_score_day": float,
         }
     """
-    cache_key = f"news:{symbol}"
+    sym_parts = (symbol or "").upper().strip().split()
+    sym = sym_parts[0] if sym_parts else ""
+    if not sym:
+        return _empty_news()
+    cache_key = f"news:{sym}"
     cached = _cache_get(cache_key)
     if cached is not None:
         return cached
 
-    sym = symbol.upper().strip().split()[0]
-    if sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"):
-        return {
-            "items": [],
-            "count_24h": 0,
-            "current_news_direction": "MIXED",
-            "news_score_current": 0.0,
-            "news_score_day": 0.0,
-            "bypassed": True,
-            "reason": "NSE/BSE symbols use mathematical constituent sentiment instead of news",
-        }
-
-    # Step 1: Fetch symbol-specific primary sources (MCX Commodities)
+    # Step 1: Fetch symbol-specific primary sources
     primary_items: list[dict] = []
-    if sym in ("NATURALGAS", "CRUDEOIL"):
+    if sym in _NSE_BSE_INDEX_SYMBOLS:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            tv_fut = pool.submit(_fetch_tv_index_news, sym)
+            rss_fut = pool.submit(_fetch_india_index_rss_sources, sym)
+            try:
+                primary_items.extend(tv_fut.result().get("items", []))
+            except Exception as exc:
+                log.debug("[news_fetcher] TV index fetch failed for %s: %s", sym, exc)
+            try:
+                primary_items.extend(rss_fut.result())
+            except Exception as exc:
+                log.debug("[news_fetcher] RSS index fetch failed for %s: %s", sym, exc)
+    elif sym in ("NATURALGAS", "CRUDEOIL"):
         tv_result = _fetch_tv_commodity_news(sym)
         primary_items = tv_result.get("items", [])
         if sym == "NATURALGAS":
@@ -745,10 +841,10 @@ def fetch_news(symbol: str) -> dict:
             ]
             primary_items.extend(_fetch_ng_rss_sources())
 
-    # Step 2: Supplement with NewsAPI.org (only as empty-pool fallback for NATURALGAS
-    # since free-tier NewsAPI has ~24h delay and high noise on gas queries)
+    # Step 2: Supplement with NewsAPI.org for non-index commodities (only as empty-pool fallback
+    # for NATURALGAS since free-tier NewsAPI has ~24h delay and high noise on gas queries)
     newsapi_items = []
-    if sym not in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"):
+    if sym not in _NSE_BSE_INDEX_SYMBOLS:
         if sym != "NATURALGAS" or not primary_items:
             newsapi_items = _fetch_newsapi_news(sym)
 
@@ -770,9 +866,11 @@ def fetch_news(symbol: str) -> dict:
     for item in primary_items + newsapi_items:
         t = item["title"]
         fp = _title_fingerprint(t)
-        if t not in seen_titles and fp not in seen_titles:
+        is_dup = t in seen_titles or (len(fp) >= 12 and fp in seen_titles)
+        if not is_dup:
             seen_titles.add(t)
-            seen_titles.add(fp)
+            if len(fp) >= 12:
+                seen_titles.add(fp)
             merged.append(item)
 
     # Recency sort — but only across genuinely timestamped items. Scraped

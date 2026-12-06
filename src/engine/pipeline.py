@@ -251,9 +251,12 @@ def _prefetch_symbol_data(symbol: str, fetched_at: str) -> dict:
         )
     )
 
-    skip_news = symbol.upper().strip().split()[0] in NSE_NEWS_BYPASS_SYMBOLS
-    if skip_news:
-        packet["news_result"] = {"ok": True, "data": None, "bypassed": True}
+    from src.services.news_worker import get_cached_news_sentiment
+    cached_news = get_cached_news_sentiment(symbol)
+    packet["news_result"] = {"ok": True, "data": cached_news, "bypassed": False}
+
+    is_index = symbol.upper().strip().split()[0] in NSE_NEWS_BYPASS_SYMBOLS
+    if is_index:
         try:
             from src.engine.index_contributors import calculate_contributor_sentiment
             packet["contributor_sentiment"] = calculate_contributor_sentiment(symbol)
@@ -261,9 +264,6 @@ def _prefetch_symbol_data(symbol: str, fetched_at: str) -> dict:
             log.debug("[pipeline] %s | Contributor sentiment prefetch failed: %s", symbol, cs_err)
             packet["contributor_sentiment"] = None
     else:
-        from src.services.news_worker import get_cached_news_sentiment
-        cached_news = get_cached_news_sentiment(symbol)
-        packet["news_result"] = {"ok": True, "data": cached_news, "bypassed": False}
         packet["contributor_sentiment"] = None
 
     # BUG-H06 FIX: Safe dict conversion for chart_result - evaluate chart first
@@ -1622,6 +1622,22 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
                         except Exception:
                             log.exception("%s: live/shadow TFSS exit monitoring failed", symbol)
                     elif live_or_shadow_enabled and (_live_entries_blocked or (sid not in ("TIMEFRAME", "TFSS") and ai_verdict_for_runner is None)):
+                        # Keep exit monitoring alive for already-open single-leg live/shadow trades even when entries are blocked.
+                        if sid in ("CORE", "NG_MOMENTUM", "NG_PARITY", "NG_EVENT", "TIMEFRAME"):
+                            try:
+                                from src.models.schema import get_open_live_trade
+                                if get_open_live_trade(symbol):
+                                    exit_only_intel = dict(intel) if isinstance(intel, dict) else {}
+                                    exit_only_intel["is_exit_poll"] = True
+                                    exit_only_intel["trade_decision"] = {"status": "BLOCKED", "reason": "EXIT_CHECK_ONLY"}
+                                    if sid == "TIMEFRAME":
+                                        from src.engine.live_trading import run_live_timeframe_strategy
+                                        run_live_timeframe_strategy(symbol, scan_context, scan_digest_id, exit_only_intel, ai_verdict=None)
+                                    else:
+                                        from src.engine.live_trading import run_live_trading
+                                        run_live_trading(symbol, scan_context, scan_digest_id, exit_only_intel, ai_verdict=None)
+                            except Exception:
+                                log.exception("%s: exit-only live monitoring failed for %s", symbol, sid)
                         log.debug("%s: skipping %s live/shadow entry (verdict unavailable or edge gate)", symbol, sid)
                     elif live_or_shadow_enabled:
                         # A12 FIX: Obey specialized strategy gates and synchronization from the paper runner.

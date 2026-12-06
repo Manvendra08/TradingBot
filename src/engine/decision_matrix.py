@@ -271,7 +271,8 @@ def nymex_trend(
             trend = "NEUTRAL"
         else:
             closes = df["Close"].squeeze()
-            ema20 = closes.ewm(span=20, adjust=False).mean()
+            ema_span = max(2, int(nymex_cfg.get("ema_span", 20)))
+            ema20 = closes.ewm(span=ema_span, adjust=False).mean()
             last_close = float(closes.iloc[-1].item() if hasattr(closes.iloc[-1], "item") else closes.iloc[-1])
             last_ema = float(ema20.iloc[-1].item() if hasattr(ema20.iloc[-1], "item") else ema20.iloc[-1])
 
@@ -291,12 +292,12 @@ def nymex_trend(
                 trend = "BEARISH"
             else:
                 trend = "NEUTRAL"
+
+        with _NYMEX_LOCK:
+            _NYMEX_CACHE[nymex_symbol] = (current_time, trend)
     except Exception as exc:
         log.warning("[decision_matrix] Failed to fetch NYMEX trend for %s (%s): %s", symbol, nymex_symbol, exc)
         trend = "NEUTRAL"
-
-    with _NYMEX_LOCK:
-        _NYMEX_CACHE[nymex_symbol] = (current_time, trend)
 
     return trend
 
@@ -345,7 +346,13 @@ def select_structure(
     symbol_upper = symbol.upper()
     is_mcx = symbol_upper in MCX_SYMBOLS
     if is_mcx and overrides.get("mcx_no_naked", {}).get("enabled", True):
-        replacements = overrides.get("mcx_no_naked", {}).get("replacement", {"SHORT_STRANGLE": "IRON_CONDOR"})
+        default_mcx_replacements = {
+            "SHORT_STRANGLE": "IRON_CONDOR",
+            "SHORT_STRADDLE": "IRON_CONDOR",
+            "JADE_LIZARD": "BULL_PUT_SPREAD",
+        }
+        cfg_replacements = overrides.get("mcx_no_naked", {}).get("replacement", {})
+        replacements = {**default_mcx_replacements, **(cfg_replacements if isinstance(cfg_replacements, dict) else {})}
         transformed: list[str] = []
         for s in raw_allowed:
             rep = replacements.get(s, s)
@@ -403,6 +410,46 @@ def delta_band(
 
     band = bands.get(key, {"min": 0.20, "max": 0.30, "danger_ceiling": 0.35})
     return float(band["min"]), float(band["max"]), float(band["danger_ceiling"])
+
+
+def is_event_window_active(
+    symbol: str,
+    now_ist: datetime | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> bool:
+    """Return True if *symbol* is currently within a configured event window."""
+    if cfg is None:
+        cfg = load_decision_matrix()
+
+    overrides = cfg.get("overrides", {})
+    ev_cfg = overrides.get("event_window", {}) if isinstance(overrides, dict) else {}
+    if not ev_cfg.get("enabled", True):
+        return False
+
+    if overrides.get("event_window_active"):
+        return True
+
+    if now_ist is None:
+        now_ist = datetime.now(_IST)
+    elif now_ist.tzinfo is None:
+        now_ist = now_ist.replace(tzinfo=_IST)
+
+    hours_before = float(ev_cfg.get("hours_before", 1.0))
+    hours_after = float(ev_cfg.get("hours_after", 0.5))
+    sym_upper = symbol.upper().strip().split()[0]
+
+    for ev in cfg.get("events", []):
+        if sym_upper in [str(s).upper() for s in ev.get("symbols", [])]:
+            try:
+                ev_dt = datetime.fromisoformat(ev["datetime_ist"])
+                if ev_dt.tzinfo is None:
+                    ev_dt = ev_dt.replace(tzinfo=_IST)
+                diff_sec = (now_ist - ev_dt).total_seconds()
+                if -hours_before * 3600.0 <= diff_sec <= hours_after * 3600.0:
+                    return True
+            except Exception:
+                pass
+    return False
 
 
 def evaluate_matrix_decision(
@@ -481,18 +528,7 @@ def evaluate_matrix_decision(
 
     # 3. Event check
     now_ist = datetime.now(_IST)
-    is_event = False
-    events = cfg.get("events", [])
-    for ev in events:
-        if symbol_upper in ev.get("symbols", []):
-            try:
-                ev_dt = datetime.fromisoformat(ev["datetime_ist"]).replace(tzinfo=_IST)
-                diff = abs((now_ist - ev_dt).total_seconds())
-                if diff <= 3600.0 * 2.0:  # Within 2 hours
-                    is_event = True
-                    break
-            except Exception:
-                pass
+    is_event = is_event_window_active(symbol_upper, now_ist=now_ist, cfg=cfg)
 
     # 4. DTE check
     dte = None
@@ -572,7 +608,7 @@ def check_churn_guards(
         (False, reason_str) if entry must be blocked.
     """
     if cfg is None:
-        cfg = load_decision_matrix(symbol)
+        cfg = load_decision_matrix()
 
     churn_cfg = cfg.get("churn_guards", {})
     max_open_books = int(churn_cfg.get("max_open_books_per_symbol", 2))
@@ -605,13 +641,22 @@ def check_churn_guards(
                 if row_last and row_last["closed_at"]:
                     try:
                         closed_str = str(row_last["closed_at"]).strip()
-                        closed_ts = closed_str[:19]
-                        last_closed_dt = datetime.fromisoformat(closed_ts)
-                        if now_dt is None:
-                            now_dt = datetime.now()
+                        if closed_str.endswith("Z"):
+                            closed_str = closed_str[:-1] + "+00:00"
+                        last_closed_dt = datetime.fromisoformat(closed_str)
+                        if last_closed_dt.tzinfo is None:
+                            last_closed_dt = last_closed_dt.replace(tzinfo=timezone.utc)
                         else:
-                            now_dt = now_dt.replace(tzinfo=None)
-                        diff_sec = (now_dt - last_closed_dt).total_seconds()
+                            last_closed_dt = last_closed_dt.astimezone(timezone.utc)
+
+                        if now_dt is None:
+                            now_utc = datetime.now(timezone.utc)
+                        elif now_dt.tzinfo is None:
+                            now_utc = now_dt.replace(tzinfo=timezone.utc)
+                        else:
+                            now_utc = now_dt.astimezone(timezone.utc)
+
+                        diff_sec = (now_utc - last_closed_dt).total_seconds()
                         if 0 <= diff_sec < (cooldown_min * 60):
                             rem_m = int(round((cooldown_min * 60 - diff_sec) / 60))
                             return False, f"Cooldown active after recent exit ({rem_m}m remaining < {cooldown_min}m)"

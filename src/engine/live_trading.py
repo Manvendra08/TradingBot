@@ -2939,6 +2939,7 @@ def sync_direct_kite_positions() -> None:
         now_iso = datetime.now(timezone.utc).isoformat()
         active_kite_sigs = set()
         active_kite_specs: dict[str, int] = {}
+        active_kite_exp_specs: dict[str, int] = {}
         active_kite_symbols: dict[str, int] = {}
 
         for p in net_positions:
@@ -2957,11 +2958,14 @@ def sync_direct_kite_positions() -> None:
             parsed = parse_tradingsymbol(ts)
             option_type = parsed.get("option_type") or "FUT"
             strike = float(parsed.get("strike") or 0.0)
+            exp_str = str(parsed.get("expiry") or "")[:10]
             if parsed.get("symbol") in monitored_bases:
                 base_sym = parsed["symbol"]
             abs_qty = abs(net_qty)
             active_kite_sigs.add(f"{base_sym}:{option_type}:{int(strike)}:{side}:{abs_qty}")
             active_kite_specs[f"{base_sym}:{option_type}:{int(strike)}:{side}"] = abs_qty
+            if exp_str:
+                active_kite_exp_specs[f"{base_sym}:{option_type}:{int(strike)}:{side}:{exp_str}"] = abs_qty
             active_kite_symbols[ts] = abs_qty
 
         # 1. Auto-close stale rows across EVERY setup type if position is flat on Kite
@@ -3048,21 +3052,22 @@ def sync_direct_kite_positions() -> None:
                     )
                     conn.execute("UPDATE live_trades SET lots=? WHERE id=?", (new_lots, dt["id"]))
 
-        # 2. Auto-close stale LIVE multileg books if all broker-placed legs are flat on Kite.
+        # 2. Auto-close stale LIVE multileg legs/books when flat on Kite (expiry-aware).
         # PAPER/SHADOW books never touch Kite, so they must never be reconciled here.
         open_books = [
             dict(r)
             for r in conn.execute(
-                "SELECT id, book_id, symbol, structure FROM multi_leg_trades "
+                "SELECT id, book_id, symbol, structure, expiry FROM multi_leg_trades "
                 "WHERE status='OPEN' AND COALESCE(trade_mode,'PAPER')='LIVE'"
             ).fetchall()
         ]
         books_to_close: list[tuple[str, list[dict]]] = []
+        orders_cache: list[dict] | None = None
         for book in open_books:
             legs = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT id, side, strike, option_type, lots, gtt_order_id, current_premium, entry_premium "
+                    "SELECT id, side, strike, option_type, lots, expiry, gtt_order_id, current_premium, entry_premium, broker_order_id "
                     "FROM multi_leg_legs WHERE trade_id=? AND status='OPEN' "
                     "AND broker_order_id IS NOT NULL AND broker_order_id != '' AND broker_order_id NOT LIKE 'sh-%'",
                     (book["id"],),
@@ -3070,12 +3075,62 @@ def sync_direct_kite_positions() -> None:
             ]
             if not legs:
                 continue
-            all_closed = True
+
+            closed_legs_in_book: list[dict] = []
+            still_open_count = 0
             for leg in legs:
-                leg_spec = f"{book['symbol']}:{leg['option_type']}:{int(leg['strike'] or 0)}:{leg['side']}"
-                if leg_spec in active_kite_specs:
-                    all_closed = False
-                    break
+                leg_exp = str(leg.get("expiry") or book.get("expiry") or "")[:10]
+                leg_ts = ""
+                try:
+                    resolved_leg = resolve_instrument(
+                        book["symbol"],
+                        leg_exp,
+                        float(leg.get("strike") or 0.0),
+                        str(leg.get("option_type") or ""),
+                    )
+                    if resolved_leg and resolved_leg.get("tradingsymbol"):
+                        leg_ts = resolved_leg["tradingsymbol"]
+                except Exception:
+                    leg_ts = ""
+
+                if leg_ts:
+                    is_open_on_kite = leg_ts in active_kite_symbols
+                elif leg_exp and active_kite_exp_specs:
+                    exp_spec = f"{book['symbol']}:{leg['option_type']}:{int(leg['strike'] or 0)}:{leg['side']}:{leg_exp}"
+                    is_open_on_kite = exp_spec in active_kite_exp_specs
+                else:
+                    leg_spec = f"{book['symbol']}:{leg['option_type']}:{int(leg['strike'] or 0)}:{leg['side']}"
+                    is_open_on_kite = leg_spec in active_kite_specs
+
+                if is_open_on_kite:
+                    still_open_count += 1
+                    continue
+
+                # This individual leg is flat on Kite — lookup exit price and close leg in DB
+                leg_exit_prem = None
+                try:
+                    if orders_cache is None:
+                        orders_cache = kite.orders() or []
+                    for o in reversed(orders_cache):
+                        if o.get("status") == "COMPLETE":
+                            o_ts = o.get("tradingsymbol", "")
+                            if (leg_ts and o_ts == leg_ts) or (
+                                not leg_ts
+                                and str(int(leg["strike"] or 0)) in o_ts
+                                and str(leg["option_type"] or "") in o_ts
+                            ):
+                                avg_p = float(o.get("average_price") or 0.0)
+                                if avg_p > 0:
+                                    leg_exit_prem = avg_p
+                                    break
+                except Exception:
+                    pass
+                if leg_exit_prem is None:
+                    leg_exit_prem = float(leg.get("current_premium") or leg.get("entry_premium") or 0.0)
+                leg["reconciled_exit_premium"] = leg_exit_prem
+                closed_legs_in_book.append(leg)
+
+            all_closed = still_open_count == 0 and len(closed_legs_in_book) == len(legs)
             if all_closed:
                 log.info(
                     "Auto-closing reconciled multileg book #%s (%s %s) — all legs closed on Kite",
@@ -3085,17 +3140,18 @@ def sync_direct_kite_positions() -> None:
                 )
                 # close_book opens its own write txn — defer until this one commits.
                 if book.get("book_id"):
-                    books_to_close.append((book["book_id"], legs))
+                    books_to_close.append((book["book_id"], closed_legs_in_book))
                 else:  # legacy book without book_id — close_book cannot address it
                     conn.execute(
                         "UPDATE multi_leg_trades SET status='CLOSED', closed_at=?, reason='Closed on Kite (reconciled)' WHERE id=?",
                         (now_iso, book["id"]),
                     )
-                    conn.execute(
-                        "UPDATE multi_leg_legs SET status='CLOSED', closed_at=?, exit_reason='Closed on Kite (reconciled)' WHERE trade_id=? AND status='OPEN'",
-                        (now_iso, book["id"]),
-                    )
-                for leg in legs:
+                    for leg in closed_legs_in_book:
+                        conn.execute(
+                            "UPDATE multi_leg_legs SET status='CLOSED', closed_at=?, exit_premium=?, exit_reason='Closed on Kite (reconciled)' WHERE id=?",
+                            (now_iso, leg.get("reconciled_exit_premium"), leg["id"]),
+                        )
+                for leg in closed_legs_in_book:
                     if leg.get("gtt_order_id"):
                         cancel_kite_gtt(kite, leg["gtt_order_id"], shadow_mode=False)
                 try:
@@ -3106,6 +3162,19 @@ def sync_direct_kite_positions() -> None:
                     )
                 except Exception:
                     pass
+            elif closed_legs_in_book:
+                # Partial close on Kite (e.g. GTT hit on one wing): close flat legs individually
+                for leg in closed_legs_in_book:
+                    conn.execute(
+                        "UPDATE multi_leg_legs SET status='CLOSED', closed_at=?, exit_premium=?, exit_reason='Closed on Kite (reconciled)' WHERE id=?",
+                        (now_iso, leg.get("reconciled_exit_premium"), leg["id"]),
+                    )
+                    if leg.get("gtt_order_id"):
+                        cancel_kite_gtt(kite, leg["gtt_order_id"], shadow_mode=False)
+                    log.info(
+                        "Reconciliation: closed individual flat multileg leg #%s (%s %s %s) in book #%s",
+                        leg["id"], book["symbol"], leg["option_type"], leg["strike"], book["id"],
+                    )
 
         # 3. Adopt unmonitored direct Kite positions into DB (gated by manage_direct_kite_positions)
         if config.get("manage_direct_kite_positions", False):
@@ -3347,7 +3416,7 @@ def sync_direct_kite_positions() -> None:
 
         for book_id, legs in books_to_close:
             leg_exits = [
-                {"id": l["id"], "exit_premium": float(l.get("current_premium") or l.get("entry_premium") or 0.0)}
+                {"id": l["id"], "exit_premium": float(l.get("reconciled_exit_premium") or l.get("current_premium") or l.get("entry_premium") or 0.0)}
                 for l in legs
             ]
             close_book(book_id, now_iso, "CLOSED", "Closed on Kite (reconciled)", leg_exits=leg_exits)

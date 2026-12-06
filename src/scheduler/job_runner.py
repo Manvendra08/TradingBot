@@ -204,6 +204,10 @@ def _get_scan_window_times(class_key: str, now_ist: datetime) -> tuple[datetime,
     MCX scan window: 09:00 AM IST to 23:30 IST.
     """
     open_t_str, close_t_str, _ = MARKET_WINDOWS.get(class_key, ("09:15", "15:30", [0, 1, 2, 3, 4]))
+    if class_key in ("NSE_INDEX", "BSE_INDEX", "NFO"):
+        from src.engine.time_guards import get_nse_fno_close_time
+        ch, cm = get_nse_fno_close_time(now_ist, is_expiring_index=False)
+        close_t_str = f"{ch:02d}:{cm:02d}"
     open_h, open_m = map(int, open_t_str.split(":"))
     close_h, close_m = map(int, close_t_str.split(":"))
 
@@ -320,7 +324,16 @@ def exit_all_positions_friday(market_class: str) -> bool:
                     (symbol,),
                 ).fetchall()
 
-            if not open_paper and not open_live:
+            # 3. Fetch open multi-leg books (PAPER, SHADOW, LIVE)
+            with get_conn(read_only=True) as conn:
+                open_books = [
+                    dict(r) for r in conn.execute(
+                        "SELECT * FROM multi_leg_trades WHERE symbol=? AND status='OPEN'",
+                        (symbol,),
+                    ).fetchall()
+                ]
+
+            if not open_paper and not open_live and not open_books:
                 continue
 
             log.info(
@@ -433,6 +446,88 @@ def exit_all_positions_friday(market_class: str) -> bool:
                         trade["id"],
                         symbol,
                         live_exc,
+                    )
+
+            # Exit Open Multi-Leg Books (PAPER, SHADOW, LIVE)
+            for book in open_books:
+                mode = str(book.get("trade_mode") or "PAPER").upper()
+                book_reason = "Friday auto-exit to avoid weekend risk"
+                with get_conn(read_only=True) as conn:
+                    legs = [
+                        dict(r) for r in conn.execute(
+                            "SELECT * FROM multi_leg_legs WHERE trade_id=? AND status='OPEN'",
+                            (book["id"],),
+                        ).fetchall()
+                    ]
+                try:
+                    if mode == "PAPER":
+                        from config.settings import LOT_SIZES
+                        from src.models.schema import close_book
+
+                        base_sym = symbol.upper().split()[0] if symbol else ""
+                        lot_size = int(LOT_SIZES.get(symbol, LOT_SIZES.get(base_sym, 1)) or 1)
+                        leg_exits = []
+                        computed_paper_pnl = 0.0
+                        for leg in legs:
+                            ep = get_option_premium(
+                                symbol, book.get("expiry"), leg.get("strike"), leg.get("option_type"), option_rows
+                            )
+                            if ep is None:
+                                ep = leg.get("current_premium")
+                            if ep is None or float(ep) < 0:
+                                stk = float(leg.get("strike") or 0.0)
+                                ep = max(0.0, underlying - stk) if leg.get("option_type") == "CE" else max(0.0, stk - underlying)
+                            ep_val = float(ep)
+                            leg_exits.append({"id": leg["id"], "exit_premium": ep_val})
+                            entry_p = float(leg.get("entry_premium") or 0.0)
+                            l_lots = int(leg.get("lots") or 1)
+                            l_side = str(leg.get("side") or "SELL").upper()
+                            pts = (entry_p - ep_val) if l_side == "SELL" else (ep_val - entry_p)
+                            computed_paper_pnl += pts * lot_size * l_lots
+
+                        close_book(
+                            book["book_id"],
+                            now_iso,
+                            "CLOSED_WEEKEND",
+                            book_reason,
+                            total_pnl=round(computed_paper_pnl, 2),
+                            exit_underlying=underlying,
+                            leg_exits=leg_exits,
+                        )
+                        closed = True
+                    else:
+                        from src.engine.multileg_live_trading import _close_live_book
+
+                        closed = _close_live_book(
+                            symbol=symbol,
+                            book_id=book["book_id"],
+                            legs=legs,
+                            closed_at=now_iso,
+                            status="CLOSED_WEEKEND",
+                            reason=book_reason,
+                            total_pnl=float(book.get("total_pnl") or 0.0),
+                            exit_underlying=underlying,
+                        )
+                except Exception as book_exc:
+                    log.error(
+                        "[Friday Exit] Failed to close multileg book %s for %s: %s",
+                        book.get("book_id"),
+                        symbol,
+                        book_exc,
+                    )
+                    closed = False
+
+                from src.alerts.telegram_dispatcher import send_text
+
+                if closed:
+                    log.info("[Friday Exit] Closed %s multileg book %s for %s", mode, book.get("book_id"), symbol)
+                    send_text(
+                        f"📅 **Friday Auto-Exit** | Closed {mode} multileg `{symbol}` `{book.get('structure')}` book `{book.get('book_id')}` at underlying `{underlying}` to avoid weekend risk."
+                    )
+                else:
+                    failed_closes += 1
+                    send_text(
+                        f"🚨 **Friday Auto-Exit FAILED** | {mode} multileg `{symbol}` book `{book.get('book_id')}` is still OPEN — square off manually."
                     )
 
         except Exception as sym_exc:
@@ -661,6 +756,7 @@ def exit_expiry_day_positions(market_class: str) -> bool:
                         f"{prefix} **Expiry Auto-Exit** | Closed live `{symbol}` `{trade.get('option_type')}` `{trade.get('strike')}` (Expiry: `{today_ist_str}`) 1 min before market close at underlying `{underlying}`."
                     )
                 except Exception as live_exc:
+                    completed = False
                     log.error(
                         "[Expiry Exit] Failed to close live trade #%d for %s: %s",
                         trade["id"],
@@ -681,19 +777,32 @@ def exit_expiry_day_positions(market_class: str) -> bool:
                     ]
                 try:
                     if mode == "PAPER":
+                        from config.settings import LOT_SIZES
                         from src.models.schema import close_book
 
+                        base_sym = symbol.upper().split()[0] if symbol else ""
+                        lot_size = int(LOT_SIZES.get(symbol, LOT_SIZES.get(base_sym, 1)) or 1)
                         leg_exits = []
+                        computed_paper_pnl = 0.0
                         for leg in legs:
                             ep = get_option_premium(
                                 symbol, book.get("expiry"), leg.get("strike"), leg.get("option_type"), option_rows
-                            ) or leg.get("current_premium")
-                            if ep is None or ep <= 0:
+                            )
+                            if ep is None:
+                                ep = leg.get("current_premium")
+                            if ep is None or float(ep) < 0:
                                 stk = float(leg.get("strike") or 0.0)
                                 ep = max(0.0, underlying - stk) if leg.get("option_type") == "CE" else max(0.0, stk - underlying)
-                            leg_exits.append({"id": leg["id"], "exit_premium": float(ep)})
+                            ep_val = float(ep)
+                            leg_exits.append({"id": leg["id"], "exit_premium": ep_val})
+                            entry_p = float(leg.get("entry_premium") or 0.0)
+                            l_lots = int(leg.get("lots") or 1)
+                            l_side = str(leg.get("side") or "SELL").upper()
+                            pts = (entry_p - ep_val) if l_side == "SELL" else (ep_val - entry_p)
+                            computed_paper_pnl += pts * lot_size * l_lots
                         close_book(
                             book["book_id"], now_iso, "CLOSED_EXPIRY", book_reason,
+                            total_pnl=round(computed_paper_pnl, 2),
                             exit_underlying=underlying, leg_exits=leg_exits,
                         )
                         closed = True
@@ -757,6 +866,11 @@ def _is_open_for(symbol: str, grace_minutes: int = 0) -> bool:
     """
     now = datetime.now(IST)
     open_t, close_t, days = market_window(symbol)
+    class_key = get_symbol_class(symbol)
+    if class_key in ("NSE_INDEX", "BSE_INDEX", "NFO"):
+        from src.engine.time_guards import get_nse_fno_close_time
+        ch, cm = get_nse_fno_close_time(now, is_expiring_index=False)
+        close_t = f"{ch:02d}:{cm:02d}"
     if now.weekday() not in days:
         return False
     from config.holidays import is_market_holiday
@@ -1076,6 +1190,11 @@ def _maybe_market_close_scan(
 
         from config.settings import MARKET_CLOSE_SCAN_TIMES
         final_scan_t = MARKET_CLOSE_SCAN_TIMES.get(class_key, close_t)
+        if class_key in ("NSE_INDEX", "BSE_INDEX", "NFO"):
+            from src.engine.time_guards import is_revised_cas_active
+            if is_revised_cas_active(now_ist):
+                final_scan_t = "15:43"
+                close_t = "15:45"
         scan_h, scan_m = map(int, final_scan_t.split(":"))
         scan_dt = datetime.combine(now_ist.date(), dt_time(scan_h, scan_m))
         scan_dt = IST.localize(scan_dt)
@@ -1907,9 +2026,20 @@ def start_scheduler(immediate: bool = False):
             if now_ist.weekday() not in days:
                 continue
             if class_key in ("NSE_INDEX", "BSE_INDEX", "NFO"):
-                # Expiry day exit at 15:15 IST per user mandate (with retry up to CAS close 15:40)
-                target_dt = now_ist.replace(hour=15, minute=15, second=0, microsecond=0)
-                deadline_dt = now_ist.replace(hour=15, minute=40, second=0, microsecond=0)
+                from src.engine.time_guards import is_revised_cas_active
+                if is_revised_cas_active(now_ist):
+                    if class_key in ("NSE_INDEX", "BSE_INDEX"):
+                        # From Dec 7, 2026: expiring index contracts stop trading at 15:30 IST.
+                        target_dt = now_ist.replace(hour=15, minute=15, second=0, microsecond=0)
+                        deadline_dt = now_ist.replace(hour=15, minute=30, second=0, microsecond=0)
+                    else:
+                        # Stock F&O (including expiring contracts) trade until 15:45 IST.
+                        target_dt = now_ist.replace(hour=15, minute=30, second=0, microsecond=0)
+                        deadline_dt = now_ist.replace(hour=15, minute=45, second=0, microsecond=0)
+                else:
+                    # Until Dec 4, 2026: expiry day exit at 15:15 IST with retry up to CAS close 15:40.
+                    target_dt = now_ist.replace(hour=15, minute=15, second=0, microsecond=0)
+                    deadline_dt = now_ist.replace(hour=15, minute=40, second=0, microsecond=0)
             else:
                 close_h, close_m = map(int, close_t.split(":"))
                 close_dt = now_ist.replace(
@@ -1988,13 +2118,7 @@ def start_scheduler(immediate: bool = False):
         target=_expiry_exit_watchdog, daemon=True, name="expiry-exit-watchdog"
     ).start()
 
-    # Friday weekend-risk sweep: NSE/BSE F&O (close 15:40) and MCX (close 23:30).
-    _FRIDAY_EXIT_CLASSES: tuple[tuple[str, str], ...] = (
-        ("NSE_INDEX", "15:40"),
-        ("BSE_INDEX", "15:40"),
-        ("MCX_COMMODITY", "23:30"),
-    )
-
+    # Friday weekend-risk sweep: NSE/BSE F&O (15:35-15:40 until Dec 4; 15:40-15:45 from Dec 7) and MCX.
     def _run_friday_exit_checks() -> None:
         """Friday weekend-risk auto-exit with catch-up semantics (per market class).
 
@@ -2008,10 +2132,17 @@ def start_scheduler(immediate: bool = False):
         now_ist = datetime.now(IST)
         if now_ist.weekday() != 4:  # Friday
             return
+        from src.engine.time_guards import get_mcx_close_time, get_nse_fno_close_time
+        fno_h, fno_m = get_nse_fno_close_time(now_ist, is_expiring_index=False)
+        fno_close_str = f"{fno_h:02d}:{fno_m:02d}"
+        friday_classes: tuple[tuple[str, str], ...] = (
+            ("NSE_INDEX", fno_close_str),
+            ("BSE_INDEX", fno_close_str),
+            ("MCX_COMMODITY", "23:30"),
+        )
         today_key = now_ist.strftime("%Y-%m-%d")
-        for class_key, default_close_t in _FRIDAY_EXIT_CLASSES:
+        for class_key, default_close_t in friday_classes:
             if class_key == "MCX_COMMODITY":
-                from src.engine.time_guards import get_mcx_close_time
                 close_h, close_m = get_mcx_close_time(now_ist)
             else:
                 close_h, close_m = map(int, default_close_t.split(":"))
@@ -2381,6 +2512,10 @@ def start_scheduler(immediate: bool = False):
                     continue
 
                 open_t, close_t, days = MARKET_WINDOWS[class_key]
+                if class_key in ("NSE_INDEX", "BSE_INDEX", "NFO"):
+                    from src.engine.time_guards import get_nse_fno_close_time
+                    ch, cm = get_nse_fno_close_time(now_ist, is_expiring_index=False)
+                    close_t = f"{ch:02d}:{cm:02d}"
                 from config.holidays import is_market_holiday
                 if not immediate and (now_ist.weekday() not in days or all(is_market_holiday(s, now_ist) for s in class_symbols)):
                     continue

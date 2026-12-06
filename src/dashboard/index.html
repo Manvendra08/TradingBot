@@ -2251,20 +2251,36 @@
     </div>
   `;
 
-                let symbolSpecific = "";
-                if (intel.symbol === "NATURALGAS" && intel.news) {
-                    const newsRows = (intel.news.items || [])
+                const renderNewsBlock = (newsObj, heading) => {
+                    if (!newsObj) return "";
+                    const newsRows = (newsObj.items || [])
                         .slice(0, 8)
                         .map(
-                            (n) => `
+                            (n) => {
+                                const safeUrl = /^https?:\/\//i.test(String(n.url || "").trim()) ? String(n.url).trim() : "";
+                                return `
       <div class="intel-news-item">
         <div class="intel-news-title">${esc(n.title || "")}</div>
         <div class="intel-news-meta">${esc(n.provider || "Source")} | ${esc(fmtDateTime(n.published_at))}</div>
-        ${n.url ? `<a class="intel-link" href="${esc(n.url)}" target="_blank" rel="noopener noreferrer">Open</a>` : ""}
+        ${safeUrl ? `<a class="intel-link" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">Open</a>` : ""}
       </div>
-    `,
+    `;
+                            },
                         )
                         .join("");
+                    return `
+      <div class="intel-section" style="margin-top:12px;">
+        <div class="intel-head">${esc(heading)}</div>
+        <div class="intel-row"><span>Items</span><strong>${esc(newsObj.count_24h ?? 0)}</strong></div>
+        <div class="intel-row"><span>News Current</span><strong>${esc(newsObj.current_news_direction || "MIXED")}</strong></div>
+        <div class="intel-row"><span>News Potential</span><strong>${esc(newsObj.potential_news_direction || "MIXED")}</strong></div>
+        <div class="intel-news-list">${newsRows || '<div class="empty">No recent news in last 24h</div>'}</div>
+      </div>
+    `;
+                };
+
+                let symbolSpecific = "";
+                if (intel.symbol === "NATURALGAS" && intel.news) {
                     let weatherSection = "";
                     if (intel.weather && intel.weather.available) {
                         const w = intel.weather;
@@ -2286,29 +2302,20 @@
       </div>
     `;
                     }
-                    symbolSpecific = `
-      <div class="intel-section">
-        <div class="intel-head">Natural Gas News (24h)</div>
-        <div class="intel-row"><span>Items</span><strong>${esc(intel.news.count_24h ?? 0)}</strong></div>
-        <div class="intel-row"><span>News Current</span><strong>${esc(intel.news.current_news_direction || "MIXED")}</strong></div>
-        <div class="intel-row"><span>News Potential</span><strong>${esc(intel.news.potential_news_direction || "MIXED")}</strong></div>
-        <div class="intel-news-list">${newsRows || '<div class="empty">No recent news in last 24h</div>'}</div>
-      </div>
-      ${weatherSection}
-    `;
-                } else if (
-                    (intel.symbol === "NIFTY" ||
-                        intel.symbol === "BANKNIFTY") &&
-                    intel.heatmap
-                ) {
-                    const movers = (intel.heatmap.top_moves || [])
-                        .slice(0, 8)
-                        .map(
-                            (m) =>
-                                `<div class="intel-row"><span>${esc(m.symbol || m.name || "-")}</span><strong>${Number(m.pchange || 0).toFixed(2)}%</strong></div>`,
-                        )
-                        .join("");
-                    symbolSpecific = `
+                    symbolSpecific = `${renderNewsBlock(intel.news, "Natural Gas News (24h)")}${weatherSection}`;
+                } else {
+                    if (
+                        (intel.symbol === "NIFTY" || intel.symbol === "BANKNIFTY") &&
+                        intel.heatmap
+                    ) {
+                        const movers = (intel.heatmap.top_moves || [])
+                            .slice(0, 8)
+                            .map(
+                                (m) =>
+                                    `<div class="intel-row"><span>${esc(m.symbol || m.name || "-")}</span><strong>${Number(m.pchange || 0).toFixed(2)}%</strong></div>`,
+                            )
+                            .join("");
+                        symbolSpecific += `
       <div class="intel-section">
         <div class="intel-head">Heatmap (ScanX)</div>
         <div class="intel-row"><span>Adv/Dec</span><strong>${esc(intel.heatmap.adv || 0)}/${esc(intel.heatmap.dec || 0)}</strong></div>
@@ -2317,6 +2324,10 @@
         ${movers || '<div class="empty">No heatmap movers</div>'}
       </div>
     `;
+                    }
+                    if (intel.news) {
+                        symbolSpecific += renderNewsBlock(intel.news, `${intel.symbol} News & Macro Catalysts`);
+                    }
                 }
 
                 let weightsHtml = "";

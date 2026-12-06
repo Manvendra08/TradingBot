@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from config.stockfut_loader import load_stockfut_config
 from src.fetchers.kite_fetcher import KiteDataClient, get_kite_data_client
@@ -137,39 +137,37 @@ class UniverseBuilder:
                 log.debug("[%s] Excluded: EVENT_BLACKOUT (%s)", sym_upper, events_dict[sym_upper])
                 continue
 
-            # Sort contracts by expiry
-            try:
-                sorted_contracts = sorted(contracts, key=lambda x: parse_date(x["expiry"]))
-            except Exception:
-                sorted_contracts = contracts
+            # Sort unexpired contracts by expiry
+            active_contracts: List[Tuple[date, Dict[str, Any]]] = []
+            for c in contracts:
+                try:
+                    exp_d = parse_date(c["expiry"])
+                    if exp_d >= asof:
+                        active_contracts.append((exp_d, c))
+                except Exception:
+                    continue
 
-            if not sorted_contracts:
+            if not active_contracts:
+                log.debug("[%s] Excluded: NO_UNEXPIRED_CONTRACT", sym_upper)
                 continue
+
+            active_contracts.sort(key=lambda x: x[0])
 
             # Contract selection: Near (current) month if >= min_sessions_near (default: 1 session left, i.e. before expiry day)
             # On Expiry Day (asof == near_expiry_date or near_sessions < min_sessions_near), trade Next Month contract.
             chosen_contract: Optional[Dict[str, Any]] = None
             chosen_sessions = 0
 
-            near_contract = sorted_contracts[0]
-            try:
-                near_expiry_date = parse_date(near_contract["expiry"])
-                near_sessions = count_trading_sessions(asof, near_expiry_date)
-            except Exception:
-                near_sessions = 0
+            near_expiry_date, near_contract = active_contracts[0]
+            near_sessions = count_trading_sessions(asof, near_expiry_date)
 
             if near_sessions >= min_sessions_near and near_expiry_date > asof:
                 chosen_contract = near_contract
                 chosen_sessions = near_sessions
-            elif len(sorted_contracts) > 1:
-                next_contract = sorted_contracts[1]
-                try:
-                    next_expiry_date = parse_date(next_contract["expiry"])
-                    next_sessions = count_trading_sessions(asof, next_expiry_date)
-                except Exception:
-                    next_sessions = 0
+            elif len(active_contracts) > 1:
+                next_expiry_date, next_contract = active_contracts[1]
                 chosen_contract = next_contract
-                chosen_sessions = next_sessions
+                chosen_sessions = count_trading_sessions(asof, next_expiry_date)
             else:
                 chosen_contract = near_contract
                 chosen_sessions = near_sessions

@@ -854,6 +854,15 @@
 
         <script src="/static/ai_insights.js"></script>
         <script>
+            function esc(s) {
+                return String(s ?? "")
+                    .replace(/&/g, "&amp;")
+                    .replace(/</g, "&lt;")
+                    .replace(/>/g, "&gt;")
+                    .replace(/"/g, "&quot;")
+                    .replace(/'/g, "&#39;");
+            }
+
             // Symbol selector → update AIInsights context
             const symSel = document.getElementById("ai-symbol-sel");
             const verdictPill = document.getElementById("ai-verdict-pill");
@@ -1031,11 +1040,12 @@
                             d.engine === "CORE_OI" ? "CORE OI" : "TIMEFRAME";
 
                         const blockStepStr = d.block_step
-                            ? `<span style="background: rgba(239, 68, 68, 0.15); color: #ef4444; border: 1px solid rgba(239, 68, 68, 0.3); padding: 2px 6px; border-radius: 4px; font-size: 10px; font-weight: 700; text-transform: uppercase; margin-right: 6px; display: inline-block;">${d.block_step}</span>`
+                            ? `<span style="background: rgba(239, 68, 68, 0.15); color: #ef4444; border: 1px solid rgba(239, 68, 68, 0.3); padding: 2px 6px; border-radius: 4px; font-size: 10px; font-weight: 700; text-transform: uppercase; margin-right: 6px; display: inline-block;">${esc(d.block_step)}</span>`
                             : "";
-                        const blockReasonStr =
+                        const blockReasonStr = esc(
                             d.block_reason ||
-                            "All pipeline checks passed successfully.";
+                            "All pipeline checks passed successfully."
+                        );
 
                         const sigScore =
                             d.signal_score !== null && d.signal_score !== undefined && d.signal_score >= 0
@@ -1043,22 +1053,22 @@
                                 : ((d.trail || []).find((s) => s.name === "signal")?.score ?? null);
 
                         return `
-          <tr class="audit-row" style="cursor: pointer; border-bottom: 1px solid var(--border); transition: background 0.15s ease;" onclick="toggleAuditDetails(${d.id})" onmouseover="this.style.background='var(--surface-2)'" onmouseout="this.style.background='transparent'">
+          <tr class="audit-row" style="cursor: pointer; border-bottom: 1px solid var(--border); transition: background 0.15s ease;" onclick="toggleAuditDetails(${Number(d.id)})" onmouseover="this.style.background='var(--surface-2)'" onmouseout="this.style.background='transparent'">
             <td style="padding: 12px 14px; white-space: nowrap;">
-              <div style="font-family: var(--mono); font-weight: 600; color: var(--text); font-size: 12px;">${timeStr}</div>
-              <div style="font-size: 10px; color: var(--text-dim);">${dateStr}</div>
+              <div style="font-family: var(--mono); font-weight: 600; color: var(--text); font-size: 12px;">${esc(timeStr)}</div>
+              <div style="font-size: 10px; color: var(--text-dim);">${esc(dateStr)}</div>
             </td>
             <td style="padding: 12px 14px; white-space: nowrap;">
               <div style="display: flex; align-items: center; gap: 8px;">
-                <span style="background: ${engineBadgeColor}20; color: ${engineBadgeColor}; border: 1px solid ${engineBadgeColor}40; padding: 2px 6px; border-radius: 4px; font-size: 9.5px; font-weight: 700; letter-spacing: 0.5px;">${engineName}</span>
-                <span style="font-weight: 700; color: var(--text); font-size: 13px;">${d.symbol}</span>
+                <span style="background: ${engineBadgeColor}20; color: ${engineBadgeColor}; border: 1px solid ${engineBadgeColor}40; padding: 2px 6px; border-radius: 4px; font-size: 9.5px; font-weight: 700; letter-spacing: 0.5px;">${esc(engineName)}</span>
+                <span style="font-weight: 700; color: var(--text); font-size: 13px;">${esc(d.symbol)}</span>
               </div>
             </td>
             <td style="padding: 12px 14px; white-space: nowrap;">
               <div style="display: inline-flex; align-items: center; gap: 6px; background: ${actionBg}; border: 1px solid ${actionColor}40; padding: 3px 8px; border-radius: 6px;">
-                <span style="color: ${actionColor}; font-weight: 700; font-size: 11px;">${d.action}</span>
+                <span style="color: ${actionColor}; font-weight: 700; font-size: 11px;">${esc(d.action)}</span>
                 <span style="color: var(--text-dim); font-size: 10px;">•</span>
-                <span style="color: var(--text); font-weight: 600; font-size: 11px;">${dirText}</span>
+                <span style="color: var(--text); font-weight: 600; font-size: 11px;">${esc(dirText)}</span>
               </div>
             </td>
             <td style="padding: 12px 14px; white-space: nowrap;">
@@ -1075,10 +1085,10 @@
               </div>
             </td>
             <td style="text-align: center; padding: 12px 14px;">
-              <button id="trail-btn-${d.id}" class="btn" style="padding: 3px 10px; font-size: 11px; cursor: pointer; background: var(--surface-2); border: 1px solid var(--border); color: var(--text); border-radius: 4px;">Details ▾</button>
+              <button id="trail-btn-${Number(d.id)}" class="btn" style="padding: 3px 10px; font-size: 11px; cursor: pointer; background: var(--surface-2); border: 1px solid var(--border); color: var(--text); border-radius: 4px;">Details ▾</button>
             </td>
           </tr>
-          <tr id="audit-details-${d.id}" style="display: none; background: var(--surface-2);">
+          <tr id="audit-details-${Number(d.id)}" style="display: none; background: var(--surface-2);">
             <td colspan="6" style="padding: 16px; border-bottom: 1px solid var(--border);">
               <div style="display: flex; flex-direction: column; gap: 12px; text-align: left;">
                 <div style="font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: var(--text-dim); font-weight: 700;">Decision Audit Trail Details</div>
@@ -1092,11 +1102,11 @@
                           return `
                       <div style="background: var(--bg); padding: 10px; border-radius: 6px; border-left: 3px solid ${step.passed ? "var(--green)" : "var(--red)"};">
                         <div style="display: flex; justify-content: space-between; margin-bottom: 4px; font-weight: 600; font-size: 12px;">
-                          <span>${stepPassBadge} Step: ${step.name.toUpperCase()}</span>
-                          <span style="font-family: var(--mono); ${stepPassClass}">Score: ${step.score !== -1 ? step.score : "—"}</span>
+                          <span>${stepPassBadge} Step: ${esc((step.name || "").toUpperCase())}</span>
+                          <span style="font-family: var(--mono); ${stepPassClass}">Score: ${step.score !== -1 ? esc(step.score) : "—"}</span>
                         </div>
                         <div style="font-size: 11px; color: var(--text-dim); line-height: 1.4; word-break: break-word;">
-                          ${step.reason}
+                          ${esc(step.reason)}
                         </div>
                       </div>
                     `;

@@ -84,8 +84,9 @@ def authorize_broker_execution(
 
     # ── 3. Global Trading Pause Gate ───────────────────────────────────────
     # When trading is paused, new entries are blocked (both real and shadow).
-    # Protective exits and protective GTT placements bypass this gate to avoid trapping open risk on the broker.
-    is_protective_op = operation in ("EXIT", "GTT_PROTECTION", "PROTECTIVE_GTT")
+    # Protective exits, protective GTT placements, and read-only startup reconciliation
+    # bypass this gate to avoid trapping open risk on the broker.
+    is_protective_op = operation in ("EXIT", "GTT_PROTECTION", "PROTECTIVE_GTT", "RECONCILE")
     if not is_protective_op and config.get("trading_paused", True):
         return ExecutionAuthorization(
             is_authorized=False,
@@ -103,9 +104,7 @@ def authorize_broker_execution(
 
     if is_stockfut:
         from config.runtime_config import is_stockfut_live_enabled
-        from config.stockfut_loader import load_stockfut_config
-        sf_cfg = load_stockfut_config()
-        if not is_protective_op and not (is_stockfut_live_enabled() or sf_cfg.get("stockfut_live_enabled", False)):
+        if not is_protective_op and not is_stockfut_live_enabled():
             return ExecutionAuthorization(
                 is_authorized=False,
                 is_shadow=False,
@@ -135,14 +134,12 @@ def authorize_broker_execution(
     # a symbol that was removed from the monitor list while a trade was open.
     # Kill switches (shadow mode, broker disabled) still block ALL operations.
     from config.runtime_config import get_symbol_execution_target
-    if operation != "EXIT":
+    if not is_protective_op:
         if is_stockfut:
+            from config.runtime_config import is_stockfut_live_enabled
             targets = config.get("symbol_execution_targets")
             explicit_target = targets.get(symbol) if (isinstance(targets, dict) and symbol in targets) else None
-            stockfut_enabled = (
-                "STOCKFUT" in enabled_symbols
-                and get_symbol_execution_target("STOCKFUT", config) in ("both", "broker")
-            )
+            stockfut_enabled = is_stockfut_live_enabled()
             symbol_allowed = (
                 (symbol in enabled_symbols or stockfut_enabled)
                 and (
@@ -167,7 +164,7 @@ def authorize_broker_execution(
             )
 
     expiry_str = scan_context.get("expiry") if isinstance(scan_context, dict) else None
-    if not _is_market_open(symbol, expiry_str=expiry_str, operation=operation):
+    if operation != "RECONCILE" and not _is_market_open(symbol, expiry_str=expiry_str, operation=operation):
         return ExecutionAuthorization(
             is_authorized=False,
             is_shadow=False,
@@ -194,7 +191,10 @@ def authorize_broker_execution(
 
             with get_conn(read_only=True) as conn:
                 r1 = conn.execute(
-                    "SELECT COALESCE(SUM(pnl_rupees), 0) AS total FROM live_trades WHERE closed_at >= ? AND (broker_status != 'SHADOW' OR broker_status IS NULL)",
+                    "SELECT COALESCE(SUM(pnl_rupees), 0) AS total FROM live_trades "
+                    "WHERE closed_at >= ? "
+                    "AND (trade_status IS NULL OR UPPER(trade_status) != 'SHADOW') "
+                    "AND (broker_status IS NULL OR UPPER(broker_status) != 'SHADOW')",
                     (today_start_utc,)
                 ).fetchone()
                 single_realized = float(r1["total"]) if r1 else 0.0

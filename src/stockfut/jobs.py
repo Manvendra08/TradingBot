@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -44,8 +45,8 @@ from src.models.schema import (
 )
 from src.stockfut.executor import LiveExecutor, PaperExecutor
 from src.stockfut.exits import evaluate_future_exit
-from src.stockfut.features import compute_features, market_regime
-from src.stockfut.levels import build_zones
+from src.stockfut.features import compute_atr, compute_features, market_regime
+from src.stockfut.levels import build_zones, nearest_zone
 from src.stockfut.portfolio_risk import check_entry
 from src.stockfut.reconcile import (
     base_symbol_from_fut,
@@ -64,10 +65,38 @@ from src.stockfut.setups import (
     stock_bias,
     WatchRow,
 )
-from src.stockfut.universe import UniverseBuilder
+from src.stockfut.universe import UniverseBuilder, parse_date
 
 log = logging.getLogger("stockfut.jobs")
 IST = timezone(timedelta(hours=5, minutes=30))
+_EXECUTION_LOCK = threading.RLock()
+
+
+def _resolve_trade_atr(trade: Dict[str, Any]) -> float:
+    """Resolve stored ATR for an open trade (watchlist/snapshot fallback to SL distance)."""
+    if trade.get("atr"):
+        try:
+            v = float(trade["atr"])
+            if v > 0:
+                return v
+        except (TypeError, ValueError):
+            pass
+    snap_id = trade.get("snapshot_id")
+    if snap_id:
+        try:
+            from src.models.schema import get_read_conn
+            with get_read_conn() as conn:
+                row = conn.execute(
+                    "SELECT atr FROM stockfut_watchlist WHERE snapshot_id = ? LIMIT 1",
+                    (snap_id,),
+                ).fetchone()
+                if row and row["atr"] and float(row["atr"]) > 0:
+                    return float(row["atr"])
+        except Exception:
+            pass
+    entry_px = float(trade.get("entry_price") or 0.0)
+    init_sl = float(trade.get("initial_sl") or trade.get("sl") or 0.0)
+    return abs(entry_px - init_sl) if (entry_px > 0 and init_sl > 0 and entry_px != init_sl) else 10.0
 
 
 def is_weekday(dt: Optional[datetime] = None) -> bool:
@@ -298,12 +327,19 @@ def job_stockfut_morning_execution() -> None:
     """
     if not is_trading_day():
         return
+    with _EXECUTION_LOCK:
+        _run_morning_execution_locked()
+
+
+def _run_morning_execution_locked() -> None:
     log.info("[STOCKFUT 09:30] Starting morning execution routine...")
 
     cfg = load_stockfut_config()
     client = get_kite_data_client()
     paper_exec = PaperExecutor(cfg=cfg)
     live_exec = LiveExecutor(cfg=cfg, kite_client=client)
+    now_ist = datetime.now(IST)
+    today_date = now_ist.date()
 
     # Step 1: Execute Daily Exits first (routed by trade mode)
     open_trades = get_open_stockfut_trades()
@@ -312,16 +348,113 @@ def job_stockfut_morning_execution() -> None:
         symbols = [t["tradingsymbol"] for t in open_trades]
         quotes = client.get_futures_quotes(symbols)
 
+        try:
+            ban_list = fetch_ban_list()
+        except Exception:
+            ban_list = set()
+        try:
+            events_dict = fetch_events(days=1)
+        except Exception:
+            events_dict = {}
+        try:
+            current_regime = _compute_live_regime(client)
+        except Exception:
+            current_regime = None
+
         for trade in open_trades:
             tsym = trade["tradingsymbol"]
+            sym = str(trade["symbol"]).upper()
             q = quotes.get(tsym)
-            if not q:
+            if not q or float(q.get("price") or 0.0) <= 0.0:
                 continue
-            dec = evaluate_future_exit(trade=trade, market=q)
+
+            ltp = float(q["price"])
+            ohlc = q.get("ohlc") or {}
+            est_atr = _resolve_trade_atr(trade)
+
+            # Check if trade was opened prior to today before applying today's OHL gap/wick
+            entered_prior_day = True
+            try:
+                if trade.get("entry_time"):
+                    entered_prior_day = parse_date(str(trade["entry_time"])) < today_date
+            except Exception:
+                pass
+
+            market_ctx: Dict[str, Any] = {
+                "price": ltp,
+                "bid": float(q.get("bid") or ltp),
+                "ask": float(q.get("ask") or ltp),
+                "atr": est_atr,
+            }
+            if entered_prior_day and ohlc:
+                if float(ohlc.get("open") or 0.0) > 0:
+                    market_ctx["open"] = float(ohlc["open"])
+                if float(ohlc.get("high") or 0.0) > 0:
+                    market_ctx["high"] = float(ohlc["high"])
+                if float(ohlc.get("low") or 0.0) > 0:
+                    market_ctx["low"] = float(ohlc["low"])
+
+            # Fetch last completed daily cash bar & support/resistance level for THESIS_BREAK / TRAIL / REGIME_TURN
+            last_daily_bar: Optional[Dict[str, Any]] = None
+            daily_support_level: Optional[float] = None
+            try:
+                tok = client.resolve_instrument_token(sym)
+                if tok:
+                    raw_daily = client.get_historical_candles(
+                        instrument_token=tok,
+                        interval="day",
+                        from_date=now_ist - timedelta(days=120),
+                        to_date=now_ist,
+                    )
+                    completed_daily = []
+                    for b in raw_daily or []:
+                        try:
+                            if b.get("date") and parse_date(b["date"]) >= today_date:
+                                continue
+                        except Exception:
+                            pass
+                        completed_daily.append(b)
+                    if completed_daily:
+                        last_daily_bar = completed_daily[-1]
+                        bar_atr = compute_atr(completed_daily, 14) or est_atr
+                        zones = build_zones(completed_daily, atr=bar_atr)
+                        side_u = str(trade.get("side", "LONG")).upper()
+                        zone_side = "SUPPORT" if side_u in ("LONG", "BUY") else "RESISTANCE"
+                        ref_close = float(last_daily_bar.get("close") or ltp)
+                        nz = nearest_zone(zones, price=ref_close, side=zone_side)
+                        if nz:
+                            daily_support_level = nz.high if zone_side == "SUPPORT" else nz.low
+            except Exception as bar_exc:
+                log.debug("[STOCKFUT 09:30] Daily context lookup skipped for %s: %s", sym, bar_exc)
+
+            dec = evaluate_future_exit(
+                trade=trade,
+                market=market_ctx,
+                now=now_ist,
+                ban_list=ban_list,
+                events_dict=events_dict,
+                regime=current_regime,
+                last_daily_bar=last_daily_bar,
+                daily_support_level=daily_support_level,
+                cfg=cfg,
+            )
             if dec:
                 log.info("[STOCKFUT 09:30] Trade #%d (%s) triggered %s (%s)", trade["id"], tsym, dec.rule, dec.action)
                 ex = live_exec if str(trade.get("mode", "")).upper() in ("LIVE", "SHADOW") else paper_exec
-                ex.apply_exit(trade["id"], decision=dec, quote=q)
+                applied = ex.apply_exit(trade["id"], decision=dec, quote=q, asof=now_ist)
+                if applied:
+                    try:
+                        updated = get_stockfut_trade_by_id(trade["id"]) or trade
+                        ev_type = "SL_HIT" if dec.rule in ("HARD_STOP", "GAP_THROUGH") else dec.rule
+                        payload = {
+                            **updated,
+                            "direction": updated.get("side", trade.get("side", "")),
+                            "realized_pnl": float(updated.get("pnl", 0.0) or 0.0),
+                            "exit_price": float(updated.get("exit_price") or ltp),
+                        }
+                        send_trade_event_alert(ev_type, payload, detail=dec.reason)
+                    except Exception as alert_exc:
+                        log.warning("[STOCKFUT 09:30] Exit alert failed for #%d: %s", trade["id"], alert_exc)
 
     # Step 2: Short buffer to allow fills to settle in position book
     time.sleep(2)
@@ -527,7 +660,11 @@ def job_stockfut_midday_retry() -> None:
     """
     if not is_trading_day():
         return
+    with _EXECUTION_LOCK:
+        _run_midday_retry_locked()
 
+
+def _run_midday_retry_locked() -> None:
     rt_cfg = load_runtime_config()
     if rt_cfg.get("trading_paused", False):
         return
@@ -673,7 +810,22 @@ def _run_eod_scan_pipeline(persist: bool = True, asof_time: str = "19:30:00") ->
     asof_str = asof.strftime("%Y-%m-%d")
     equity = float(cfg.get("capital_reference", 10000000.0))
 
-    universe = builder.build_universe(asof=asof, capital=equity)
+    futures_quotes_map: Dict[str, Dict[str, Any]] = {}
+    try:
+        all_fut = client.list_stock_futures()
+        tsyms = [c["tradingsymbol"] for c in all_fut if c.get("tradingsymbol")]
+        for idx in range(0, len(tsyms), 200):
+            batch = client.get_futures_quotes(tsyms[idx:idx + 200])
+            if isinstance(batch, dict):
+                futures_quotes_map.update(batch)
+    except Exception as q_exc:
+        log.debug("[STOCKFUT EOD] Bulk futures quote pre-fetch skipped: %s", q_exc)
+
+    universe = builder.build_universe(
+        asof=asof,
+        capital=equity,
+        futures_quotes_map=futures_quotes_map or None,
+    )
     if not universe:
         return [], "NEUTRAL", asof_str
 
@@ -909,7 +1061,7 @@ def _evaluate_intraday_paper_exits(now_dt: Optional[datetime] = None) -> None:
             continue
 
         ltp = float(q["price"])
-        est_atr = abs(float(trade["entry_price"]) - float(trade.get("initial_sl", trade["sl"]))) or 10.0
+        est_atr = _resolve_trade_atr(trade)
         intraday_market = {
             "price": ltp,
             "bid": float(q.get("bid") or ltp),
@@ -925,27 +1077,34 @@ def _evaluate_intraday_paper_exits(now_dt: Optional[datetime] = None) -> None:
             trade["id"], tsym, dec.rule, dec.action, ltp,
         )
         ex = live_exec if str(trade.get("mode", "")).upper() in ("LIVE", "SHADOW") else paper_exec
-        ex.apply_exit(trade["id"], decision=dec, quote=q, asof=now_ist)
+        applied = ex.apply_exit(trade["id"], decision=dec, quote=q, asof=now_ist)
 
-        try:
-            updated = get_stockfut_trade_by_id(trade["id"]) or trade
-            ev_type = "SL_HIT" if dec.rule == "HARD_STOP" else dec.rule
-            payload = {
-                **updated,
-                "realized_pnl": float(updated.get("pnl", 0.0) or 0.0),
-                "exit_price": float(updated.get("exit_price") or ltp),
-            }
-            send_trade_event_alert(ev_type, payload, detail=dec.reason)
-        except Exception as e:
-            log.warning("[STOCKFUT INTRADAY] Exit alert failed for #%d: %s", trade["id"], e)
+        if applied:
+            try:
+                updated = get_stockfut_trade_by_id(trade["id"]) or trade
+                ev_type = "SL_HIT" if dec.rule == "HARD_STOP" else dec.rule
+                payload = {
+                    **updated,
+                    "direction": updated.get("side", trade.get("side", "")),
+                    "realized_pnl": float(updated.get("pnl", 0.0) or 0.0),
+                    "exit_price": float(updated.get("exit_price") or ltp),
+                }
+                send_trade_event_alert(ev_type, payload, detail=dec.reason)
+            except Exception as e:
+                log.warning("[STOCKFUT INTRADAY] Exit alert failed for #%d: %s", trade["id"], e)
 
 
 def job_stockfut_reconcile() -> None:
     """15-minute periodic broker reconciliation + intraday exit monitor."""
     if not is_trading_day():
         return
-    reconcile_periodic()
-    _evaluate_intraday_paper_exits()
+    now_ist = datetime.now(IST)
+    # Yield the 09:30 execution window so morning exits/entries never race with 15m reconcile
+    if now_ist.hour == 9 and 29 <= now_ist.minute <= 32:
+        return
+    with _EXECUTION_LOCK:
+        reconcile_periodic()
+        _evaluate_intraday_paper_exits(now_dt=now_ist)
 
 
 def register_stockfut_jobs(scheduler: Any) -> None:

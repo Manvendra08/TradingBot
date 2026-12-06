@@ -18,7 +18,7 @@ STRATEGY_TYPES = {
 }
 
 # ── Allowed Symbols (NSE indices & MCX commodities) ─────────────────────────────
-ALLOWED_SYMBOLS = {"NIFTY", "BANKNIFTY", "FINNIFTY", "SENSEX", "NATURALGAS", "CRUDEOIL", "GOLD", "SILVER"}
+ALLOWED_SYMBOLS = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "NATURALGAS", "CRUDEOIL", "GOLD", "SILVER"}
 
 # ── Book-Level & Symbol-Level Risk Caps ────────────────────────────
 # MAX_BOOK_MARGIN: documented combined margin cap per multi-leg book (₹6L),
@@ -42,6 +42,8 @@ MIN_WING_WIDTH_PCT = {
     "FINNIFTY": 0.005,    # >= 0.50% (~120 pts)
     "MIDCPNIFTY": 0.005,  # >= 0.50% (~60 pts)
     "SENSEX": 0.0055,     # >= 0.55% (~396 pts at 72k spot, aligns with 400-500 pt wings)
+    "GOLD": 0.005,        # >= 0.50%
+    "SILVER": 0.005,      # >= 0.50%
     "DEFAULT": 0.005,     # >= 0.50%
 }
 
@@ -54,13 +56,15 @@ MIN_WING_WIDTH_POINTS = {
     "SENSEX": 400.0,      # SENSEX 200 pt wings are too narrow; require >= 400 pts (ideally 500+)
     "NATURALGAS": 5.0,    # Natural Gas strike interval is 5.0 pts
     "CRUDEOIL": 50.0,     # Crude Oil strike interval is 50-100 pts
+    "GOLD": 500.0,        # Gold wing floor aligned with decision_matrix.json
+    "SILVER": 1000.0,     # Silver wing floor aligned with decision_matrix.json
     "DEFAULT": 50.0,
 }
 
 # Minimum net credit collected as a fraction of wing width (e.g. 0.25 = collect at least 25% of spread width)
 MIN_CREDIT_TO_WIDTH_RATIO = 0.20
 
-# Maximum insurance cost: Long hedge legs cannot consume more than 50% of gross premium collected on short legs.
+# Maximum insurance cost: Long hedge legs cannot consume more than 60% of gross premium collected on short legs (55% for NATURALGAS).
 # Per-symbol overrides live in MAX_HEDGE_COST_RATIO_BY_SYMBOL.
 MAX_HEDGE_COST_RATIO = 0.60
 MAX_HEDGE_COST_RATIO_BY_SYMBOL: dict[str, float] = {
@@ -74,7 +78,7 @@ MAX_HEDGE_COST_RATIO_BY_SYMBOL: dict[str, float] = {
 def get_max_hedge_cost_ratio(symbol: str = "") -> float:
     """Return the insurance-debit ceiling (fraction of gross credit) for *symbol*.
 
-    Falls back to MAX_HEDGE_COST_RATIO (0.50) for unlisted symbols.
+    Falls back to MAX_HEDGE_COST_RATIO (0.60) for unlisted symbols.
     """
     base = str(symbol or "").upper().strip().split()[0]
     return MAX_HEDGE_COST_RATIO_BY_SYMBOL.get(base, MAX_HEDGE_COST_RATIO)

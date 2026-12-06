@@ -65,56 +65,63 @@ def evaluate_future_exit(
     side = str(trade.get("side", "LONG")).upper()
     is_long = side in ("LONG", "BUY")
 
-    lots = int(trade.get("lots", 2))
-    t1_lots = int(trade.get("t1_lots", lots // 2))
-    t2_lots = int(trade.get("t2_lots", lots - t1_lots))
-    remaining_qty = int(trade.get("remaining_qty", lots * int(trade.get("lot_size", 1))))
-    lot_size = int(trade.get("lot_size", 1))
+    lots = int(trade.get("lots") or 2)
+    t1_lots_raw = trade.get("t1_lots")
+    t1_lots = int(t1_lots_raw) if t1_lots_raw is not None else (lots // 2)
+    t2_lots_raw = trade.get("t2_lots")
+    t2_lots = int(t2_lots_raw) if t2_lots_raw is not None else (lots - t1_lots)
+    lot_size = int(trade.get("lot_size") or 1)
+    rem_qty_raw = trade.get("remaining_qty")
+    remaining_qty = int(rem_qty_raw) if rem_qty_raw is not None else (lots * lot_size)
     remaining_lots = max(1, remaining_qty // lot_size) if lot_size > 0 else 1
 
-    entry_price = float(trade.get("entry_price", 0.0))
-    current_sl = float(trade.get("sl", 0.0))
-    t1_price = float(trade.get("t1", 0.0))
-    t2_price = float(trade.get("t2", 0.0))
-    atr = float(trade.get("atr", market.get("atr", 10.0)))
-    status = str(trade.get("status", "OPEN")).upper()
+    entry_price = float(trade.get("entry_price") or 0.0)
+    current_sl = float(trade.get("sl") or 0.0)
+    t1_price = float(trade.get("t1") or 0.0)
+    t2_price = float(trade.get("t2") or 0.0)
+    atr = float(trade.get("atr") or market.get("atr") or 10.0)
+    status = str(trade.get("status") or "OPEN").upper()
 
-    ltp = float(market.get("price", 0.0))
-    low = float(market.get("low", ltp))
-    high = float(market.get("high", ltp))
-    open_p = float(market.get("open", ltp))
+    ltp = float(market.get("price") or 0.0)
+    low = float(market.get("low") or ltp)
+    high = float(market.get("high") or ltp)
+    open_p = float(market.get("open") or ltp)
+
+    if ltp <= 0:
+        return None
 
     # 1. HARD_STOP
-    if is_long and (ltp <= current_sl or low <= current_sl):
-        return ExitDecision(
-            rule="HARD_STOP",
-            action="EXIT_ALL",
-            lots=remaining_lots,
-            reason=f"Price traded through SL ({ltp:.2f} <= {current_sl:.2f})",
-        )
-    elif not is_long and (ltp >= current_sl or high >= current_sl):
-        return ExitDecision(
-            rule="HARD_STOP",
-            action="EXIT_ALL",
-            lots=remaining_lots,
-            reason=f"Price traded through SL ({ltp:.2f} >= {current_sl:.2f})",
-        )
+    if current_sl > 0:
+        if is_long and (ltp <= current_sl or low <= current_sl):
+            return ExitDecision(
+                rule="HARD_STOP",
+                action="EXIT_ALL",
+                lots=remaining_lots,
+                reason=f"Price traded through SL ({ltp:.2f} <= {current_sl:.2f})",
+            )
+        elif not is_long and (ltp >= current_sl or high >= current_sl):
+            return ExitDecision(
+                rule="HARD_STOP",
+                action="EXIT_ALL",
+                lots=remaining_lots,
+                reason=f"Price traded through SL ({ltp:.2f} >= {current_sl:.2f})",
+            )
 
-    # 2. GAP_THROUGH (Open price jumped beyond SL)
-    if is_long and open_p <= current_sl:
-        return ExitDecision(
-            rule="GAP_THROUGH",
-            action="EXIT_ALL",
-            lots=remaining_lots,
-            reason=f"Opened beyond SL ({open_p:.2f} <= {current_sl:.2f})",
-        )
-    elif not is_long and open_p >= current_sl:
-        return ExitDecision(
-            rule="GAP_THROUGH",
-            action="EXIT_ALL",
-            lots=remaining_lots,
-            reason=f"Opened beyond SL ({open_p:.2f} >= {current_sl:.2f})",
-        )
+        # 2. GAP_THROUGH (Open price jumped beyond SL)
+        if is_long and open_p <= current_sl:
+            return ExitDecision(
+                rule="GAP_THROUGH",
+                action="EXIT_ALL",
+                lots=remaining_lots,
+                reason=f"Opened beyond SL ({open_p:.2f} <= {current_sl:.2f})",
+            )
+        elif not is_long and open_p >= current_sl:
+            return ExitDecision(
+                rule="GAP_THROUGH",
+                action="EXIT_ALL",
+                lots=remaining_lots,
+                reason=f"Opened beyond SL ({open_p:.2f} >= {current_sl:.2f})",
+            )
 
     # 3. THESIS_BREAK (Evaluated on last completed daily bar at 09:30)
     if last_daily_bar:
@@ -152,7 +159,7 @@ def evaluate_future_exit(
         )
 
     # 5. T1_HIT (Reaches T1, only if status is still OPEN)
-    if status == "OPEN":
+    if status == "OPEN" and t1_price > 0:
         t1_touched = (ltp >= t1_price or high >= t1_price) if is_long else (ltp <= t1_price or low <= t1_price)
         if t1_touched:
             # Move runner stop to entry - 0.25 * atr (for long) or entry + 0.25 * atr (for short)
@@ -167,14 +174,15 @@ def evaluate_future_exit(
             )
 
     # 6. T2_HIT (Reaches T2, applies to remaining position)
-    t2_touched = (ltp >= t2_price or high >= t2_price) if is_long else (ltp <= t2_price or low <= t2_price)
-    if t2_touched:
-        return ExitDecision(
-            rule="T2_HIT",
-            action="EXIT_ALL",
-            lots=remaining_lots,
-            reason=f"Target 2 reached at {t2_price:.2f}; exit remaining {remaining_lots} lots",
-        )
+    if t2_price > 0:
+        t2_touched = (ltp >= t2_price or high >= t2_price) if is_long else (ltp <= t2_price or low <= t2_price)
+        if t2_touched:
+            return ExitDecision(
+                rule="T2_HIT",
+                action="EXIT_ALL",
+                lots=remaining_lots,
+                reason=f"Target 2 reached at {t2_price:.2f}; exit remaining {remaining_lots} lots",
+            )
 
     # 7. TRAIL (After T1 hit, daily close below last swing low or support zone)
     if status == "PARTIAL" and last_daily_bar:

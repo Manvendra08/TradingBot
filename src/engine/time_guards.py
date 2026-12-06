@@ -63,6 +63,34 @@ US_EASTERN = pytz.timezone("America/New_York")
 _EIA_WEEKDAY = 3    # Thursday (0=Monday)
 _EIA_WINDOW  = 15   # minutes either side of the announcement
 
+REVISED_CAS_EFFECTIVE_DATE = date(2026, 12, 7)
+
+
+def is_revised_cas_active(dt: datetime | None = None) -> bool:
+    """Return True from Monday Dec 7, 2026 onward (SEBI revised CAS schedule)."""
+    if dt is None:
+        dt = datetime.now(IST)
+    elif dt.tzinfo is None:
+        dt = IST.localize(dt)
+    return dt.date() >= REVISED_CAS_EFFECTIVE_DATE
+
+
+def get_nse_fno_close_time(
+    dt: datetime | None = None,
+    is_expiring_index: bool = False,
+) -> tuple[int, int]:
+    """Return NSE/BSE F&O close (hour, minute) in IST.
+
+    - Until Dec 4, 2026: 15:40 IST for all F&O.
+    - From Dec 7, 2026 onward (Circular HO/47/11/11(3)2025-MRD-POD2/I/23843/2026):
+      * Expiring index contracts on expiry day stop trading at 15:30 IST.
+      * All other F&O (non-expiring index + stock F&O) trade until 15:45 IST.
+    """
+    if not is_revised_cas_active(dt):
+        return (15, 40)
+    return (15, 30) if is_expiring_index else (15, 45)
+
+
 def get_mcx_close_time(dt: datetime | None = None) -> tuple[int, int]:
     """Return MCX close time (hour, minute) in IST.
     
@@ -74,6 +102,8 @@ def get_mcx_close_time(dt: datetime | None = None) -> tuple[int, int]:
         dt = datetime.now(IST)
     elif dt.tzinfo is None:
         dt = dt.replace(tzinfo=IST)
+    else:
+        dt = dt.astimezone(IST)
     et_dt = dt.astimezone(US_EASTERN)
     is_dst = bool(et_dt.dst())
     return (23, 30) if is_dst else (23, 55)
@@ -89,6 +119,9 @@ def get_eia_announcement_time(dt: datetime | None = None) -> tuple[int, int]:
         dt = datetime.now(IST)
     elif dt.tzinfo is None:
         dt = dt.replace(tzinfo=IST)
+    else:
+        # Already timezone-aware, convert to IST if needed
+        dt = dt.astimezone(IST)
     et_dt = dt.astimezone(US_EASTERN)
     is_dst = bool(et_dt.dst())
     return (20, 0) if is_dst else (21, 0)
@@ -374,19 +407,26 @@ def is_trading_allowed_now(symbol: str, expiry_str: str | None = None, operation
                         if (h, m) >= (20, 0):
                             return False, "Expiry day entry cutoff (after 20:00 IST for MCX on expiry day)"
                 elif is_index_fno:
-                    # Index F&O: trade until 15:40 (CAS closes); applies to
-                    # both ENTRY (or Window 2 cuts it earlier at 15:25) and EXIT.
-                    if (h, m) >= (15, 40):
-                        return False, f"Expiry day trading cutoff (after 15:40 IST for Index F&O on expiry day)"
+                    # Index F&O expiry day: 15:40 IST before Dec 7, 2026;
+                    # 15:30 IST from Dec 7, 2026 onward (expiring index contracts halt at 15:30).
+                    idx_cutoff = get_nse_fno_close_time(now, is_expiring_index=True)
+                    if (h, m) >= idx_cutoff:
+                        return (
+                            False,
+                            f"Expiry day trading cutoff (after {idx_cutoff[0]:02d}:{idx_cutoff[1]:02d} IST for Index F&O on expiry day)",
+                        )
                 else:
-                    # F&O stocks & other NSE: entries cut at 15:25 (CAS),
-                    # protective exits permitted until the 15:40 session close.
-                    cutoff = (15, 40) if operation == "EXIT" else (15, 25)
+                    # F&O stocks & other NSE: before Dec 7 -> 15:25 ENTRY / 15:40 EXIT;
+                    # from Dec 7 onward -> 15:30 ENTRY / 15:45 EXIT.
+                    if is_revised_cas_active(now):
+                        cutoff = (15, 45) if operation == "EXIT" else (15, 30)
+                    else:
+                        cutoff = (15, 40) if operation == "EXIT" else (15, 25)
                     if (h, m) >= cutoff:
                         return False, (
-                            "Expiry day exit cutoff (after 15:40 IST for NSE on expiry day)"
+                            f"Expiry day exit cutoff (after {cutoff[0]:02d}:{cutoff[1]:02d} IST for NSE on expiry day)"
                             if operation == "EXIT"
-                            else "Expiry day trading cutoff (after 15:25 IST for NSE on expiry day)"
+                            else f"Expiry day trading cutoff (after {cutoff[0]:02d}:{cutoff[1]:02d} IST for NSE on expiry day)"
                         )
 
         return True, ""

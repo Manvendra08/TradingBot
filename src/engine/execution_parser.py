@@ -18,6 +18,7 @@ class ParsedExecution:
     legs: list[dict[str, Any]] = field(default_factory=list)
     net_credit: float = 0.0
     max_risk: float = 0.0
+    max_loss: float = 0.0
 
 
 def parse_llm_execution(raw_response: dict[str, Any] | str | None, underlying: float = 0.0) -> ParsedExecution:
@@ -106,8 +107,11 @@ def parse_llm_execution(raw_response: dict[str, Any] | str | None, underlying: f
                 action=action,
             )
 
+        raw_entry_prem = leg.get("entry_premium")
+        if raw_entry_prem is None:
+            raw_entry_prem = leg.get("premium", 0.0)
         try:
-            entry_premium = float(leg.get("entry_premium", 0.0))
+            entry_premium = float(raw_entry_prem or 0.0)
         except (ValueError, TypeError):
             entry_premium = 0.0
 
@@ -116,17 +120,35 @@ def parse_llm_execution(raw_response: dict[str, Any] | str | None, underlying: f
         except (ValueError, TypeError):
             delta = 0.0
 
-        validated_legs.append({
+        leg_dict: dict[str, Any] = {
             "action": leg_action,
+            "side": leg_action,
             "strike": strike,
             "option_type": option_type,
             "ratio": ratio,
             "entry_premium": max(0.0, entry_premium),
             "delta": delta,
-        })
+        }
+        leg_expiry = leg.get("expiry")
+        if leg_expiry:
+            leg_dict["expiry"] = str(leg_expiry).strip()
+        validated_legs.append(leg_dict)
 
-    net_credit = float(raw_response.get("net_credit", 0.0) or 0.0)
-    max_risk = float(raw_response.get("max_risk", 0.0) or 0.0)
+    raw_net_credit = raw_response.get("net_credit")
+    if raw_net_credit is None:
+        raw_net_credit = raw_response.get("net_premium", 0.0)
+    try:
+        net_credit = float(raw_net_credit or 0.0)
+    except (ValueError, TypeError):
+        net_credit = 0.0
+
+    raw_risk = raw_response.get("max_risk")
+    if raw_risk is None:
+        raw_risk = raw_response.get("max_loss", 0.0)
+    try:
+        max_risk = float(raw_risk or 0.0)
+    except (ValueError, TypeError):
+        max_risk = 0.0
 
     return ParsedExecution(
         is_valid=True,
@@ -136,4 +158,5 @@ def parse_llm_execution(raw_response: dict[str, Any] | str | None, underlying: f
         legs=validated_legs,
         net_credit=net_credit,
         max_risk=max_risk,
+        max_loss=max_risk,
     )

@@ -411,7 +411,8 @@ CREATE TABLE IF NOT EXISTS multi_leg_trades (
     trade_mode TEXT DEFAULT 'PAPER',
     structural_invalidation_spot REAL,
     initial_sl_underlying REAL,
-    config_version INTEGER
+    config_version INTEGER,
+    is_pnl_corrupted INTEGER DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS multi_leg_legs (
@@ -618,13 +619,37 @@ CREATE INDEX IF NOT EXISTS idx_stockfut_decisions_sym ON stockfut_decisions (sym
 
 @contextlib.contextmanager
 def get_read_conn(*args, **kwargs):
-    """Read-only context manager that does NOT commit on exit."""
-    conn = sqlite3.connect(DB_PATH, detect_types=sqlite3.PARSE_DECLTYPES, timeout=30.0)
-    conn.row_factory = sqlite3.Row
+    """Read-only context manager with WAL/busy_timeout/retries that does NOT commit on exit."""
+    max_attempts = 5
+    conn = None
+    for attempt in range(max_attempts):
+        try:
+            conn = sqlite3.connect(DB_PATH, detect_types=sqlite3.PARSE_DECLTYPES, timeout=60.0)
+            conn.execute("PRAGMA busy_timeout = 60000")
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA query_only = ON")
+            conn.row_factory = sqlite3.Row
+            break
+        except sqlite3.OperationalError as oe:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = None
+            err_msg = str(oe).lower()
+            if ("locked" in err_msg or "busy" in err_msg) and attempt < max_attempts - 1:
+                time.sleep(0.15 * (attempt + 1))
+                continue
+            raise
     try:
         yield conn
     finally:
-        conn.close()
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 @contextlib.contextmanager
@@ -899,18 +924,28 @@ def init_db() -> None:
                         (migration_id, datetime.now(timezone.utc).isoformat()),
                     )
                     conn.commit()
+                except sqlite3.IntegrityError as ie:
+                    log.warning("Migration %s skipped due to integrity constraint: %s", migration_id, ie)
+                    conn.execute(
+                        "INSERT OR IGNORE INTO schema_migrations (migration_id, applied_at) VALUES (?, ?)",
+                        (migration_id, datetime.now(timezone.utc).isoformat()),
+                    )
+                    conn.commit()
                 except sqlite3.OperationalError as e:
-                    if "duplicate column" not in str(e).lower():
+                    err_l = str(e).lower()
+                    if "duplicate column" not in err_l and "already exists" not in err_l:
                         raise
+                    conn.execute(
+                        "INSERT OR IGNORE INTO schema_migrations (migration_id, applied_at) VALUES (?, ?)",
+                        (migration_id, datetime.now(timezone.utc).isoformat()),
+                    )
+                    conn.commit()
         try:
             conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_paper_trades_signal_key ON paper_trades (signal_key) WHERE signal_key IS NOT NULL"
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_paper_leg_group ON paper_trades (leg_group_id, status)"
-            )
-            conn.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS idx_ml_book_id ON multi_leg_trades (book_id) WHERE book_id IS NOT NULL"
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_ml_symbol_status ON multi_leg_trades (symbol, status)"
@@ -2740,6 +2775,8 @@ def insert_multileg_trade_atomically(trade: dict, legs: list[dict]) -> int:
     # invisible to the live monitor and got closed DB-only by the paper runner.
     trade["trade_mode"] = str(trade.get("trade_mode") or "PAPER").upper()
     trade.setdefault("structural_invalidation_spot", None)
+    trade.setdefault("initial_sl_underlying", trade.get("entry_underlying"))
+    trade.setdefault("config_version", None)
 
     bu = trade.get("breakeven_upper")
     bl = trade.get("breakeven_lower")
@@ -2768,7 +2805,7 @@ def insert_multileg_trade_atomically(trade: dict, legs: list[dict]) -> int:
                  breakeven_upper, breakeven_lower, profit_target_pct, stop_loss_pct,
                  time_decay_exit_dte, adjustment_count, confidence_score,
                  entry_quality_score, digest_id, ai_model_name, snapshot_id, trade_mode,
-                 structural_invalidation_spot)
+                 structural_invalidation_spot, initial_sl_underlying, config_version)
             VALUES
                 (:trade_ref, :symbol, :structure, :net_premium, :margin_req, :total_pnl,
                  :opened_at, :closed_at, :status, :reason, :entry_reason, :exit_reason, :profit_factor,
@@ -2777,7 +2814,7 @@ def insert_multileg_trade_atomically(trade: dict, legs: list[dict]) -> int:
                  :breakeven_upper, :breakeven_lower, :profit_target_pct, :stop_loss_pct,
                  :time_decay_exit_dte, :adjustment_count, :confidence_score,
                  :entry_quality_score, :digest_id, :ai_model_name, :snapshot_id, :trade_mode,
-                 :structural_invalidation_spot)
+                 :structural_invalidation_spot, :initial_sl_underlying, :config_version)
             RETURNING id
         """
         row = conn.execute(trade_sql, trade).fetchone()
@@ -2788,11 +2825,11 @@ def insert_multileg_trade_atomically(trade: dict, legs: list[dict]) -> int:
             INSERT INTO multi_leg_legs
                 (trade_id, side, lots, strike, option_type, entry_premium, exit_premium,
                  delta, theta, vega, iv, rationale, status, closed_at, exit_reason, broker_order_id, gtt_order_id,
-                 book_id, expiry, trade_mode, current_premium)
+                 book_id, leg_group_id, expiry, trade_mode, current_premium, snapshot_id)
             VALUES
                 (:trade_id, :side, :lots, :strike, :option_type, :entry_premium, :exit_premium,
                  :delta, :theta, :vega, :iv, :rationale, :status, :closed_at, :exit_reason, :broker_order_id, :gtt_order_id,
-                 :book_id, :expiry, :trade_mode, :current_premium)
+                 :book_id, :leg_group_id, :expiry, :trade_mode, :current_premium, :snapshot_id)
         """
         for leg in legs:
             leg = dict(leg)
@@ -2801,8 +2838,10 @@ def insert_multileg_trade_atomically(trade: dict, legs: list[dict]) -> int:
             # Expiry is required so exits/P&L resolve the exact contract, not the nearest one.
             leg["expiry"] = leg.get("expiry") or trade.get("expiry")
             leg["book_id"] = leg.get("book_id") or trade.get("book_id")
+            leg.setdefault("leg_group_id", None)
             leg["trade_mode"] = trade["trade_mode"]
             leg.setdefault("current_premium", leg.get("entry_premium"))
+            leg.setdefault("snapshot_id", trade.get("snapshot_id"))
             conn.execute(leg_sql, leg)
 
     if trade_id:
@@ -2885,7 +2924,7 @@ def close_book(
             unknown_exit_leg = False
             for le in leg_exits:
                 lid = int(le.get("id") or 0)
-                ep = float(le.get("exit_premium") or 0.0)
+                raw_ep = le.get("exit_premium")
                 if lid not in legs_by_id:
                     continue
                 closed_exit_ids.add(lid)
@@ -2893,67 +2932,56 @@ def close_book(
                 side = (l.get("side") or "SELL").upper()
                 entry_premium = float(l.get("entry_premium") or 0.0)
                 lots = int(l.get("lots") or 1)
-                # A 0.0 exit premium is a missing fill price, never a real
-                # premium. Trusting it books the full entry premium as profit
-                # on SELL legs (phantom windfall) — reject the leg math and
-                # fall back to the caller's trusted total when any exit is unknown.
-                if ep <= 0.0:
+                # None or negative exit_premium indicates missing/invalid quote;
+                # explicit 0.0 is valid worthless OTM expiry settlement.
+                if raw_ep is None:
+                    unknown_exit_leg = True
+                    continue
+                ep = float(raw_ep)
+                if ep < 0.0:
                     unknown_exit_leg = True
                     continue
                 leg_pnl = (entry_premium - ep) if side == "SELL" else (ep - entry_premium)
                 computed_pnl += leg_pnl * lot_size * lots
 
-            # Include realized P&L of any previously closed/rolled legs in this book
+            # Include realized P&L of previously closed/rolled legs and detect omitted OPEN legs
             for lid, l in legs_by_id.items():
-                if lid not in closed_exit_ids and str(l.get("status") or "").upper() == "CLOSED":
+                if lid in closed_exit_ids:
+                    continue
+                if str(l.get("status") or "").upper() == "CLOSED":
                     side = (l.get("side") or "SELL").upper()
                     entry_premium = float(l.get("entry_premium") or 0.0)
-                    ep = float(l.get("exit_premium") or 0.0)
+                    raw_ep = l.get("exit_premium")
                     lots = int(l.get("lots") or 1)
-                    if ep <= 0.0:
+                    if raw_ep is None or float(raw_ep) < 0.0:
                         unknown_exit_leg = True
                         continue
+                    ep = float(raw_ep)
                     leg_pnl = (entry_premium - ep) if side == "SELL" else (ep - entry_premium)
                     computed_pnl += leg_pnl * lot_size * lots
+                else:
+                    # Partial leg_exits omitted an OPEN leg — avoid partial P&L overwrite
+                    unknown_exit_leg = True
 
             if unknown_exit_leg:
                 log.warning(
-                    "close_book: book %s has legs with unknown/zero exit premium — "
-                    "leg-math recomputation discarded (would fabricate P&L); "
-                    "falling back to caller-supplied total_pnl",
+                    "close_book: book %s has partial/missing leg exit premiums — "
+                    "leg-math recomputation discarded; falling back to caller-supplied total_pnl",
                     book_id,
                 )
                 computed_pnl = None
 
-        # Cap loss for defined-risk multi-leg strategies to prevent impossible losses
-        # caused by illiquid bid/ask quote spikes, bad ticks, or stale fills
         struct = str(trade["structure"] or trade["strategy_type"] or "").upper()
         is_defined_risk = any(s in struct for s in ("IRON_CONDOR", "SPREAD", "BULL_PUT_SPREAD", "BEAR_CALL_SPREAD"))
         max_loss_pts = float(trade["max_loss"] or 0.0)
-        if is_defined_risk and max_loss_pts > 0 and 'legs_by_id' in locals() and legs_by_id:
-            max_lots = max((int(l.get("lots") or 1) for l in legs_by_id.values()), default=1)
-            physical_max_rupees = max_loss_pts * lot_size * max_lots
-            if computed_pnl is not None and computed_pnl < -physical_max_rupees:
-                log.warning(
-                    "close_book: book %s computed loss %.2f exceeds physical max loss %.2f (structure=%s, max_loss=%.2f pts) — clamping",
-                    book_id, computed_pnl, physical_max_rupees, struct, max_loss_pts,
-                )
-                computed_pnl = -physical_max_rupees
 
-        # Prefer caller-supplied total_pnl only when it came from a trusted
-        # realized-close path; otherwise use recomputed leg math.
-        book_pnl = total_pnl if (total_pnl is not None and computed_pnl is None) else (computed_pnl or total_pnl or 0.0)
-        if is_defined_risk and max_loss_pts > 0 and 'legs_by_id' in locals() and legs_by_id:
-            max_lots = max((int(l.get("lots") or 1) for l in legs_by_id.values()), default=1)
-            physical_max_rupees = max_loss_pts * lot_size * max_lots
-            if float(book_pnl) < -physical_max_rupees:
-                log.warning(
-                    "close_book: book %s gross loss %.2f exceeds physical max loss %.2f — clamping to theoretical ceiling",
-                    book_id, float(book_pnl), physical_max_rupees,
-                )
-                book_pnl = -physical_max_rupees
+        # Prefer recomputed leg math when available (preserve exact 0.0 breakeven);
+        # fall back to caller-supplied total_pnl otherwise.
+        book_pnl = computed_pnl if computed_pnl is not None else (total_pnl if total_pnl is not None else 0.0)
 
         # Deduct transaction costs so multileg P&L is net of brokerage, STT, and exchange fees
+        entry_und_val = float(trade["entry_underlying"] or exit_underlying or 0.0)
+        exit_und_val = float(exit_underlying or entry_und_val or 0.0)
         if legs_by_id:
             total_tx_costs = 0.0
             leg_exits_list = leg_exits or []
@@ -2961,26 +2989,38 @@ def close_book(
                 l_opt = str(l.get("option_type") or "CE").upper()
                 l_side = str(l.get("side") or "SELL").upper()
                 l_entry = float(l.get("entry_premium") or 0.0)
-                l_exit = 0.0
+                l_exit = None
                 for le in leg_exits_list:
                     if int(le.get("id") or 0) == lid:
-                        l_exit = float(le.get("exit_premium") or 0.0)
+                        l_exit = le.get("exit_premium")
                         break
-                if l_exit == 0.0 and l.get("exit_premium"):
-                    l_exit = float(l.get("exit_premium") or 0.0)
+                if l_exit is None:
+                    l_exit = l.get("exit_premium")
+                l_exit_f = float(l_exit) if l_exit is not None else 0.0
                 l_lots = int(l.get("lots") or 1)
                 total_tx_costs += _calc_transaction_costs(
                     option_type=l_opt,
                     side=l_side,
                     entry_premium=l_entry,
-                    entry_underlying=float(exit_underlying or 0.0),
-                    exit_premium=l_exit,
-                    exit_underlying=float(exit_underlying or 0.0),
+                    entry_underlying=entry_und_val,
+                    exit_premium=l_exit_f,
+                    exit_underlying=exit_und_val,
                     lot_size=lot_size,
                     lots=l_lots,
                     symbol=symbol,
                 )
             book_pnl = float(book_pnl) - total_tx_costs
+
+        # Post-fee clamp for defined-risk multi-leg strategies to prevent impossible net losses
+        if is_defined_risk and max_loss_pts > 0 and legs_by_id:
+            base_lots = min((int(l.get("lots") or 1) for l in legs_by_id.values()), default=1)
+            physical_max_rupees = max_loss_pts * lot_size * base_lots
+            if float(book_pnl) < -physical_max_rupees:
+                log.warning(
+                    "close_book: book %s net loss %.2f exceeds physical max loss %.2f (structure=%s, max_loss=%.2f pts) — clamping",
+                    book_id, float(book_pnl), physical_max_rupees, struct, max_loss_pts,
+                )
+                book_pnl = -physical_max_rupees
 
         trade_sql = (
             "UPDATE multi_leg_trades SET closed_at=?, status=?, reason=?, exit_reason=?, "
@@ -2993,20 +3033,19 @@ def close_book(
         if leg_exits:
             for le in leg_exits:
                 lid = le.get("id")
-                ep = float(le.get("exit_premium") or 0.0)
-                if lid is None:
+                raw_ep = le.get("exit_premium")
+                if lid is None or raw_ep is None:
                     continue
+                ep = float(raw_ep)
                 conn.execute(
                     "UPDATE multi_leg_legs SET status='CLOSED', closed_at=?, exit_premium=?, exit_reason=? WHERE id=?",
                     (closed_at, ep, reason, int(lid)),
                 )
-        else:
-            # Without explicit leg exits, mark legs closed but do NOT invent
-            # synthetic exit premiums. Auditors should see the raw data gap.
-            conn.execute(
-                "UPDATE multi_leg_legs SET status='CLOSED', closed_at=?, exit_reason=? WHERE trade_id=? AND status='OPEN'",
-                (closed_at, reason, trade_id),
-            )
+        # Ensure any remaining OPEN legs (either when leg_exits is None or partial) are closed without inventing exit_premium
+        conn.execute(
+            "UPDATE multi_leg_legs SET status='CLOSED', closed_at=?, exit_reason=? WHERE trade_id=? AND status='OPEN'",
+            (closed_at, reason, trade_id),
+        )
 
     if trade_id:
         try:
@@ -3087,20 +3126,24 @@ def execute_multi_leg_adjustment(
     new_leg_dict = dict(new_leg)
     with get_conn() as conn:
         trade = conn.execute(
-            "SELECT id, net_premium, trade_mode FROM multi_leg_trades WHERE book_id=? AND status='OPEN'",
+            "SELECT id, net_premium, trade_mode, expiry, snapshot_id FROM multi_leg_trades WHERE book_id=? AND status='OPEN'",
             (book_id,)
         ).fetchone()
         if not trade:
             return False
         trade_id = int(trade["id"])
+        trade_dict = dict(trade)
 
-        # 1. Close tested leg
-        conn.execute(
-            "UPDATE multi_leg_legs SET status='CLOSED', closed_at=?, exit_premium=?, exit_reason=? WHERE id=? AND trade_id=?",
+        # 1. Close tested leg (verify rowcount so missing/already-closed leg aborts atomically)
+        close_cur = conn.execute(
+            "UPDATE multi_leg_legs SET status='CLOSED', closed_at=?, exit_premium=?, exit_reason=? WHERE id=? AND trade_id=? AND status='OPEN'",
             (now_iso, float(exit_premium), f"AI_ADJUST_ROLL_TO_{new_leg.get('strike')}_{new_leg.get('option_type')}", close_leg_id, trade_id)
         )
+        if close_cur.rowcount == 0:
+            log.warning("execute_multi_leg_adjustment: target leg %s not open for book %s", close_leg_id, book_id)
+            return False
 
-        # 2. Insert new replacement leg
+        # 2. Insert new replacement leg with full metadata
         new_leg_dict["trade_id"] = trade_id
         new_leg_dict.setdefault("exit_premium", 0.0)
         new_leg_dict.setdefault("theta", 0.0)
@@ -3110,16 +3153,22 @@ def execute_multi_leg_adjustment(
         new_leg_dict.setdefault("closed_at", None)
         new_leg_dict.setdefault("exit_reason", None)
         new_leg_dict.setdefault("broker_order_id", None)
-        trade_mode = dict(trade).get("trade_mode") or "PAPER"
+        new_leg_dict.setdefault("book_id", book_id)
+        new_leg_dict.setdefault("expiry", trade_dict.get("expiry"))
+        new_leg_dict.setdefault("current_premium", new_leg_dict.get("entry_premium"))
+        new_leg_dict.setdefault("snapshot_id", trade_dict.get("snapshot_id"))
+        trade_mode = trade_dict.get("trade_mode") or "PAPER"
         new_leg_dict.setdefault("trade_mode", trade_mode)
 
         leg_sql = """
             INSERT INTO multi_leg_legs
                 (trade_id, side, lots, strike, option_type, entry_premium, exit_premium,
-                 delta, theta, vega, iv, rationale, status, closed_at, exit_reason, broker_order_id, trade_mode)
+                 delta, theta, vega, iv, rationale, status, closed_at, exit_reason, broker_order_id,
+                 book_id, expiry, trade_mode, current_premium, snapshot_id)
             VALUES
                 (:trade_id, :side, :lots, :strike, :option_type, :entry_premium, :exit_premium,
-                 :delta, :theta, :vega, :iv, :rationale, :status, :closed_at, :exit_reason, :broker_order_id, :trade_mode)
+                 :delta, :theta, :vega, :iv, :rationale, :status, :closed_at, :exit_reason, :broker_order_id,
+                 :book_id, :expiry, :trade_mode, :current_premium, :snapshot_id)
         """
         conn.execute(leg_sql, new_leg_dict)
 
@@ -3221,15 +3270,16 @@ def list_multi_leg_trades(status_filter: str | None = None, trade_mode_filter: s
 
                     if op_type in ("CE", "PE") and stk:
                         from src.engine.trade_plan import is_valid_option_premium
+                        snap_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat()
                         if exp:
                             opt_rows = conn.execute(
-                                "SELECT ltp, oi, volume FROM option_chain_snapshots WHERE (symbol=? OR symbol=?) AND expiry=? AND ABS(strike - ?) < 0.01 AND option_type=? AND ltp IS NOT NULL AND ltp > 0 ORDER BY fetched_at DESC LIMIT 5",
-                                (symbol, base_sym, exp, float(stk), op_type)
+                                "SELECT ltp, oi, volume FROM option_chain_snapshots WHERE (symbol=? OR symbol=?) AND expiry=? AND ABS(strike - ?) < 0.01 AND option_type=? AND ltp IS NOT NULL AND ltp > 0 AND fetched_at >= ? ORDER BY fetched_at DESC LIMIT 5",
+                                (symbol, base_sym, exp, float(stk), op_type, snap_cutoff)
                             ).fetchall()
                         else:
                             opt_rows = conn.execute(
-                                "SELECT ltp, oi, volume FROM option_chain_snapshots WHERE (symbol=? OR symbol=?) AND ABS(strike - ?) < 0.01 AND option_type=? AND ltp IS NOT NULL AND ltp > 0 ORDER BY fetched_at DESC LIMIT 5",
-                                (symbol, base_sym, float(stk), op_type)
+                                "SELECT ltp, oi, volume FROM option_chain_snapshots WHERE (symbol=? OR symbol=?) AND ABS(strike - ?) < 0.01 AND option_type=? AND ltp IS NOT NULL AND ltp > 0 AND fetched_at >= ? ORDER BY fetched_at DESC LIMIT 5",
+                                (symbol, base_sym, float(stk), op_type, snap_cutoff)
                             ).fetchall()
                         for opt_row in opt_rows:
                             cand_ltp = float(opt_row["ltp"])
@@ -3242,8 +3292,9 @@ def list_multi_leg_trades(status_filter: str | None = None, trade_mode_filter: s
                         entry_und = float(t.get("entry_underlying") or und_price or 0.0)
                         if und_price > 0 and entry_und > 0 and entry_p > 0:
                             und_move = und_price - entry_und
-                            delta = float(leg.get("delta") or 0.25)
-                            delta_sign = delta if op_type == "CE" else -abs(delta)
+                            raw_d = leg.get("delta")
+                            delta = float(raw_d) if raw_d is not None else 0.25
+                            delta_sign = abs(delta) if op_type == "CE" else -abs(delta)
                             cmp = max(0.05, round(entry_p + delta_sign * und_move, 2))
                         else:
                             cmp = entry_p
@@ -3319,7 +3370,11 @@ def list_multi_leg_trades(status_filter: str | None = None, trade_mode_filter: s
                     lot_size = LOT_SIZES.get(base_sym, 1)
 
                     status = "OPEN" if g["open_legs"] > 0 else "CLOSED"
-                    net_prem = sum(float(l.get("entry_premium") or 0.0) * float(l.get("lots") or l.get("lot_size") or 1.0) for l in p_legs)
+                    net_prem = sum(
+                        (float(l.get("entry_premium") or 0.0) * float(l.get("lots") or l.get("lot_size") or 1.0))
+                        * (1.0 if (l.get("side") or "SELL").upper() == "SELL" else -1.0)
+                        for l in p_legs
+                    )
                     
                     formatted_legs = []
                     group_live_pnl = 0.0
@@ -3333,6 +3388,25 @@ def list_multi_leg_trades(status_filter: str | None = None, trade_mode_filter: s
                         entry_p = float(l.get("entry_premium") or 0.0)
                         lots = int(l.get("lots") or l.get("lot_size") or 1)
                         l_size = int(l.get("lot_size") or lot_size)
+                        leg_is_open = str(l.get("status") or "OPEN").upper() == "OPEN"
+
+                        if not leg_is_open:
+                            leg_exit_p = l.get("exit_premium")
+                            cmp_val = round(float(leg_exit_p), 2) if leg_exit_p is not None else entry_p
+                            leg_pnl = float(l.get("pnl_rupees") or 0.0)
+                            group_live_pnl += leg_pnl
+                            formatted_legs.append({
+                                "id": l.get("id"),
+                                "side": side,
+                                "lots": lots,
+                                "strike": stk,
+                                "option_type": op_type,
+                                "entry_premium": entry_p,
+                                "exit_premium": l.get("exit_premium"),
+                                "cmp": cmp_val,
+                                "pnl": round(leg_pnl, 2)
+                            })
+                            continue
 
                         cmp = None
                         und_price = 0.0
@@ -3345,15 +3419,16 @@ def list_multi_leg_trades(status_filter: str | None = None, trade_mode_filter: s
 
                         if op_type in ("CE", "PE") and stk:
                             from src.engine.trade_plan import is_valid_option_premium
+                            snap_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat()
                             if exp:
                                 opt_rows = conn.execute(
-                                    "SELECT ltp, oi, volume FROM option_chain_snapshots WHERE (symbol=? OR symbol=?) AND expiry=? AND ABS(strike - ?) < 0.01 AND option_type=? AND ltp IS NOT NULL AND ltp > 0 ORDER BY fetched_at DESC LIMIT 5",
-                                    (symbol, base_sym, exp, float(stk), op_type)
+                                    "SELECT ltp, oi, volume FROM option_chain_snapshots WHERE (symbol=? OR symbol=?) AND expiry=? AND ABS(strike - ?) < 0.01 AND option_type=? AND ltp IS NOT NULL AND ltp > 0 AND fetched_at >= ? ORDER BY fetched_at DESC LIMIT 5",
+                                    (symbol, base_sym, exp, float(stk), op_type, snap_cutoff)
                                 ).fetchall()
                             else:
                                 opt_rows = conn.execute(
-                                    "SELECT ltp, oi, volume FROM option_chain_snapshots WHERE (symbol=? OR symbol=?) AND ABS(strike - ?) < 0.01 AND option_type=? AND ltp IS NOT NULL AND ltp > 0 ORDER BY fetched_at DESC LIMIT 5",
-                                    (symbol, base_sym, float(stk), op_type)
+                                    "SELECT ltp, oi, volume FROM option_chain_snapshots WHERE (symbol=? OR symbol=?) AND ABS(strike - ?) < 0.01 AND option_type=? AND ltp IS NOT NULL AND ltp > 0 AND fetched_at >= ? ORDER BY fetched_at DESC LIMIT 5",
+                                    (symbol, base_sym, float(stk), op_type, snap_cutoff)
                                 ).fetchall()
                             for opt_row in opt_rows:
                                 cand_ltp = float(opt_row["ltp"])
@@ -3363,11 +3438,12 @@ def list_multi_leg_trades(status_filter: str | None = None, trade_mode_filter: s
 
                         if cmp is None:
                             # Delta-based price estimation from underlying movement (never set CMP = spot)
-                            entry_und = float(l.get("underlying_price") or und_price or 0.0)
+                            entry_und = float(l.get("entry_underlying") or l.get("underlying") or und_price or 0.0)
                             if und_price > 0 and entry_und > 0 and entry_p > 0:
                                 und_move = und_price - entry_und
-                                delta = float(l.get("delta") or 0.25)
-                                delta_sign = delta if op_type == "CE" else -abs(delta)
+                                raw_d = l.get("delta")
+                                delta = float(raw_d) if raw_d is not None else 0.25
+                                delta_sign = abs(delta) if op_type == "CE" else -abs(delta)
                                 cmp = max(0.05, round(entry_p + delta_sign * und_move, 2))
                             else:
                                 cmp = entry_p
@@ -3396,12 +3472,14 @@ def list_multi_leg_trades(status_filter: str | None = None, trade_mode_filter: s
                         })
 
                     ref_id = gid.split(":")[-1] if ":" in gid else gid
-                    calc_pnl = round(group_live_pnl, 2) if has_group_live_pnl else round(g["total_pnl"] or 0.0, 2)
-                    group_cmp = round(sum(f["cmp"] for f in formatted_legs), 2)
+                    calc_pnl = round(group_live_pnl, 2) if (has_group_live_pnl or status != "OPEN") else round(g["total_pnl"] or 0.0, 2)
+                    sell_cmp_sum = sum(float(f["cmp"]) for f in formatted_legs if f.get("side") == "SELL")
+                    buy_cmp_sum = sum(float(f["cmp"]) for f in formatted_legs if f.get("side") == "BUY")
+                    group_cmp = round(sell_cmp_sum - buy_cmp_sum, 2)
 
                     result_trades.append({
                         "id": gid,
-                        "trade_ref": f"#{ref_id}",
+                        "trade_ref": ref_id,
                         "symbol": g["symbol"],
                         "expiry": g.get("expiry"),
                         "structure": g["setup_type"] or "TFSS_STRANGLE",
@@ -3460,20 +3538,57 @@ def get_open_book_legs_by_book_id(book_id: str) -> list[dict]:
         return [dict(r) for r in conn.execute(sql, (book_id,)).fetchall()]
 
 
-def delete_multi_leg_trade(trade_ref: Any) -> None:
-    """Delete or close a multi-leg trade by trade_ref, id, or leg_group_id (cascade deletes legs)."""
-    ref_str = str(trade_ref).strip()
+def delete_multi_leg_trade(trade_ref: Any) -> int:
+    """Delete a multi-leg trade by book_id, positive id, or non-zero trade_ref (cascade deletes legs),
+    or close OPEN TFSS paper_trades matching leg_group_id. Returns affected row count."""
+    ref_str = str(trade_ref or "").strip()
+    if not ref_str:
+        return 0
     clean_ref = ref_str[1:] if ref_str.startswith("#") else ref_str
+    if not clean_ref:
+        return 0
+
+    is_pos_int = clean_ref.isdigit() and int(clean_ref) > 0
+    deleted = 0
 
     with get_conn() as conn:
-        conn.execute(
-            "DELETE FROM multi_leg_trades WHERE trade_ref=? OR id=? OR trade_ref=?",
-            (clean_ref, clean_ref, f"#{clean_ref}")
+        clauses = ["book_id=?"]
+        params: list[Any] = [clean_ref]
+        if ref_str != clean_ref:
+            clauses.append("book_id=?")
+            params.append(ref_str)
+        if is_pos_int:
+            clauses.append("id=?")
+            params.append(int(clean_ref))
+        # Guard: trade_ref defaults to 0 on new books — never match trade_ref=0
+        if clean_ref != "0":
+            clauses.append("(trade_ref=? AND trade_ref != 0)")
+            params.append(clean_ref)
+
+        where_sql = " OR ".join(clauses)
+        matched_rows = conn.execute(
+            f"SELECT id FROM multi_leg_trades WHERE {where_sql}", tuple(params)
+        ).fetchall()
+        matched_ids = [int(r["id"]) for r in matched_rows]
+        if matched_ids:
+            placeholders = ",".join("?" for _ in matched_ids)
+            conn.execute(
+                f"DELETE FROM trade_autopsies WHERE source_table='multi_leg_trades' AND trade_id IN ({placeholders})",
+                tuple(matched_ids),
+            )
+            cur = conn.execute(
+                f"DELETE FROM multi_leg_trades WHERE id IN ({placeholders})",
+                tuple(matched_ids),
+            )
+            deleted += cur.rowcount
+
+        tfss_cur = conn.execute(
+            "UPDATE paper_trades SET status='CLOSED_MANUAL', closed_at=CURRENT_TIMESTAMP, exit_reason='Closed via dashboard' "
+            "WHERE (leg_group_id=? OR leg_group_id=?) AND status='OPEN'",
+            (ref_str, clean_ref),
         )
-        conn.execute(
-            "UPDATE paper_trades SET status='CLOSED_MANUAL', closed_at=CURRENT_TIMESTAMP, exit_reason='Closed via dashboard' WHERE leg_group_id=? OR leg_group_id=?",
-            (ref_str, clean_ref)
-        )
+        deleted += tfss_cur.rowcount
+    return deleted
 
 
 def update_multi_leg_leg_exit_premium(leg_id: int, exit_premium: float) -> None:

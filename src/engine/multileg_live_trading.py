@@ -253,7 +253,7 @@ def _run_multileg_live_strategy_inner(
     """Inner implementation — isolated so the outer wrapper can catch all errors."""
     # ── 1. Basic validation & Market hours guard ───────────────────────
     from config.symbol_classes import is_market_open
-    if not is_market_open(symbol):
+    if not exit_check and not is_market_open(symbol):
         log.debug(
             "[multileg-live] %s: skipped — outside market hours", symbol
         )
@@ -374,7 +374,7 @@ def _monitor_open_books_live(
     if not is_test:
         from datetime import timedelta
         now_ist = datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
-        if is_market_holiday(symbol, now_ist) or not is_market_open(symbol, now_ist):
+        if is_market_holiday(symbol, now_ist) or (not exit_check and not is_market_open(symbol, now_ist)):
             log.debug("[multileg-live] %s: Market closed or holiday — position tracking disabled", symbol)
             return {"action": "HOLD", "live_books": open_books, "closed": [], "reason": "Market closed or holiday — position tracking disabled"}
 
@@ -382,7 +382,7 @@ def _monitor_open_books_live(
         hour = now_ist.hour
         minute = now_ist.minute
         is_mcx = any(m in symbol.upper() for m in ("NATURALGAS", "CRUDEOIL", "GOLD", "SILVER", "COPPER"))
-        if (is_mcx and hour == 9 and minute < 15) or (not is_mcx and hour == 9 and minute < 20):
+        if not exit_check and ((is_mcx and hour == 9 and minute < 15) or (not is_mcx and hour == 9 and minute < 20)):
             log.info(
                 "[multileg-live] %s: Opening auction/liquidity formation window (%s) — deferring exit evaluations",
                 symbol,
@@ -430,15 +430,39 @@ def _monitor_open_books_live(
         adjustment_count = int(book.get("adjustment_count") or 0)
 
         # ── Update live PnL from current premiums ──────────────────────
+        prev_pnl = float(book.get("total_pnl") or 0.0)
         total_pnl = _update_live_book_pnl(symbol, book, legs, scan_context)
         book["total_pnl"] = total_pnl
-        if total_pnl != float(book.get("total_pnl") or 0.0):
+        if total_pnl != prev_pnl:
             log.debug(
                 "[multileg-live] %s: book %s PnL updated to ₹%.1f",
                 symbol,
                 book_id,
                 total_pnl,
             )
+
+        # Refresh live leg deltas from option_rows so TESTED_SIDE checks live delta, not entry delta
+        opt_rows = list((scan_context or {}).get("option_rows") or [])
+        if opt_rows:
+            for leg in legs:
+                l_strike = float(leg.get("strike") or 0.0)
+                l_type = str(leg.get("option_type") or "").upper()
+                l_exp = str(leg.get("expiry") or expiry or "").strip()
+                matched_delta = None
+                for row in opt_rows:
+                    r_exp = str(row.get("expiry") or "").strip()
+                    if l_exp and r_exp and r_exp != l_exp:
+                        continue
+                    try:
+                        r_stk = float(row.get("strike") or row.get("strike_price") or 0.0)
+                    except (TypeError, ValueError):
+                        continue
+                    if abs(r_stk - l_strike) < 0.1 and str(row.get("option_type") or "").upper() == l_type:
+                        if row.get("delta") is not None:
+                            matched_delta = abs(float(row["delta"]))
+                            break
+                if matched_delta is not None:
+                    leg["delta"] = matched_delta
 
         if not legs:
             log.warning(
@@ -470,14 +494,16 @@ def _monitor_open_books_live(
             "total_pnl": total_pnl,
             "expiry": expiry,
             "days_to_expiry": dte,
+            "option_rows": opt_rows,
             "candle_close_15m": (scan_context or {}).get("candle_close_15m"),
             "upcoming_event": (intel or {}).get("upcoming_event") or (scan_context or {}).get("upcoming_event"),
-            "new_verdict": (scan_context or {}).get("verdict") or (scan_context or {}).get("regime"),
+            "new_verdict": (intel or {}).get("verdict_label") or (scan_context or {}).get("verdict") or (scan_context or {}).get("regime"),
+            "new_confidence": int((intel or {}).get("confidence") or (scan_context or {}).get("engine_confidence") or 0),
             "nymex_direction": (scan_context or {}).get("nymex_direction") or (intel or {}).get("nymex_direction"),
             "total_capital": get_total_capital(),
         }
 
-        matrix_cfg = load_decision_matrix(symbol)
+        matrix_cfg = load_decision_matrix()
         matrix_exit_dec = evaluate_exit_priority(
             book=book,
             legs=legs,
@@ -523,76 +549,85 @@ def _monitor_open_books_live(
                 continue
 
         # ── Check exit conditions ──────────────────────────────────────
-        # 4a. Profit target
-        if net_premium > 0:
-            from config.settings import LOT_SIZES
-            base_symbol = symbol.upper().split()[0] if symbol else symbol.upper()
-            lot_size = LOT_SIZES.get(symbol, LOT_SIZES.get(base_symbol, 1))
-            total_lots = max((int(leg.get("lots") or 1) for leg in legs), default=1)
-            max_profit_rupees = net_premium * lot_size * total_lots
-            profit_pct = total_pnl / max_profit_rupees if max_profit_rupees > 0 else 0.0
-            if profit_pct >= profit_target_pct:
+        # In matrix enforce mode, HARD_RISK/TARGET/EXPIRY are authoritative in evaluate_exit_priority.
+        # Legacy 4a-4c only run when matrix_mode != "enforce" (plus dte < 0 expired safety net).
+        if matrix_mode != "enforce":
+            # 4a. Profit target
+            if net_premium > 0:
+                from config.settings import LOT_SIZES
+                base_symbol = symbol.upper().split()[0] if symbol else symbol.upper()
+                lot_size = LOT_SIZES.get(symbol, LOT_SIZES.get(base_symbol, 1))
+                total_lots = max((int(leg.get("lots") or 1) for leg in legs), default=1)
+                max_profit_rupees = net_premium * lot_size * total_lots
+                profit_pct = total_pnl / max_profit_rupees if max_profit_rupees > 0 else 0.0
+                if profit_pct >= profit_target_pct:
+                    log.info(
+                        "[multileg-live] %s: book %s hit profit target %.0f%% >= %.0f%%",
+                        symbol,
+                        book_id,
+                        profit_pct * 100,
+                        profit_target_pct * 100,
+                    )
+                    _ok = _close_live_book(
+                        symbol, book_id, legs, now_iso,
+                        "CLOSED",
+                        f"PROFIT_TARGET ({profit_pct*100:.0f}% of max)",
+                        total_pnl,
+                        exit_underlying=curr_und,
+                    )
+                    closed_actions.append({
+                        "action": "CLOSED" if _ok else "CLOSE_PENDING",
+                        "book_id": book_id,
+                        "reason": f"Profit target hit: {profit_pct*100:.0f}%",
+                        "total_pnl": total_pnl,
+                    })
+                    continue
+
+            # 4b. Stop loss
+            stop_loss_threshold_rupees = _get_stop_loss_threshold_rupees(book, legs, symbol)
+            if total_pnl <= -stop_loss_threshold_rupees:
                 log.info(
-                    "[multileg-live] %s: book %s hit profit target %.0f%% >= %.0f%%",
+                    "[multileg-live] %s: book %s hit stop loss — loss ₹%.1f exceeds cap ₹%.1f",
                     symbol,
                     book_id,
-                    profit_pct * 100,
-                    profit_target_pct * 100,
+                    abs(total_pnl),
+                    stop_loss_threshold_rupees,
                 )
                 _ok = _close_live_book(
                     symbol, book_id, legs, now_iso,
                     "CLOSED",
-                    f"PROFIT_TARGET ({profit_pct*100:.0f}% of max)",
+                    f"STOP_LOSS (loss ₹{abs(total_pnl):.0f} > cap ₹{stop_loss_threshold_rupees:.0f})",
                     total_pnl,
                     exit_underlying=curr_und,
                 )
                 closed_actions.append({
                     "action": "CLOSED" if _ok else "CLOSE_PENDING",
                     "book_id": book_id,
-                    "reason": f"Profit target hit: {profit_pct*100:.0f}%",
+                    "reason": f"Stop loss hit: ₹{abs(total_pnl):.0f} loss",
                     "total_pnl": total_pnl,
                 })
                 continue
 
-        # 4b. Stop loss
-        stop_loss_threshold_rupees = _get_stop_loss_threshold_rupees(book, legs, symbol)
-        if total_pnl <= -stop_loss_threshold_rupees:
-            log.info(
-                "[multileg-live] %s: book %s hit stop loss — loss ₹%.1f exceeds cap ₹%.1f",
-                symbol,
-                book_id,
-                abs(total_pnl),
-                stop_loss_threshold_rupees,
-            )
-            _ok = _close_live_book(
-                symbol, book_id, legs, now_iso,
-                "CLOSED",
-                f"STOP_LOSS (loss ₹{abs(total_pnl):.0f} > cap ₹{stop_loss_threshold_rupees:.0f})",
-                total_pnl,
-                exit_underlying=curr_und,
-            )
-            closed_actions.append({
-                "action": "CLOSED" if _ok else "CLOSE_PENDING",
-                "book_id": book_id,
-                "reason": f"Stop loss hit: ₹{abs(total_pnl):.0f} loss",
-                "total_pnl": total_pnl,
-            })
-            continue
-
-        # 4c. Time decay exit
+        # 4c. Time decay / expired contract exit
         dte = _dte_from_expiry(expiry)
         now_ist = datetime.now(IST)
         is_mcx = symbol in ("NATURALGAS", "CRUDEOIL", "GOLD", "SILVER")
-        is_weekly_index = symbol in ("NIFTY", "BANKNIFTY", "SENSEX")
+        is_weekly_index = symbol in ("NIFTY", "BANKNIFTY", "SENSEX", "FINNIFTY", "MIDCPNIFTY")
         is_expiry_close = False
         if dte == 0:
             if is_mcx:
-                is_expiry_close = (now_ist.hour > 23 or (now_ist.hour == 23 and now_ist.minute >= 25))
+                from src.engine.time_guards import get_mcx_close_time
+                mcx_h, mcx_m = get_mcx_close_time(now_ist)
+                cut_m = max(0, mcx_m - 5)
+                is_expiry_close = (now_ist.hour > mcx_h or (now_ist.hour == mcx_h and now_ist.minute >= cut_m))
             else:
-                # Expiry day mandatory exit at 15:15 IST
+                # Expiry day mandatory exit at 15:15 IST (precedes both 15:30 Dec 7+ index halt and 15:40 legacy)
                 is_expiry_close = (now_ist.hour > 15 or (now_ist.hour == 15 and now_ist.minute >= 15))
 
-        if is_weekly_index:
+        if matrix_mode == "enforce":
+            should_exit_time_decay = (dte < 0)
+            exit_reason_str = f"EXPIRED (DTE {dte})"
+        elif is_weekly_index:
             should_exit_time_decay = (
                 (dte == 0 and is_expiry_close) or
                 (dte < 0)
@@ -604,7 +639,7 @@ def _monitor_open_books_live(
                 (dte == 0 and is_expiry_close) or
                 (dte < 0)
             )
-            exit_reason_str = f"EXPIRY_SQUAREOFF ({'23:25' if is_mcx else '15:15'} IST)" if (dte == 0 and is_expiry_close) else f"TIME_DECAY (DTE {dte} < {time_decay_exit_dte})"
+            exit_reason_str = f"EXPIRY_SQUAREOFF ({'MCX close' if is_mcx else '15:15 IST'})" if (dte == 0 and is_expiry_close) else f"TIME_DECAY (DTE {dte} < {time_decay_exit_dte})"
 
         if should_exit_time_decay:
             log.info(
@@ -703,7 +738,7 @@ def _monitor_open_books_live(
                         if exit_advisor_enabled:
                             # 0DTE Safety Guard: For weekly index options on expiry day (DTE 0) before 13:00 IST,
                             # do NOT autonomously close if P&L >= 0 (e.g. early morning time/pin-risk hallucinations).
-                            if is_weekly_index and dte == 0 and (now_ist.hour < 15 or (now_ist.hour == 15 and now_ist.minute < 15)) and total_pnl >= 0:
+                            if is_weekly_index and dte == 0 and now_ist.hour < 13 and total_pnl >= 0:
                                 log.info(
                                     "[multileg-live] %s: book %s — Suppressed premature 0DTE morning AI close (%s IST, PnL=₹%.0f): %s",
                                     symbol,
@@ -954,7 +989,36 @@ def _close_live_book(
     squared off, or an intentional DB-only close in shadow/broker-disabled
     mode). Returns False when the book must stay OPEN for retry.
     """
-    from src.models.schema import close_book, close_leg
+    from src.models.schema import close_book, close_leg, get_conn
+
+    # ── Atomic Exit Claim (double-exit race guard) ────────────────────────
+    # Concurrent callers (fast-exits-check, expiry-exit-watchdog, pipeline)
+    # must not both fire square-off orders on Kite for the same book.
+    claimed_exit = False
+    try:
+        with get_conn() as _claim_conn:
+            cur = _claim_conn.execute(
+                "UPDATE multi_leg_trades SET status='EXIT_PENDING' WHERE book_id=? AND status='OPEN'",
+                (book_id,),
+            )
+            claimed_exit = cur.rowcount == 1
+    except Exception as claim_err:
+        log.warning("[multileg-live] %s: exit claim check failed for %s: %s", symbol, book_id, claim_err)
+        return False
+
+    if not claimed_exit:
+        log.info("[multileg-live] %s: book %s already EXIT_PENDING or not OPEN — skipping duplicate exit", symbol, book_id)
+        return False
+
+    def _revert_exit_claim() -> None:
+        try:
+            with get_conn() as _rev_conn:
+                _rev_conn.execute(
+                    "UPDATE multi_leg_trades SET status='OPEN' WHERE book_id=? AND status='EXIT_PENDING'",
+                    (book_id,),
+                )
+        except Exception:
+            log.critical("[multileg-live] %s: failed to revert EXIT_PENDING claim for book %s", symbol, book_id, exc_info=True)
 
     # ── Centralized Broker Authorization Gate ──────────────────────
     from src.engine.broker_gate import authorize_broker_execution
@@ -966,6 +1030,7 @@ def _close_live_book(
     has_real_legs = any(_is_real_broker_leg(l) for l in legs)
     db_only_close = not has_real_legs
     if has_real_legs and not auth.is_authorized:
+        _revert_exit_claim()
         log.error(
             "[multileg-live] %s: CRITICAL — exit of real book %s refused by broker gate (%s); kept OPEN",
             symbol, book_id, auth.reason,
@@ -1005,6 +1070,7 @@ def _close_live_book(
                 e,
             )
         if kite is None:
+            _revert_exit_claim()
             # C1 FIX: broker authorized but Kite client unavailable (expired
             # token / network). DB-closing here would phantom-close REAL broker
             # positions. Keep the book OPEN; the token watchdog alerts the
@@ -1037,210 +1103,260 @@ def _close_live_book(
     exit_results = []
     leg_exits = []
     unfilled_leg_ids: list[int] = []
-    # Finding C4: Close existing SELL (short) legs first to flatten short liability before closing BUY (hedge) wings
+    # Finding C4: Close existing SELL (short) legs first to flatten short liability before closing BUY (hedge) wings.
+    # If any SELL leg fails to close, abort before touching BUY hedge wings so we never create naked short risk.
     from src.engine.exit_evaluator import order_legs_for_exit
     sorted_legs = order_legs_for_exit(legs)
-    for leg in sorted_legs:
-        leg_id = leg.get("id")
-        broker_order_id = leg.get("broker_order_id")
-        strike = float(leg.get("strike") or 0.0)
-        option_type = (leg.get("option_type") or "").upper()
-        lots = int(leg.get("lots") or 1)
-        side = (leg.get("side") or "SELL").upper()
-        leg_expiry = leg.get("expiry") or book_expiry
+    short_legs = [l for l in sorted_legs if str(l.get("side") or "SELL").upper() == "SELL"]
+    long_legs = [l for l in sorted_legs if str(l.get("side") or "SELL").upper() != "SELL"]
+    orders_cache: list[dict] | None = None
 
-        if not leg_id:
-            continue
+    for leg_phase in (short_legs, long_legs):
+        if leg_phase is long_legs and unfilled_leg_ids and not db_only_close:
+            log.error(
+                "[multileg-live] %s: CRITICAL — short leg(s) %s failed to close for book %s; "
+                "preserving BUY hedge wings to prevent naked short exposure!",
+                symbol, unfilled_leg_ids, book_id,
+            )
+            for bl in long_legs:
+                if bl.get("id"):
+                    unfilled_leg_ids.append(int(bl["id"]))
+            break
 
-        # Determine exit transaction type (opposite of entry)
-        exit_transaction = "BUY" if side == "SELL" else "SELL"
+        for leg in leg_phase:
+            leg_id = leg.get("id")
+            strike = float(leg.get("strike") or 0.0)
+            option_type = (leg.get("option_type") or "").upper()
+            lots = int(leg.get("lots") or 1)
+            side = (leg.get("side") or "SELL").upper()
+            leg_expiry = leg.get("expiry") or book_expiry
 
-        if not _is_real_broker_leg(leg):
-            # Shadow leg — never placed at Kite, so never square it off there.
-            close_leg(leg_id, closed_at, leg.get("current_premium") or leg.get("entry_premium"), reason)
-            leg_exits.append({"id": leg_id, "exit_premium": leg.get("current_premium") or leg.get("entry_premium")})
-            exit_results.append({"leg_id": leg_id, "status": "NO_BROKER"})
-            continue
+            if not leg_id:
+                continue
 
-        # Resolve instrument for this leg (needed for both broker orders and premium lookup)
-        resolved = None
-        if kite:
-            try:
-                resolved = resolve_instrument(
-                    symbol=symbol, expiry=leg_expiry, strike=strike, option_type=option_type
-                )
-                if not resolved or not resolved.get("tradingsymbol"):
-                    log.warning(
-                        "[multileg-live] %s: could not resolve instrument for leg %d (strike=%s %s)",
-                        symbol,
-                        leg_id,
-                        strike,
-                        option_type,
+            # Determine exit transaction type (opposite of entry)
+            exit_transaction = "BUY" if side == "SELL" else "SELL"
+
+            if not _is_real_broker_leg(leg):
+                # Shadow leg — never placed at Kite, so never square it off there.
+                close_leg(leg_id, closed_at, leg.get("current_premium") or leg.get("entry_premium"), reason)
+                leg_exits.append({"id": leg_id, "exit_premium": leg.get("current_premium") or leg.get("entry_premium")})
+                exit_results.append({"leg_id": leg_id, "status": "NO_BROKER"})
+                continue
+
+            # Resolve instrument for this leg (needed for both broker orders and premium lookup)
+            resolved = None
+            if kite:
+                try:
+                    resolved = resolve_instrument(
+                        symbol=symbol, expiry=leg_expiry, strike=strike, option_type=option_type
                     )
-                    exit_results.append({"leg_id": leg_id, "status": "UNRESOLVED"})
-                    unfilled_leg_ids.append(leg_id)
-                    continue
-            except Exception as resolve_err:
-                log.warning(
-                    "[multileg-live] %s: resolve_instrument failed for leg %d: %s",
-                    symbol, leg_id, resolve_err
-                )
-
-        # If the broker-side SL/target GTT already fired and filled, or broker position is already flat,
-        # sending an exit order now would open a new unintended position.
-        gtt_id = leg.get("gtt_order_id")
-        already_flat = False
-        flat_reason = "GTT filled"
-        if kite:
-            if gtt_id and _gtt_already_filled(kite, gtt_id):
-                already_flat = True
-                flat_reason = f"GTT {gtt_id} filled"
-            elif resolved and _broker_position_is_flat(kite, resolved["tradingsymbol"]):
-                already_flat = True
-                flat_reason = f"Position flat at broker ({resolved['tradingsymbol']})"
-
-        if already_flat:
-            log.info("[multileg-live] %s: leg %d already flat at broker (%s) — DB close only", symbol, leg_id, flat_reason)
-            close_leg(leg_id, closed_at, leg.get("current_premium") or leg.get("entry_premium"), f"{reason} [{flat_reason}]")
-            leg_exits.append({"id": leg_id, "exit_premium": leg.get("current_premium") or leg.get("entry_premium")})
-            exit_results.append({"leg_id": leg_id, "status": "ALREADY_FLAT"})
-            continue
-
-        order_id = None
-        leg_fill_verified = False
-        if kite and resolved:
-            try:
-                lot_size = LOT_SIZES.get(symbol, LOT_SIZES.get(base_sym, 1))
-                quantity = lots * lot_size
-
-                from src.engine.live_trading import place_kite_order, confirm_order_fill
-
-                order_id = place_kite_order(
-                    kite,
-                    symbol,
-                    exchange,
-                    resolved["tradingsymbol"],
-                    exit_transaction,
-                    quantity,
-                    shadow_mode=False,
-                    # Fallback when kite.ltp is unavailable (missing quote permission).
-                    expected_price=float(leg.get("current_premium") or leg.get("entry_premium") or 0.0),
-                    tick_size=float(resolved.get("tick_size") or 0.05),
-                    dte=_dte_from_expiry(book.get("expiry", "")),
-                    marketable=True,
-                )
-                # C1 FIX: verify the exit order actually filled before closing
-                # the leg in DB. A REJECTED/PENDING exit order must NOT mark the
-                # leg closed — the broker position would remain open untracked.
-                broker_status, broker_message = confirm_order_fill(
-                    kite, order_id, shadow_mode=False
-                )
-                if broker_status not in ("COMPLETE", "REJECTED", "CANCELLED"):
-                    # Never leave a working exit order behind: cancel, then re-check.
-                    broker_status, filled = _cancel_pending_order(kite, order_id)
-                    if broker_status != "COMPLETE" and filled > 0:
-                        remaining_lots = max(lots - filled // max(lot_size, 1), 0)
-                        leg["lots"] = remaining_lots  # Finding C5: update in-memory leg dict
-                        try:
-                            from src.models.schema import get_conn
-                            with get_conn() as _c:
-                                _c.execute("UPDATE multi_leg_legs SET lots=? WHERE id=?", (remaining_lots, leg_id))
-                        except Exception:
-                            log.exception("[multileg-live] %s: could not record partial exit for leg %d", symbol, leg_id)
-                        _alert(
-                            f"partial-exit:{leg_id}",
-                            f"⚠️ **[MULTILEG LIVE]** `{symbol}` leg {leg_id} exit partially filled "
-                            f"({filled}/{quantity}); {remaining_lots} lot(s) remain — will retry.",
+                    if not resolved or not resolved.get("tradingsymbol"):
+                        log.warning(
+                            "[multileg-live] %s: could not resolve instrument for leg %d (strike=%s %s)",
+                            symbol,
+                            leg_id,
+                            strike,
+                            option_type,
                         )
-                if broker_status == "COMPLETE" and gtt_id:
-                    # Cancel the protective GTT only once the position is actually flat.
+                        exit_results.append({"leg_id": leg_id, "status": "UNRESOLVED"})
+                        unfilled_leg_ids.append(leg_id)
+                        continue
+                except Exception as resolve_err:
+                    log.warning(
+                        "[multileg-live] %s: resolve_instrument failed for leg %d: %s",
+                        symbol, leg_id, resolve_err
+                    )
+
+            # If the broker-side SL/target GTT already fired and filled, or broker position is already flat,
+            # sending an exit order now would open a new unintended position.
+            gtt_id = leg.get("gtt_order_id")
+            already_flat = False
+            flat_reason = "GTT filled"
+            gtt_fill_price = 0.0
+            if kite:
+                if gtt_id and _gtt_already_filled(kite, gtt_id):
+                    already_flat = True
+                    flat_reason = f"GTT {gtt_id} filled"
                     try:
-                        from src.engine.live_trading import cancel_kite_gtt
-                        cancel_kite_gtt(kite, gtt_id, shadow_mode=False)
-                    except Exception as gtt_cancel_err:
-                        log.warning("[multileg-live] %s: GTT %s cancel failed: %s", symbol, gtt_id, gtt_cancel_err)
-                if broker_status == "COMPLETE":
-                    leg_fill_verified = True
-                    log.info(
-                        "[multileg-live] %s: square-off order filled for leg %d — %s %s %s Qty=%d, order_id=%s",
+                        g_data = kite.get_gtt(gtt_id) or {}
+                        for o in g_data.get("orders") or []:
+                            oid_g = (((o or {}).get("result") or {}).get("order_result") or {}).get("order_id")
+                            if oid_g:
+                                gp, _ = get_order_execution_details(kite, oid_g)
+                                if gp > 0:
+                                    gtt_fill_price = gp
+                                    break
+                    except Exception:
+                        pass
+                elif resolved and _broker_position_is_flat(kite, resolved["tradingsymbol"]):
+                    already_flat = True
+                    flat_reason = f"Position flat at broker ({resolved['tradingsymbol']})"
+
+            if already_flat:
+                if gtt_fill_price <= 0 and kite and resolved:
+                    try:
+                        if orders_cache is None:
+                            orders_cache = kite.orders() or []
+                        ts_target = resolved["tradingsymbol"]
+                        for o in reversed(orders_cache):
+                            if o.get("status") == "COMPLETE" and o.get("tradingsymbol") == ts_target:
+                                avg_p = float(o.get("average_price") or 0.0)
+                                if avg_p > 0:
+                                    gtt_fill_price = avg_p
+                                    break
+                    except Exception:
+                        pass
+                leg_exit_prem = gtt_fill_price if gtt_fill_price > 0 else (leg.get("current_premium") or leg.get("entry_premium"))
+                log.info("[multileg-live] %s: leg %d already flat at broker (%s) — DB close at ₹%.2f", symbol, leg_id, flat_reason, float(leg_exit_prem or 0.0))
+                close_leg(leg_id, closed_at, leg_exit_prem, f"{reason} [{flat_reason}]")
+                leg_exits.append({"id": leg_id, "exit_premium": leg_exit_prem})
+                exit_results.append({"leg_id": leg_id, "status": "ALREADY_FLAT"})
+                continue
+
+            order_id = None
+            leg_fill_verified = False
+            if kite and resolved:
+                try:
+                    # Cancel protective GTT BEFORE placing exit order to prevent GTT/exit double-fill race
+                    if gtt_id:
+                        try:
+                            from src.engine.live_trading import cancel_kite_gtt
+                            cancel_kite_gtt(kite, gtt_id, shadow_mode=False)
+                        except Exception as gtt_cancel_err:
+                            log.warning("[multileg-live] %s: pre-exit GTT %s cancel warning: %s", symbol, gtt_id, gtt_cancel_err)
+
+                    lot_size = LOT_SIZES.get(symbol, LOT_SIZES.get(base_sym, 1))
+                    quantity = lots * lot_size
+
+                    from src.engine.live_trading import place_kite_order, confirm_order_fill
+
+                    order_id = place_kite_order(
+                        kite,
                         symbol,
-                        leg_id,
-                        exit_transaction,
+                        exchange,
                         resolved["tradingsymbol"],
-                        option_type,
+                        exit_transaction,
                         quantity,
-                        order_id,
+                        shadow_mode=False,
+                        # Fallback when kite.ltp is unavailable (missing quote permission).
+                        expected_price=float(leg.get("current_premium") or leg.get("entry_premium") or 0.0),
+                        tick_size=float(resolved.get("tick_size") or 0.05),
+                        dte=_dte_from_expiry(leg_expiry or book_expiry),
+                        marketable=True,
                     )
-                    exit_results.append({
-                        "leg_id": leg_id,
-                        "status": "ORDER_PLACED",
-                        "order_id": order_id,
-                    })
-                else:
+                    # C1 FIX: verify the exit order actually filled before closing
+                    # the leg in DB. A REJECTED/PENDING exit order must NOT mark the
+                    # leg closed — the broker position would remain open untracked.
+                    broker_status, broker_message = confirm_order_fill(
+                        kite, order_id, shadow_mode=False
+                    )
+                    if broker_status not in ("COMPLETE", "REJECTED", "CANCELLED"):
+                        # Never leave a working exit order behind: cancel, then re-check.
+                        broker_status, filled = _cancel_pending_order(kite, order_id)
+                        if filled >= quantity:
+                            broker_status = "COMPLETE"
+                            broker_message = "Order filled prior to cancel"
+                        elif broker_status != "COMPLETE" and filled > 0:
+                            remaining_lots = max(lots - filled // max(lot_size, 1), 0)
+                            if remaining_lots <= 0:
+                                broker_status = "COMPLETE"
+                                broker_message = "Order filled all lots"
+                            else:
+                                leg["lots"] = remaining_lots  # Finding C5: update in-memory leg dict
+                                try:
+                                    with get_conn() as _c:
+                                        _c.execute("UPDATE multi_leg_legs SET lots=? WHERE id=?", (remaining_lots, leg_id))
+                                except Exception:
+                                    log.exception("[multileg-live] %s: could not record partial exit for leg %d", symbol, leg_id)
+                                _alert(
+                                    f"partial-exit:{leg_id}",
+                                    f"⚠️ **[MULTILEG LIVE]** `{symbol}` leg {leg_id} exit partially filled "
+                                    f"({filled}/{quantity}); {remaining_lots} lot(s) remain — will retry.",
+                                )
+                    if broker_status == "COMPLETE":
+                        leg_fill_verified = True
+                        log.info(
+                            "[multileg-live] %s: square-off order filled for leg %d — %s %s %s Qty=%d, order_id=%s",
+                            symbol,
+                            leg_id,
+                            exit_transaction,
+                            resolved["tradingsymbol"],
+                            option_type,
+                            quantity,
+                            order_id,
+                        )
+                        exit_results.append({
+                            "leg_id": leg_id,
+                            "status": "ORDER_PLACED",
+                            "order_id": order_id,
+                        })
+                    else:
+                        log.error(
+                            "[multileg-live] %s: CRITICAL — exit order for leg %d is %s (not COMPLETE): %s — leg kept OPEN in DB for retry",
+                            symbol,
+                            leg_id,
+                            broker_status,
+                            broker_message,
+                        )
+                        exit_results.append({
+                            "leg_id": leg_id,
+                            "status": broker_status,
+                            "order_id": order_id,
+                            "error": broker_message,
+                        })
+                        unfilled_leg_ids.append(leg_id)
+                        continue
+                except Exception as e:
                     log.error(
-                        "[multileg-live] %s: CRITICAL — exit order for leg %d is %s (not COMPLETE): %s — leg kept OPEN in DB for retry",
+                        "[multileg-live] %s: failed to square off leg %d: %s",
                         symbol,
                         leg_id,
-                        broker_status,
-                        broker_message,
+                        e,
                     )
-                    exit_results.append({
-                        "leg_id": leg_id,
-                        "status": broker_status,
-                        "order_id": order_id,
-                        "error": broker_message,
-                    })
+                    exit_results.append({"leg_id": leg_id, "status": "FAILED", "error": str(e)})
                     unfilled_leg_ids.append(leg_id)
                     continue
-            except Exception as e:
-                log.error(
-                    "[multileg-live] %s: failed to square off leg %d: %s",
+            elif db_only_close:
+                log.debug(
+                    "[multileg-live] %s: broker disabled/shadow — leg %d closed in DB only (no broker interaction)",
                     symbol,
                     leg_id,
-                    e,
                 )
-                exit_results.append({"leg_id": leg_id, "status": "FAILED", "error": str(e)})
+                exit_results.append({"leg_id": leg_id, "status": "NO_BROKER"})
+                leg_fill_verified = True  # intentional DB-only close
+            else:
+                # Authorized broker but no client/instrument — do NOT DB-close
+                log.error(
+                    "[multileg-live] %s: CRITICAL — leg %d cannot be squared off (no broker client/instrument); leg kept OPEN in DB",
+                    symbol,
+                    leg_id,
+                )
+                exit_results.append({"leg_id": leg_id, "status": "NO_BROKER_AUTHORIZED"})
                 unfilled_leg_ids.append(leg_id)
                 continue
-        elif db_only_close:
-            log.debug(
-                "[multileg-live] %s: broker disabled/shadow — leg %d closed in DB only (no broker interaction)",
-                symbol,
-                leg_id,
-            )
-            exit_results.append({"leg_id": leg_id, "status": "NO_BROKER"})
-            leg_fill_verified = True  # intentional DB-only close
-        else:
-            # Authorized broker but no client/instrument — do NOT DB-close
-            log.error(
-                "[multileg-live] %s: CRITICAL — leg %d cannot be squared off (no broker client/instrument); leg kept OPEN in DB",
-                symbol,
-                leg_id,
-            )
-            exit_results.append({"leg_id": leg_id, "status": "NO_BROKER_AUTHORIZED"})
-            unfilled_leg_ids.append(leg_id)
-            continue
 
-        # Close leg in DB only after verified fill (or intentional DB-only close)
-        if leg_fill_verified:
-            try:
-                avg_price = 0.0
-                if kite and order_id and not str(order_id).startswith("sh-"):
-                    avg_price, _ = get_order_execution_details(kite, order_id)
-                leg_exit_premium = avg_price if avg_price > 0 else (leg.get("current_premium") or leg.get("entry_premium"))
-                close_leg(leg_id, closed_at, leg_exit_premium, reason)
-                leg_exits.append({"id": leg_id, "exit_premium": leg_exit_premium})
-            except Exception as e:
-                log.error(
-                    "[multileg-live] %s: failed to close leg %d in DB: %s",
-                    symbol,
-                    leg_id,
-                    e,
-                )
-                unfilled_leg_ids.append(leg_id)
+            # Close leg in DB only after verified fill (or intentional DB-only close)
+            if leg_fill_verified:
+                try:
+                    avg_price = 0.0
+                    if kite and order_id and not str(order_id).startswith("sh-"):
+                        avg_price, _ = get_order_execution_details(kite, order_id)
+                    leg_exit_premium = avg_price if avg_price > 0 else (leg.get("current_premium") or leg.get("entry_premium"))
+                    close_leg(leg_id, closed_at, leg_exit_premium, reason)
+                    leg_exits.append({"id": leg_id, "exit_premium": leg_exit_premium})
+                except Exception as e:
+                    log.error(
+                        "[multileg-live] %s: failed to close leg %d in DB: %s",
+                        symbol,
+                        leg_id,
+                        e,
+                    )
+                    unfilled_leg_ids.append(leg_id)
 
     # ── Close the book record ──────────────────────────────────────────
     if unfilled_leg_ids and not db_only_close:
+        _revert_exit_claim()
         # C1 FIX: some legs could not be verified as squared off. Keep the book
         # OPEN so monitoring retries the remaining legs next cycle; only the
         # verified legs are closed in DB.
@@ -1264,6 +1380,8 @@ def _close_live_book(
         return False
 
     try:
+        # close_book() requires status='OPEN' on multi_leg_trades; transition claim back just before atomic close.
+        _revert_exit_claim()
         close_book(
             book_id, closed_at, status, reason, total_pnl,
             exit_underlying=exit_underlying,
@@ -1278,6 +1396,7 @@ def _close_live_book(
             len([r for r in exit_results if r.get("status") == "ORDER_PLACED"]),
         )
     except Exception as e:
+        _revert_exit_claim()
         log.error(
             "[multileg-live] %s: failed to close book %s in DB: %s",
             symbol,
@@ -1664,13 +1783,43 @@ def _attempt_new_live_entry(
                 }
 
     # ── Strict Multi-Leg Proposal Validation (validate_multileg_trade) ─
+    # Compute ratio-weighted net_credit & max_risk BEFORE validator so credit-to-width gates are enforced.
+    pre_sell_prem = sum(
+        float(l.get("premium") or l.get("entry_premium") or 0.0) * max(1, int(l.get("ratio") or 1))
+        for l in legs if (l.get("side") or "").upper() == "SELL"
+    )
+    pre_buy_prem = sum(
+        float(l.get("premium") or l.get("entry_premium") or 0.0) * max(1, int(l.get("ratio") or 1))
+        for l in legs if (l.get("side") or "").upper() == "BUY"
+    )
+    pre_net_credit = round(pre_sell_prem - pre_buy_prem, 2)
+    pre_max_risk = float(getattr(verdict, "max_loss", 0.0) or 0.0)
+    if compute_book_risk_profile is not None:
+        try:
+            pre_rp = compute_book_risk_profile(
+                strategy_type, legs, pre_net_credit, underlying,
+                stop_loss_pct=float(getattr(verdict, "stop_loss_pct", 1.5) or 1.5),
+            ) or {}
+            if float(pre_rp.get("max_loss") or 0.0) > 0:
+                pre_max_risk = float(pre_rp["max_loss"])
+        except Exception:
+            pass
+
     try:
         from src.engine.execution_parser import parse_llm_execution
         from src.engine.multileg_validator import validate_multileg_trade
+        _val_expiry = expiry or ""
+        _val_dte = _dte_from_expiry(_val_expiry) if _val_expiry else (scan_context or {}).get("days_to_expiry")
+        for _leg in legs:
+            if _val_expiry and not _leg.get("expiry"):
+                _leg["expiry"] = _val_expiry
         raw_proposal = {
             "strategy": strategy_type,
             "action": proposal_action,
             "legs": legs,
+            "net_credit": pre_net_credit,
+            "max_risk": pre_max_risk,
+            "max_loss": pre_max_risk,
         }
         proposal = parse_llm_execution(raw_proposal, underlying=underlying)
         val_res = validate_multileg_trade(
@@ -1681,6 +1830,9 @@ def _attempt_new_live_entry(
             max_net_delta=MAX_NET_DELTA,
             symbol=symbol,
             market_regime=market_regime_str,
+            option_rows=option_rows,
+            dte=int(_val_dte) if _val_dte is not None else None,
+            expiry=_val_expiry,
         )
         if not val_res.is_valid and not fallback_used:
             from src.engine.multileg_paper_trading import (
@@ -1719,7 +1871,13 @@ def _attempt_new_live_entry(
                 "reason": f"Multileg proposal validation failed: {val_res.rejection_reason}",
             }
     except Exception as e:
-        log.warning("[multileg-live] %s: validate_multileg_trade check encountered error: %s", symbol, e)
+        log.error("[multileg-live] %s: validate_multileg_trade check failed (fail-closed): %s", symbol, e)
+        return {
+            "action": "REJECTED",
+            "decision_stage": "MULTILEG_VALIDATOR",
+            "strategy_type": strategy_type,
+            "reason": f"Multileg proposal validation error (fail-closed): {e}",
+        }
 
     # ── Strict Binary Pre-Flight Validation for All Entry Legs (Safety Gate) ──
     # Mirrors the paper-trading safety check to ensure atomic leg data integrity
@@ -1743,10 +1901,16 @@ def _attempt_new_live_entry(
     expiry = (scan_context or {}).get("expiry", "")
     underlying = float((scan_context or {}).get("underlying") or 0.0)
     option_rows = list((scan_context or {}).get("option_rows") or [])
-    # Bug 13 fix: Compute real net_premium from authoritative leg market prices,
+    # Bug 13 fix: Compute real net_premium from authoritative leg market prices (ratio-weighted),
     # rather than trusting verdict.net_premium hallucinated by the LLM.
-    sell_prem = sum(float(l.get("premium") or l.get("entry_premium") or 0.0) for l in legs if (l.get("side") or "").upper() == "SELL")
-    buy_prem = sum(float(l.get("premium") or l.get("entry_premium") or 0.0) for l in legs if (l.get("side") or "").upper() == "BUY")
+    sell_prem = sum(
+        float(l.get("premium") or l.get("entry_premium") or 0.0) * max(1, int(l.get("ratio") or 1))
+        for l in legs if (l.get("side") or "").upper() == "SELL"
+    )
+    buy_prem = sum(
+        float(l.get("premium") or l.get("entry_premium") or 0.0) * max(1, int(l.get("ratio") or 1))
+        for l in legs if (l.get("side") or "").upper() == "BUY"
+    )
     net_premium = round(sell_prem - buy_prem, 2)
     if net_premium <= 0.0 and getattr(verdict, "net_premium", 0.0) > 0.0:
         net_premium = float(verdict.net_premium)
@@ -2123,7 +2287,7 @@ def _attempt_new_live_entry(
 
                 if not cancelled_ok:
                     # Cancel failed or order filled/partially filled during cancel attempt;
-                    # add to placed_legs so rollback squares it off
+                    # add to placed_legs so rollback squares it off (or flags unknown fill as critical).
                     placed_legs.append({
                         "trade_id": 0,
                         "side": side,
@@ -2145,6 +2309,7 @@ def _attempt_new_live_entry(
                         "gtt_order_id": None,
                         "trade_mode": trade_mode,
                         "filled_quantity": filled_qty,
+                        "fill_unknown": not fill_verified and filled_qty == 0,
                     })
                 failed = True
                 break
@@ -2387,7 +2552,7 @@ def _attempt_new_live_entry(
         "trade_mode": trade_mode,
         "structural_invalidation_spot": float(getattr(verdict, "structural_invalidation_spot", 0.0) or 0.0) or None,
         "initial_sl_underlying": underlying,
-        "config_version": (load_decision_matrix(symbol).get("version", 1) if "load_decision_matrix" in globals() else 1),
+        "config_version": __import__("config.decision_matrix_loader", fromlist=["load_decision_matrix"]).load_decision_matrix().get("version", 1),
     }
 
     try:
@@ -2447,10 +2612,25 @@ def _attempt_new_live_entry(
                 "[multileg-live] %s: DB insert failed after broker orders — rolling back",
                 symbol,
             )
-            _rollback_placed_legs(symbol, kite, placed_legs, shadow_mode=shadow_mode)
+            rb_summary = _rollback_placed_legs(symbol, kite, placed_legs, shadow_mode=shadow_mode)
+            if rb_summary.get("failed", 0) > 0 or rb_summary.get("pending", 0) > 0:
+                try:
+                    from src.alerts.telegram_dispatcher import send_text
+                    send_text(
+                        f"🚨 **[MULTILEG CRITICAL]** DB insert & rollback BOTH failed for `{symbol}` "
+                        f"({rb_summary.get('failed')} failed, {rb_summary.get('pending')} pending)! Manual square-off required!"
+                    )
+                except Exception:
+                    pass
+                return {
+                    "action": "DB_INSERT_FAILED_ROLLBACK_FAILED",
+                    "reason": f"DB insert failed and rollback incomplete: {rb_summary}",
+                    "rollback_summary": rb_summary,
+                }
             return {
                 "action": "DB_INSERT_FAILED_ROLLBACK",
                 "reason": "DB insert failed after broker orders placed — rolled back",
+                "rollback_summary": rb_summary,
             }
     except Exception as e:
         log.error(
@@ -2459,10 +2639,25 @@ def _attempt_new_live_entry(
             e,
             exc_info=True,
         )
-        _rollback_placed_legs(symbol, kite, placed_legs, shadow_mode=shadow_mode)
+        rb_summary = _rollback_placed_legs(symbol, kite, placed_legs, shadow_mode=shadow_mode)
+        if rb_summary.get("failed", 0) > 0 or rb_summary.get("pending", 0) > 0:
+            try:
+                from src.alerts.telegram_dispatcher import send_text
+                send_text(
+                    f"🚨 **[MULTILEG CRITICAL]** DB insert exception & rollback failed for `{symbol}` "
+                    f"({rb_summary.get('failed')} failed, {rb_summary.get('pending')} pending)! Manual square-off required!"
+                )
+            except Exception:
+                pass
+            return {
+                "action": "DB_INSERT_FAILED_ROLLBACK_FAILED",
+                "reason": f"DB error ({e}) and rollback incomplete: {rb_summary}",
+                "rollback_summary": rb_summary,
+            }
         return {
             "action": "DB_INSERT_FAILED_ROLLBACK",
             "reason": f"DB error: {e}",
+            "rollback_summary": rb_summary,
         }
 
 
@@ -2471,9 +2666,10 @@ def _rollback_placed_legs(
 ) -> dict:
     """Square off all already-placed legs on a failed multi-leg entry.
 
-    Places opposite-side orders to flatten any opened positions.
+    Executes and verifies SELL (short) legs FIRST before rolling back BUY
+    (hedge) wings, so a failed short rollback never leaves naked short exposure.
     Verifies rollback order fills and returns status summary.
-    
+
     Returns:
         dict with rollback status: {"total": N, "filled": N, "failed": N, "pending": N}
     """
@@ -2488,167 +2684,202 @@ def _rollback_placed_legs(
     base_sym = symbol.upper().split()[0] if symbol else ""
     lot_size = LOT_SIZES.get(symbol, LOT_SIZES.get(base_sym, 1))
     exchange = get_kite_exchange(symbol)
-    
+
+    if not kite and not shadow_mode:
+        log.error(
+            "[multileg-live] %s: CRITICAL — rollback skipped for %d legs, no Kite client!",
+            symbol,
+            len(placed_legs),
+        )
+        return {"total": len(placed_legs), "filled": 0, "failed": len(placed_legs), "pending": 0}
+
     rollback_results = []
     rollback_order_ids = []
-
-    # Finding C4: Rollback short SELL legs first (buy back) before long wings to avoid naked short exposure
-    sorted_placed = sorted(reversed(placed_legs), key=lambda l: 0 if (l.get("side") or "").upper() == "SELL" else 1)
-    for leg in sorted_placed:
-        side = (leg.get("side") or "SELL").upper()
-        exit_transaction = "BUY" if side == "SELL" else "SELL"
-        strike = leg.get("strike", 0.0)
-        option_type = leg.get("option_type", "")
-        lots = leg.get("lots", 1)
-        # filled_quantity is authoritative whenever the caller recorded it:
-        # falling back to full lots when the recorded fill is 0 would mint an
-        # offsetting order for a position the broker never opened.
-        if "filled_quantity" in leg:
-            quantity = int(leg.get("filled_quantity") or 0)
-        else:
-            quantity = int(lots * lot_size)
-        if quantity <= 0:
-            log.error(
-                "[multileg-live] %s: nothing to square off — %s %s had filled_quantity=0 at broker",
-                symbol, option_type, strike,
-            )
-            rollback_results.append({
-                "strike": strike, "option_type": option_type, "status": "NOT_FILLED"
-            })
-            continue
-
-        if not kite and not shadow_mode:
-            log.error(
-                "[multileg-live] %s: CRITICAL — rollback skipped for %d legs, no Kite client!",
-                symbol,
-                len(placed_legs),
-            )
-            return {"total": len(placed_legs), "filled": 0, "failed": len(placed_legs), "pending": 0}
-
-        # Cancel broker-side GTT if active on this placed leg
-        gtt_id = leg.get("gtt_order_id")
-        if kite and gtt_id and not shadow_mode:
-            try:
-                from src.engine.live_trading import cancel_kite_gtt
-                cancel_kite_gtt(kite, gtt_id, shadow_mode=False)
-                log.info(
-                    "[multileg-live] %s: cancelled GTT %s during rollback",
-                    symbol, gtt_id
-                )
-            except Exception as gtt_cancel_err:
-                log.warning(
-                    "[multileg-live] %s: error cancelling GTT %s during rollback: %s",
-                    symbol, gtt_id, gtt_cancel_err
-                )
-
-        try:
-            leg_expiry = leg.get("expiry", "")
-            resolved = resolve_option_contract(
-                symbol=symbol, expiry=leg_expiry, strike=strike, option_type=option_type
-            )
-            if not resolved or not resolved.get("tradingsymbol"):
-                log.error(
-                    "[multileg-live] %s: CRITICAL — rollback failed, could not resolve %s %s",
-                    symbol,
-                    strike,
-                    option_type,
-                )
-                rollback_results.append({
-                    "strike": strike, "option_type": option_type, "status": "RESOLVE_FAILED"
-                })
-                continue
-
-            order_id = place_kite_order(
-                kite,
-                symbol,
-                exchange,
-                resolved["tradingsymbol"],
-                exit_transaction,
-                quantity,
-                shadow_mode=shadow_mode,
-                expected_price=float(leg.get("entry_premium") or leg.get("current_premium") or 0.0),
-                tick_size=float(resolved.get("tick_size") or 0.05),
-                is_hedge=True,
-                dte=_dte_from_expiry(leg_expiry),
-                marketable=True,
-            )
-            log.info(
-                "[multileg-live] %s: rollback order placed — %s %s %s Qty=%d, order_id=%s",
-                symbol,
-                exit_transaction,
-                resolved["tradingsymbol"],
-                option_type,
-                quantity,
-                order_id,
-            )
-            rollback_order_ids.append({
-                "order_id": order_id,
-                "strike": strike,
-                "option_type": option_type,
-                "quantity": quantity,
-            })
-        except Exception as e:
-            log.error(
-                "[multileg-live] %s: CRITICAL — rollback order FAILED for %s %s — %s",
-                symbol,
-                strike,
-                option_type,
-                e,
-            )
-            rollback_results.append({
-                "strike": strike, "option_type": option_type, "status": "ORDER_FAILED", "error": str(e)
-            })
-
-    # Verify rollback order fills via confirm_order_fill
     filled_count = 0
-    failed_count = len([r for r in rollback_results if r["status"] in ("RESOLVE_FAILED", "ORDER_FAILED")])
+    failed_count = 0
     pending_count = 0
 
-    if rollback_order_ids:
-        for rb_order in rollback_order_ids:
-            oid = rb_order["order_id"]
-            if shadow_mode or str(oid).startswith("sh-"):
-                rb_order["filled"] = True
-                filled_count += 1
+    def _rollback_phase(phase_legs: list[dict]) -> tuple[int, int, int]:
+        nonlocal filled_count, failed_count, pending_count
+        phase_orders: list[dict] = []
+        p_filled = 0
+        p_failed = 0
+        p_pending = 0
+
+        for leg in phase_legs:
+            side = (leg.get("side") or "SELL").upper()
+            exit_transaction = "BUY" if side == "SELL" else "SELL"
+            strike = leg.get("strike", 0.0)
+            option_type = leg.get("option_type", "")
+            lots = leg.get("lots", 1)
+            leg_expiry = leg.get("expiry", "")
+
+            if "filled_quantity" in leg:
+                quantity = int(leg.get("filled_quantity") or 0)
+            else:
+                quantity = int(lots * lot_size)
+
+            # If cancel failed AND fill_history failed (fill_unknown=True), check Kite net positions before skipping.
+            if quantity <= 0 and leg.get("fill_unknown") and kite and not shadow_mode:
+                try:
+                    resolved_u = resolve_option_contract(
+                        symbol=symbol, expiry=leg_expiry, strike=strike, option_type=option_type
+                    )
+                    ts_u = (resolved_u or {}).get("tradingsymbol")
+                    if ts_u:
+                        for pos in (kite.positions() or {}).get("net", []):
+                            if pos.get("tradingsymbol") == ts_u:
+                                pos_qty = abs(int(pos.get("quantity") or 0))
+                                if pos_qty > 0:
+                                    quantity = min(pos_qty, int(lots * lot_size))
+                                break
+                except Exception as pos_err:
+                    log.error("[multileg-live] %s: unknown-fill position check failed for %s %s: %s", symbol, option_type, strike, pos_err)
+
+            if quantity <= 0:
+                if leg.get("fill_unknown"):
+                    # Cancel & fill status could not be verified — never mark clean!
+                    log.error(
+                        "[multileg-live] %s: CRITICAL — %s %s cancel/fill unverified at broker (order=%s)",
+                        symbol, option_type, strike, leg.get("broker_order_id"),
+                    )
+                    p_pending += 1
+                    pending_count += 1
+                    rollback_results.append({
+                        "strike": strike, "option_type": option_type, "status": "FILL_UNKNOWN"
+                    })
+                else:
+                    log.error(
+                        "[multileg-live] %s: nothing to square off — %s %s had filled_quantity=0 at broker",
+                        symbol, option_type, strike,
+                    )
+                    rollback_results.append({
+                        "strike": strike, "option_type": option_type, "status": "NOT_FILLED"
+                    })
                 continue
 
-            if not kite:
+            # Cancel broker-side GTT if active on this placed leg
+            gtt_id = leg.get("gtt_order_id")
+            if kite and gtt_id and not shadow_mode:
+                try:
+                    from src.engine.live_trading import cancel_kite_gtt
+                    cancel_kite_gtt(kite, gtt_id, shadow_mode=False)
+                    log.info("[multileg-live] %s: cancelled GTT %s during rollback", symbol, gtt_id)
+                except Exception as gtt_cancel_err:
+                    log.warning("[multileg-live] %s: error cancelling GTT %s during rollback: %s", symbol, gtt_id, gtt_cancel_err)
+
+            try:
+                resolved = resolve_option_contract(
+                    symbol=symbol, expiry=leg_expiry, strike=strike, option_type=option_type
+                )
+                if not resolved or not resolved.get("tradingsymbol"):
+                    log.error("[multileg-live] %s: CRITICAL — rollback failed, could not resolve %s %s", symbol, strike, option_type)
+                    rollback_results.append({"strike": strike, "option_type": option_type, "status": "RESOLVE_FAILED"})
+                    p_failed += 1
+                    failed_count += 1
+                    continue
+
+                order_id = place_kite_order(
+                    kite,
+                    symbol,
+                    exchange,
+                    resolved["tradingsymbol"],
+                    exit_transaction,
+                    quantity,
+                    shadow_mode=shadow_mode,
+                    expected_price=float(leg.get("entry_premium") or leg.get("current_premium") or 0.0),
+                    tick_size=float(resolved.get("tick_size") or 0.05),
+                    is_hedge=True,
+                    dte=_dte_from_expiry(leg_expiry),
+                    marketable=True,
+                )
+                log.info(
+                    "[multileg-live] %s: rollback order placed — %s %s %s Qty=%d, order_id=%s",
+                    symbol, exit_transaction, resolved["tradingsymbol"], option_type, quantity, order_id,
+                )
+                rb_rec = {
+                    "order_id": order_id,
+                    "strike": strike,
+                    "option_type": option_type,
+                    "quantity": quantity,
+                    "_leg": leg,
+                }
+                phase_orders.append(rb_rec)
+                rollback_order_ids.append(rb_rec)
+            except Exception as e:
+                log.error("[multileg-live] %s: CRITICAL — rollback order FAILED for %s %s — %s", symbol, strike, option_type, e)
+                rollback_results.append({"strike": strike, "option_type": option_type, "status": "ORDER_FAILED", "error": str(e)})
+                p_failed += 1
                 failed_count += 1
+
+        # Verify fills for this phase BEFORE proceeding to the next phase
+        for rb_order in phase_orders:
+            oid = rb_order["order_id"]
+            src_leg = rb_order.get("_leg")
+            if shadow_mode or str(oid).startswith("sh-"):
+                rb_order["filled"] = True
+                if src_leg is not None:
+                    src_leg["status"] = "CLOSED"
+                p_filled += 1
+                filled_count += 1
                 continue
 
             try:
                 status, msg = confirm_order_fill(kite, oid, shadow_mode=False)
                 if status == "COMPLETE":
                     rb_order["filled"] = True
+                    if src_leg is not None:
+                        src_leg["status"] = "CLOSED"
+                    p_filled += 1
                     filled_count += 1
                 elif status in ("REJECTED", "CANCELLED"):
                     rb_order["filled"] = False
+                    p_failed += 1
                     failed_count += 1
                     log.error(
                         "[multileg-live] %s: CRITICAL — rollback order %s was %s for %s %s: %s",
-                        symbol, oid, status,
-                        rb_order["strike"], rb_order["option_type"], msg
+                        symbol, oid, status, rb_order["strike"], rb_order["option_type"], msg,
                     )
                 else:
-                    # Order still working: cancel it and check filled amount (Bug 3)
                     c_status, c_filled = _cancel_pending_order(kite, oid)
                     if c_status == "COMPLETE" or c_filled >= rb_order["quantity"]:
                         rb_order["filled"] = True
+                        if src_leg is not None:
+                            src_leg["status"] = "CLOSED"
+                        p_filled += 1
                         filled_count += 1
                     else:
+                        p_pending += 1
                         pending_count += 1
                         remaining_qty = rb_order["quantity"] - c_filled
                         rb_order["remaining_qty"] = remaining_qty
                         log.error(
                             "[multileg-live] %s: CRITICAL — rollback order %s stayed pending/unfilled (%d/%d filled), remaining qty=%d",
-                            symbol, oid, c_filled, rb_order["quantity"], remaining_qty
+                            symbol, oid, c_filled, rb_order["quantity"], remaining_qty,
                         )
             except Exception as e:
-                log.error(
-                    "[multileg-live] %s: could not verify rollback order fills: %s",
-                    symbol, e
-                )
+                log.error("[multileg-live] %s: could not verify rollback order fills: %s", symbol, e)
+                p_failed += 1
                 failed_count += 1
+
+        return p_filled, p_failed, p_pending
+
+    # Phase 1: Roll back short SELL legs first (buy back) and verify fills BEFORE touching BUY wings
+    sorted_placed = sorted(reversed(placed_legs), key=lambda l: 0 if (l.get("side") or "").upper() == "SELL" else 1)
+    sell_phase = [l for l in sorted_placed if (l.get("side") or "SELL").upper() == "SELL"]
+    buy_phase = [l for l in sorted_placed if (l.get("side") or "SELL").upper() != "SELL"]
+
+    _, sell_failed, sell_pending = _rollback_phase(sell_phase)
+    if sell_failed > 0 or sell_pending > 0:
+        if buy_phase:
+            log.error(
+                "[multileg-live] %s: CRITICAL — short leg rollback incomplete (failed=%d, pending=%d); "
+                "preserving %d BUY hedge wing(s) instead of creating naked short exposure!",
+                symbol, sell_failed, sell_pending, len(buy_phase),
+            )
+            pending_count += len(buy_phase)
+    else:
+        _rollback_phase(buy_phase)
 
     partial_fills = [
                 {

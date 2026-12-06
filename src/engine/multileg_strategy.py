@@ -119,28 +119,31 @@ def validate_legs(
     if not legs:
         return False, "No legs provided"
 
-    constraints = STRATEGY_CONSTRAINTS[strategy_type]
+    strat_upper = str(strategy_type or "").upper().strip()
+    constraints = STRATEGY_CONSTRAINTS.get(strat_upper)
+    if constraints is None:
+        return False, f"Unsupported strategy_type '{strategy_type}'"
     min_legs = constraints["min_legs"]
     max_legs = constraints["max_legs"]
 
     # 2. Leg count check
     if len(legs) < min_legs:
         return False, (
-            f"{strategy_type} requires at least {min_legs} legs, got {len(legs)}"
+            f"{strat_upper} requires at least {min_legs} legs, got {len(legs)}"
         )
     if len(legs) > max_legs:
         return False, (
-            f"{strategy_type} allows at most {max_legs} legs, got {len(legs)}"
+            f"{strat_upper} allows at most {max_legs} legs, got {len(legs)}"
         )
 
     # 3. Check leg side constraints (all_sell check if required)
     all_sell_required = constraints.get("all_sell", False)
     for i, leg in enumerate(legs):
-        side = (leg.get("side") or "").upper()
+        side = (leg.get("side") or leg.get("action") or "").upper()
         if side not in ("BUY", "SELL"):
-            return False, f"Leg {i} has invalid side '{leg.get('side')}' — must be BUY or SELL"
+            return False, f"Leg {i} has invalid side '{leg.get('side') or leg.get('action')}' — must be BUY or SELL"
         if all_sell_required and side != "SELL":
-            return False, f"Leg {i} has side '{side}' — all legs must be SELL for {strategy_type}"
+            return False, f"Leg {i} has side '{side}' — all legs must be SELL for {strat_upper}"
 
     chain = _normalize_option_chain(option_chain)
 
@@ -174,7 +177,7 @@ def validate_legs(
     for i, leg in enumerate(legs):
         strike = float(leg.get("strike") or 0.0)
         opt_type = (leg.get("option_type") or "").upper()
-        side = (leg.get("side") or "").upper()
+        side = (leg.get("side") or leg.get("action") or "").upper()
 
         strike_chain = chain.get(strike, {})
         opt_data = strike_chain.get(opt_type, {})
@@ -187,11 +190,18 @@ def validate_legs(
         if (bid <= 0 or ask <= 0) and strike > 0:
             try:
                 from src.models.schema import get_conn
+                leg_expiry = str(leg.get("expiry") or "").strip()
                 with get_conn(read_only=True) as conn:
-                    row = conn.execute(
-                        "SELECT bid, ask, ltp FROM option_chain_snapshots WHERE symbol=? AND strike=? AND option_type=? ORDER BY fetched_at DESC LIMIT 1",
-                        (symbol, strike, opt_type),
-                    ).fetchone()
+                    if leg_expiry:
+                        row = conn.execute(
+                            "SELECT bid, ask, ltp FROM option_chain_snapshots WHERE symbol=? AND expiry=? AND strike=? AND option_type=? ORDER BY fetched_at DESC LIMIT 1",
+                            (symbol, leg_expiry, strike, opt_type),
+                        ).fetchone()
+                    else:
+                        row = conn.execute(
+                            "SELECT bid, ask, ltp FROM option_chain_snapshots WHERE symbol=? AND strike=? AND option_type=? ORDER BY fetched_at DESC LIMIT 1",
+                            (symbol, strike, opt_type),
+                        ).fetchone()
                     if row:
                         bid = float(row["bid"] or bid)
                         ask = float(row["ask"] or ask)
@@ -241,8 +251,8 @@ def validate_legs(
                 f"Leg {i} premium {premium:.2f} exceeds 50% of underlying ({underlying:.2f})"
             )
 
-    # 6. Defined-risk wing width and insurance cost validation
-    if strategy_type in ("IRON_CONDOR", "BEAR_CALL_SPREAD", "BULL_PUT_SPREAD"):
+    # 6. Defined-risk wing width, leg composition, credit-to-width, and insurance cost validation
+    if strat_upper in ("IRON_CONDOR", "BEAR_CALL_SPREAD", "BULL_PUT_SPREAD", "JADE_LIZARD"):
         from config.multileg_strategies import (
             MIN_WING_WIDTH_PCT,
             MIN_WING_WIDTH_POINTS,
@@ -254,10 +264,20 @@ def validate_legs(
         min_width_pct = MIN_WING_WIDTH_PCT.get(sym_key, MIN_WING_WIDTH_PCT.get("DEFAULT", 0.005))
         effective_min_width = max(min_width_pts, underlying * min_width_pct) if underlying > 0 else min_width_pts
 
-        ce_sell = [float(l["strike"]) for l in legs if (l.get("option_type") or "").upper() == "CE" and (l.get("side") or "").upper() == "SELL"]
-        ce_buy = [float(l["strike"]) for l in legs if (l.get("option_type") or "").upper() == "CE" and (l.get("side") or "").upper() == "BUY"]
-        pe_sell = [float(l["strike"]) for l in legs if (l.get("option_type") or "").upper() == "PE" and (l.get("side") or "").upper() == "SELL"]
-        pe_buy = [float(l["strike"]) for l in legs if (l.get("option_type") or "").upper() == "PE" and (l.get("side") or "").upper() == "BUY"]
+        ce_sell = [float(l["strike"]) for l in legs if (l.get("option_type") or "").upper() == "CE" and (l.get("side") or l.get("action") or "").upper() == "SELL"]
+        ce_buy = [float(l["strike"]) for l in legs if (l.get("option_type") or "").upper() == "CE" and (l.get("side") or l.get("action") or "").upper() == "BUY"]
+        pe_sell = [float(l["strike"]) for l in legs if (l.get("option_type") or "").upper() == "PE" and (l.get("side") or l.get("action") or "").upper() == "SELL"]
+        pe_buy = [float(l["strike"]) for l in legs if (l.get("option_type") or "").upper() == "PE" and (l.get("side") or l.get("action") or "").upper() == "BUY"]
+
+        # Structural leg-composition check (prevents naked strangles masquerading as spreads)
+        if strat_upper == "BULL_PUT_SPREAD" and (not pe_sell or not pe_buy or ce_sell or ce_buy):
+            return False, "BULL_PUT_SPREAD requires at least one SELL PE and one BUY PE (and no CE legs)"
+        if strat_upper == "BEAR_CALL_SPREAD" and (not ce_sell or not ce_buy or pe_sell or pe_buy):
+            return False, "BEAR_CALL_SPREAD requires at least one SELL CE and one BUY CE (and no PE legs)"
+        if strat_upper == "JADE_LIZARD" and (not pe_sell or not ce_sell or not ce_buy or pe_buy):
+            return False, "JADE_LIZARD requires SELL PE, SELL CE, and BUY CE legs (and no BUY PE)"
+        if strat_upper == "IRON_CONDOR" and symbol and (not ce_sell or not ce_buy or not pe_sell or not pe_buy):
+            return False, "IRON_CONDOR requires SELL/BUY legs on both CE and PE sides"
 
         # Check call wing width
         if ce_sell and ce_buy:
@@ -277,17 +297,12 @@ def validate_legs(
                     f"(minimum required: {effective_min_width:.0f} pts). Buy wing is too close to sell leg."
                 )
 
-        # Check hedge cost drag: bought wings should not consume excessive premium.
-        # Ceiling is per-symbol (configured via get_max_hedge_cost_ratio).
-        gross_credit = sum(float(l.get("premium") or 0.0) for l in legs if (l.get("side") or "").upper() == "SELL")
-        hedge_debit = sum(float(l.get("premium") or 0.0) for l in legs if (l.get("side") or "").upper() == "BUY")
+        # Check hedge cost drag & minimum credit-to-width ratio
+        gross_credit = sum(float(l.get("premium") or 0.0) for l in legs if (l.get("side") or l.get("action") or "").upper() == "SELL")
+        hedge_debit = sum(float(l.get("premium") or 0.0) for l in legs if (l.get("side") or l.get("action") or "").upper() == "BUY")
         if gross_credit > 0 and hedge_debit > 0:
             hedge_ratio = hedge_debit / gross_credit
             max_hedge_ratio = get_max_hedge_cost_ratio(sym_key)
-            # Tiered hedge-cost ceiling tied to net credit-to-width ratio:
-            # - Base cap (0.60 indices, 0.55 NG) when spread economics are thin
-            # - Relax to 0.65 (indices) when net credit >= 25% of wing width
-            # - Relax to 0.70 (indices) / 0.60 (NG) when net credit >= 35% of wing width
             net_credit = gross_credit - hedge_debit
             wing_widths = []
             if ce_sell and ce_buy:
@@ -296,6 +311,21 @@ def validate_legs(
                 wing_widths.append(max(pe_sell) - min(pe_buy))
             min_width = min(wing_widths) if wing_widths else 0.0
             credit_width_ratio = (net_credit / min_width) if min_width > 0 else 0.0
+
+            if strat_upper in ("IRON_CONDOR", "BEAR_CALL_SPREAD", "BULL_PUT_SPREAD") and min_width > 0:
+                try:
+                    from config.decision_matrix_loader import load_decision_matrix, get_matrix_mode
+                    dm_cfg = load_decision_matrix()
+                    if get_matrix_mode(dm_cfg, symbol=sym_key) == "enforce":
+                        reject_below = float(dm_cfg.get("credit_rules", {}).get("reject_below_ratio", 0.22))
+                        if credit_width_ratio < reject_below:
+                            return False, (
+                                f"Credit ratio {credit_width_ratio*100:.1f}% below minimum "
+                                f"{reject_below*100:.0f}% of wing width ({min_width:.0f} pts)."
+                            )
+                except Exception:
+                    pass
+
             if sym_key == "NATURALGAS":
                 if credit_width_ratio >= 0.35:
                     max_hedge_ratio = max(max_hedge_ratio, 0.60)
@@ -335,6 +365,9 @@ def compute_book_greeks(
     dict with keys: net_delta, net_theta, net_vega, per_leg_greeks.
     """
     calc = get_greeks_calculator()
+    norm_chain = _normalize_option_chain(option_chain)
+    raw_weights = [float(l.get("lots") or l.get("ratio") or 1.0) for l in legs if float(l.get("lots") or l.get("ratio") or 1.0) > 0]
+    min_weight = min(raw_weights) if raw_weights else 1.0
     per_leg: list[dict] = []
     net_delta = 0.0
     net_theta = 0.0
@@ -343,7 +376,9 @@ def compute_book_greeks(
     for leg in legs:
         strike = float(leg["strike"])
         opt_type = leg.get("option_type", "").upper()
-        premium = float(leg.get("premium", 0))
+        premium = float(leg.get("premium") or leg.get("entry_premium") or 0)
+        chain_iv = norm_chain.get(strike, {}).get(opt_type, {}).get("iv") if norm_chain else None
+        leg_iv = leg.get("iv") or chain_iv
 
         greeks = calc.calculate_greeks(
             underlying_price=underlying,
@@ -351,18 +386,21 @@ def compute_book_greeks(
             option_price=premium,
             expiry_date=expiry,
             option_type=opt_type,
+            iv=float(leg_iv) if leg_iv and float(leg_iv) > 0 else None,
         )
 
-        side = leg.get("side", "SELL").upper()
+        side = (leg.get("side") or leg.get("action") or "SELL").upper()
+        raw_w = float(leg.get("lots") or leg.get("ratio") or 1.0)
+        ratio_w = (raw_w / min_weight) if min_weight > 0 else 1.0
         if side == "BUY":
-            leg_delta = greeks["delta"]
-            leg_theta = -abs(greeks["theta"])
-            leg_vega = greeks["vega"]
+            leg_delta = greeks["delta"] * ratio_w
+            leg_theta = -abs(greeks["theta"]) * ratio_w
+            leg_vega = greeks["vega"] * ratio_w
         else:
             # SELL legs: negate delta (short position), theta is earned (+)
-            leg_delta = -greeks["delta"]   # short delta
-            leg_theta = abs(greeks["theta"]) # theta earned (+)
-            leg_vega = -greeks["vega"]     # short vega
+            leg_delta = -greeks["delta"] * ratio_w   # short delta
+            leg_theta = abs(greeks["theta"]) * ratio_w # theta earned (+)
+            leg_vega = -greeks["vega"] * ratio_w     # short vega
 
         net_delta += leg_delta
         net_theta += leg_theta
@@ -412,8 +450,13 @@ def compute_book_risk_profile(
     ce_legs = [l for l in legs if (l.get("option_type") or "").upper() == "CE"]
 
     # Find the short strikes (legs with side=SELL)
-    short_pe_strike = max((float(l["strike"]) for l in pe_legs if l.get("side", "SELL").upper() == "SELL"), default=0)
-    short_ce_strike = min((float(l["strike"]) for l in ce_legs if l.get("side", "SELL").upper() == "SELL"), default=0)
+    short_pe_strike = max((float(l["strike"]) for l in pe_legs if (l.get("side") or l.get("action") or "SELL").upper() == "SELL"), default=0)
+    short_ce_strike = min((float(l["strike"]) for l in ce_legs if (l.get("side") or l.get("action") or "SELL").upper() == "SELL"), default=0)
+
+    def _side_unbalanced(side_legs: list[dict]) -> bool:
+        sell_qty = sum(float(l.get("lots") or l.get("ratio") or 1.0) for l in side_legs if (l.get("side") or l.get("action") or "SELL").upper() == "SELL")
+        buy_qty = sum(float(l.get("lots") or l.get("ratio") or 1.0) for l in side_legs if (l.get("side") or l.get("action") or "SELL").upper() == "BUY")
+        return sell_qty > buy_qty
 
     max_profit = max(0.0, net_premium)
     max_loss = 0.0
@@ -430,8 +473,11 @@ def compute_book_risk_profile(
         ce_strikes = sorted(float(l["strike"]) for l in ce_legs)
         pe_width = (pe_strikes[-1] - pe_strikes[0]) if len(pe_strikes) > 1 else 0
         ce_width = (ce_strikes[-1] - ce_strikes[0]) if len(ce_strikes) > 1 else 0
-        spread_width = max(pe_width, ce_width)
-        max_loss = max(0.0, spread_width - net_premium)
+        if (pe_legs and _side_unbalanced(pe_legs)) or (ce_legs and _side_unbalanced(ce_legs)):
+            max_loss = underlying * 0.5
+        else:
+            spread_width = max(pe_width, ce_width)
+            max_loss = max(0.0, spread_width - net_premium)
         planned_max_loss = min(max_loss, net_premium * sl_mult) if max_loss > 0 else (net_premium * sl_mult)
         breakeven_upper = short_ce_strike + net_premium if short_ce_strike else None
         breakeven_lower = short_pe_strike - net_premium if short_pe_strike else None
@@ -454,15 +500,21 @@ def compute_book_risk_profile(
         ce_strikes = sorted(float(l["strike"]) for l in ce_legs)
         pe_strikes = sorted(float(l["strike"]) for l in pe_legs)
         if strategy_type == "BEAR_CALL_SPREAD" and len(ce_strikes) >= 2:
-            spread_width = ce_strikes[-1] - ce_strikes[0]
-            max_loss = max(0.0, spread_width - net_premium)
+            if _side_unbalanced(ce_legs):
+                max_loss = underlying * 0.5
+            else:
+                spread_width = ce_strikes[-1] - ce_strikes[0]
+                max_loss = max(0.0, spread_width - net_premium)
             planned_max_loss = min(max_loss, net_premium * sl_mult) if max_loss > 0 else (net_premium * sl_mult)
             short_strike = min(ce_strikes)
             breakeven_upper = short_strike + net_premium
             breakeven_lower = None
         elif strategy_type == "BULL_PUT_SPREAD" and len(pe_strikes) >= 2:
-            spread_width = pe_strikes[-1] - pe_strikes[0]
-            max_loss = max(0.0, spread_width - net_premium)
+            if _side_unbalanced(pe_legs):
+                max_loss = underlying * 0.5
+            else:
+                spread_width = pe_strikes[-1] - pe_strikes[0]
+                max_loss = max(0.0, spread_width - net_premium)
             planned_max_loss = min(max_loss, net_premium * sl_mult) if max_loss > 0 else (net_premium * sl_mult)
             short_strike = max(pe_strikes)
             breakeven_upper = None
@@ -472,18 +524,23 @@ def compute_book_risk_profile(
             planned_max_loss = net_premium * sl_mult
 
     elif strategy_type == "JADE_LIZARD":
-        # Jade Lizard: no upside risk if short CE premium + short PE premium
-        # covers the spread. PE side unlimited if market drops below PE strike.
+        # Jade Lizard: no upside risk if total credit >= call spread width.
+        # PE side unlimited if market drops below short PE strike.
+        ce_strikes = sorted(float(l["strike"]) for l in ce_legs)
+        call_width = (ce_strikes[-1] - ce_strikes[0]) if len(ce_strikes) >= 2 else 0.0
         max_loss = underlying * 0.5  # practical cap on PE-side risk
         planned_max_loss = net_premium * sl_mult
-        breakeven_upper = short_ce_strike + net_premium if short_ce_strike else None
+        if call_width > 0 and net_premium >= call_width:
+            breakeven_upper = None
+        else:
+            breakeven_upper = short_ce_strike + net_premium if short_ce_strike else None
         breakeven_lower = short_pe_strike - net_premium if short_pe_strike else None
 
     elif strategy_type == "CUSTOM":
         all_strikes = [float(l["strike"]) for l in legs]
         if all_strikes:
             max_distance = max(all_strikes) - min(all_strikes)
-            max_loss = max_distance * underlying * 0.1
+            max_loss = max(max_distance, underlying * 0.5)
         else:
             max_loss = underlying * 0.5
         planned_max_loss = net_premium * sl_mult
@@ -527,7 +584,8 @@ def calculate_combined_margin(
     Result is returned UNCLAMPED — the MAX_BOOK_MARGIN cap is enforced by the
     risk gates (paper/live entry + multileg_validator), not by this estimator.
     """
-    lot_size = LOT_SIZES.get(symbol, 1)
+    sym_key = str(symbol or "").upper().strip().split()[0] if symbol else ""
+    lot_size = LOT_SIZES.get(sym_key, LOT_SIZES.get(symbol, 1))
     SELL_MARGIN_MULTIPLIER = 12
 
     # Risk 5 fix: Validate that all legs have uniform lot counts.
@@ -549,15 +607,20 @@ def calculate_combined_margin(
     # Long legs do NOT add to margin; they cap risk or provide wings.
     naked_margin = 0.0
     total_lots = 1
-    short_legs = [l for l in legs if str(l.get("side", "SELL")).upper() == "SELL"]
+    short_legs = [l for l in legs if str(l.get("side") or l.get("action") or "SELL").upper() == "SELL"]
     for leg in legs:
         lots = int(leg.get("lots", 1))
         total_lots = max(total_lots, lots)
 
     if short_legs:
-        # Highest notional short leg + small premium cushion
+        ce_short_lots = sum(int(l.get("lots", 1)) for l in short_legs if str(l.get("option_type") or "").upper() == "CE")
+        pe_short_lots = sum(int(l.get("lots", 1)) for l in short_legs if str(l.get("option_type") or "").upper() == "PE")
+        other_short_lots = sum(int(l.get("lots", 1)) for l in short_legs if str(l.get("option_type") or "").upper() not in ("CE", "PE"))
+        eff_short_lots = max(ce_short_lots, pe_short_lots, other_short_lots, total_lots)
+        # Two-sided straddle/strangle adds a modest SPAN opposite-side buffer (1.15x)
+        two_sided_mult = 1.15 if (ce_short_lots > 0 and pe_short_lots > 0) else 1.0
         base_notional = (float(underlying) * lot_size * 0.12) if underlying > 0 else 50000.0
-        naked_margin = base_notional * total_lots
+        naked_margin = base_notional * eff_short_lots * two_sided_mult
     else:
         naked_margin = sum(float(l.get("premium", 0)) * lot_size * int(l.get("lots", 1)) for l in legs)
 
@@ -649,13 +712,14 @@ def score_entry_quality(
     if iv_rank <= 0 and option_rows and underlying > 0:
         atm_row = min(option_rows, key=lambda r: abs(float(r.get("strike") or 0) - underlying), default={})
         atm_iv = float(atm_row.get("iv") or 0.0)
+        raw_sym_fb = str(kwargs.get("symbol") or scan_context.get("symbol") or (legs[0].get("symbol") if legs else "") or "").upper().split()
+        sym_fb = raw_sym_fb[0] if raw_sym_fb else ""
+        is_mcx_fb = sym_fb in ("NATURALGAS", "CRUDEOIL", "GOLD", "SILVER", "COPPER")
         if atm_iv > 0:
-            if atm_iv >= 18.0:
-                iv_rank = 65.0
-            elif atm_iv >= 12.0:
-                iv_rank = 40.0
+            if is_mcx_fb:
+                iv_rank = 65.0 if atm_iv >= 45.0 else (40.0 if atm_iv >= 25.0 else 20.0)
             else:
-                iv_rank = 20.0
+                iv_rank = 65.0 if atm_iv >= 18.0 else (40.0 if atm_iv >= 12.0 else 20.0)
 
     net_delta = abs(book_greeks.get("net_delta", 0))
     max_profit = risk_profile.get("max_profit", 0)
@@ -686,10 +750,10 @@ def score_entry_quality(
     elif iv_rank >= 30:
         score += 10
         reasons.append(f"Moderate IV rank {iv_rank:.0f} — balanced decay")
-    elif (iv_rank >= 10 or iv_rank == 0) and (regime or "").lower() in ("range", "rangebound", "sideways"):
+    elif iv_rank >= 10 and (regime or "").lower() in ("range", "rangebound", "sideways"):
         score += 8
         reasons.append(f"Calm/range regime ({iv_rank:.0f} IV rank) — safe theta decay")
-    elif (iv_rank >= 10 or iv_rank == 0) and (regime or "").lower() in ("trending", "trending_up", "trending_down"):
+    elif iv_rank >= 10 and (regime or "").lower() in ("trending", "trending_up", "trending_down"):
         score += 8
         reasons.append(f"Trending regime ({iv_rank:.0f} IV rank) — low-vol directional trend")
 
@@ -880,10 +944,11 @@ def check_book_conflicts(
         for s in conflict_map.get("conflicts_with", [])
     }
 
+    sym_norm = str(symbol or "").upper().strip()
     for book in existing_books:
         if book.get("status") != "OPEN":
             continue
-        if book.get("symbol") != symbol:
+        if str(book.get("symbol") or "").upper().strip() != sym_norm:
             continue
 
         existing_raw = str(book.get("strategy_type") or book.get("structure") or "").strip()
@@ -974,9 +1039,12 @@ def build_execution_plan(
     book_greeks = compute_book_greeks(legs, option_chain, underlying, expiry)
 
     # ── Step 4: Compute net premium ────────────────────────────────
+    raw_weights = [float(l.get("lots") or l.get("ratio") or 1.0) for l in legs if float(l.get("lots") or l.get("ratio") or 1.0) > 0]
+    min_w = min(raw_weights) if raw_weights else 1.0
     net_premium = sum(
-        float(l.get("premium", 0)) if (l.get("side") or "SELL").upper() == "SELL"
-        else -float(l.get("premium", 0))
+        (float(l.get("premium", 0)) * (float(l.get("lots") or l.get("ratio") or 1.0) / min_w))
+        if (l.get("side") or l.get("action") or "SELL").upper() == "SELL"
+        else -(float(l.get("premium", 0)) * (float(l.get("lots") or l.get("ratio") or 1.0) / min_w))
         for l in legs
     )
 
@@ -1057,11 +1125,26 @@ def get_candidate_strikes(
 
     target_short_delta = 0.25
     danger_ceiling_short = 0.35
+    norm_dir = "NEUTRAL"
+    try:
+        from src.engine.verdict_sets import is_bullish, is_bearish
+        raw_dir = str(direction or "").strip()
+        dir_up = raw_dir.upper()
+        if is_bullish(raw_dir) or "BULL" in dir_up or "LONG BUILD" in dir_up or "PUT WRIT" in dir_up or "SHORT COVER" in dir_up:
+            norm_dir = "BULLISH"
+        elif is_bearish(raw_dir) or "BEAR" in dir_up or "SHORT BUILD" in dir_up or "CALL WRIT" in dir_up or "LONG UNWIND" in dir_up:
+            norm_dir = "BEARISH"
+        else:
+            norm_dir = "NEUTRAL"
+    except Exception:
+        dir_up = str(direction or "").upper()
+        norm_dir = "BULLISH" if "BULL" in dir_up else ("BEARISH" if "BEAR" in dir_up else "NEUTRAL")
+
     try:
         from config.decision_matrix_loader import load_decision_matrix
         from src.engine.decision_matrix import delta_band
         dm_cfg = load_decision_matrix()
-        struct_for_delta = "IRON_CONDOR" if "NEUTRAL" in str(direction).upper() else ("BULL_PUT_SPREAD" if "BULL" in str(direction).upper() else "BEAR_CALL_SPREAD")
+        struct_for_delta = "IRON_CONDOR" if norm_dir == "NEUTRAL" else ("BULL_PUT_SPREAD" if norm_dir == "BULLISH" else "BEAR_CALL_SPREAD")
         mn_d, mx_d, danger_ceiling_short = delta_band(struct_for_delta, "SHORT", symbol=symbol, cfg=dm_cfg)
         target_short_delta = (mn_d + mx_d) / 2.0
     except Exception:
@@ -1103,6 +1186,11 @@ def get_candidate_strikes(
             vol = int(row.get("volume") or 0)
             delta = float(row.get("delta") or 0.0)
             abs_delta = abs(delta)
+
+            # Exclude ITM strikes before scoring (prevents ITM leaks when delta == 0.0)
+            is_otm = (opt_type == "CE" and strike >= underlying) or (opt_type == "PE" and strike <= underlying)
+            if not is_otm:
+                continue
 
             # Pre-filter: Discard candidate strikes whose delta breaches the danger ceiling for selling
             if abs_delta > danger_ceiling_short:
@@ -1154,18 +1242,14 @@ def get_candidate_strikes(
 
             # ── 5. Regime / Direction Alignment Bonus (0 - 10 pts) ────
             dir_bonus = 0.0
-            dir_upper = str(direction or "").upper()
-            if "BULL" in dir_upper and opt_type == "PE" and strike < underlying:
+            if norm_dir == "BULLISH" and opt_type == "PE" and strike < underlying:
                 dir_bonus = 10.0  # Bullish favors selling OTM PE (Bull Put Spread)
-            elif "BEAR" in dir_upper and opt_type == "CE" and strike > underlying:
+            elif norm_dir == "BEARISH" and opt_type == "CE" and strike > underlying:
                 dir_bonus = 10.0  # Bearish favors selling OTM CE (Bear Call Spread)
-            elif "RANGE" in dir_upper or "NEUTRAL" in dir_upper:
+            elif norm_dir == "NEUTRAL":
                 dir_bonus = 5.0   # Balanced two-sided credit selling
 
             composite_score = oi_score + spread_score + delta_score + wing_score + dir_bonus
-
-            # Mark OTM status
-            is_otm = (opt_type == "CE" and strike >= underlying) or (opt_type == "PE" and strike <= underlying)
 
             candidate_obj = {
                 "strike": strike,

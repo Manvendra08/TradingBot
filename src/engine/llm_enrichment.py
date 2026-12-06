@@ -1042,7 +1042,7 @@ def _build_deep_prompt(
     risk_flags = []
     if dte is not None and int(dte) <= 2:
         risk_flags.append(f"EXPIRY IMMINENT ({dte} DTE)")
-    if news_data and not is_nse_bse:
+    if news_data:
         high_impact = [
             i for i in (news_data.get("items") or []) if abs(i.get("score", 0)) >= 3
         ]
@@ -1051,10 +1051,9 @@ def _build_deep_prompt(
 
     if is_nse_bse:
         macro_or_constituent_guidance = (
-            "INDEX CONSTITUENT BREADTH & DRIVERS (NEWS SCRAPING DISABLED):\n"
-            "• Sentiment for this symbol is mathematically driven by the Index Net Move, Positive Contributors (Pullers) % of total,\n"
-            "  Negative Contributors (Draggers) % of total, and the Top 8 heavyweight constituents.\n"
-            "• News scraping and headline sentiment are completely bypassed and replaced by constituent breadth."
+            "INDEX CONSTITUENT BREADTH & MACRO CATALYSTS:\n"
+            "• Intraday directional bias is driven by Index Net Move, Positive/Negative Contributors %, Top 8 heavyweights, and OI flow.\n"
+            "• Tier-1 news (TradingView index wires, RBI, Hindu BusinessLine, Google News India) provides macro/policy catalyst context; never let lagging headlines override opposing live breadth."
         )
     else:
         macro_or_constituent_guidance = (
@@ -1221,8 +1220,8 @@ OI HISTORY:
             for c in ws.get("constituents", [])[:5]:
                 prompt += f"  - {c['symbol']}: Weight {c['weight_pct']:.2f}% | Change: {c['change_pct']:.2f}%\n"
 
-        if news_data and news_data.get("items"):
-            prompt += f"NEWS: {_format_news(news_data)}\n"
+    if news_data and news_data.get("items"):
+        prompt += f"NEWS: {_format_news(news_data)}\n"
     prompt += f"MACRO: {_format_macro_context(symbol)}\n"
 
     if open_trade:
@@ -1504,6 +1503,8 @@ def _build_exit_prompt(
         oi_flow_gt = f"BEARISH (CE writing +{ce_chg:,} outpaces PE writing +{pe_chg:,})"
     elif ce_chg < 0 and pe_chg < 0:
         oi_flow_gt = "NEUTRAL (Two-sided unwinding / squaring)"
+    else:
+        oi_flow_gt = "MIXED"
     is_nse_bse = base_sym in ("NIFTY", "BANKNIFTY", "SENSEX", "FINNIFTY", "MIDCPNIFTY")
     if is_nse_bse:
         cs = ctx.get("contributor_sentiment")
@@ -1517,7 +1518,9 @@ def _build_exit_prompt(
             from src.engine.index_contributors import format_contributor_sentiment_text
             news_or_breadth = format_contributor_sentiment_text(cs)
         else:
-            news_or_breadth = "INDEX CONSTITUENT SENTIMENT: Bypassed news / data unavailable."
+            news_or_breadth = "INDEX CONSTITUENT SENTIMENT: Data unavailable."
+        if news_data and news_data.get("items"):
+            news_or_breadth = f"{news_or_breadth}\nNEWS: {_format_news(news_data)}"
     elif news_data and news_data.get("items"):
         news_or_breadth = f"NEWS: {_format_news(news_data)}"
     else:
@@ -4515,8 +4518,6 @@ def get_llm_verdict(
     # Calculate DTE and store in scan_context
     # For MCX commodities, use futures_expiry (futures expire on a different schedule than options)
     _sym_base = symbol.upper().strip().split()[0]
-    if _sym_base in {"NIFTY", "BANKNIFTY", "SENSEX", "FINNIFTY", "MIDCPNIFTY"}:
-        news_data = None
     _is_mcx_sym = _sym_base in {"NATURALGAS", "CRUDEOIL", "GOLD", "SILVER"}
     if _is_mcx_sym and scan_context.get("futures_expiry"):
         expiry_val = scan_context.get("futures_expiry")
@@ -4687,9 +4688,6 @@ def get_exit_advice(
     # Check cache first
     now = time.time()
     deadline = now + 90.0  # 90-second budget for the entire call
-    _sym_base = symbol.upper().strip().split()[0]
-    if _sym_base in {"NIFTY", "BANKNIFTY", "SENSEX", "FINNIFTY", "MIDCPNIFTY"}:
-        news_data = None
     current_underlying = float(scan_context.get("underlying") or 0.0)
     trade_id = open_trade.get("id")
 
@@ -4918,10 +4916,6 @@ def get_multileg_verdict(
     from config.settings import DISABLE_LLM_ENRICHMENT
     if DISABLE_LLM_ENRICHMENT:
         return None
-
-    _sym_base = symbol.upper().strip().split()[0]
-    if _sym_base in {"NIFTY", "BANKNIFTY", "SENSEX", "FINNIFTY", "MIDCPNIFTY"}:
-        news_data = None
 
     from src.engine.multileg_llm_schema import LLMMultiLegVerdict
     from src.engine.multileg_llm_prompt import build_multileg_prompt

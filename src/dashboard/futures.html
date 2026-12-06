@@ -427,7 +427,7 @@
                 <div class="kpi-card">
                     <span class="kpi-title">Net Directional Tilt</span>
                     <span class="kpi-val" id="kpi-net-tilt">0.0% FLAT</span>
-                    <span class="kpi-sub">Directional skew limit: 60%</span>
+                    <span class="kpi-sub" id="kpi-net-tilt-sub">Directional skew limit: 100%</span>
                 </div>
                 <div class="kpi-card">
                     <span class="kpi-title">Realized Expectancy</span>
@@ -644,6 +644,15 @@
         <script>
             let equityChartInstance = null;
 
+            function esc(str) {
+                return String(str == null ? "" : str)
+                    .replace(/&/g, "&amp;")
+                    .replace(/</g, "&lt;")
+                    .replace(/>/g, "&gt;")
+                    .replace(/"/g, "&quot;")
+                    .replace(/'/g, "&#39;");
+            }
+
             function toggleTheme() {
                 const current = document.documentElement.getAttribute("data-theme") || "dark";
                 const next = current === "light" ? "dark" : "light";
@@ -664,11 +673,15 @@
                     document.getElementById("kpi-margin-sub").textContent = d.margin_used_pct + "% of Capital";
                     document.getElementById("kpi-positions").textContent = d.active_positions_count + " / " + d.max_positions;
                     document.getElementById("kpi-gross-notional").textContent = "₹" + (d.gross_notional || 0).toLocaleString("en-IN", {maximumFractionDigits: 0});
-                    document.getElementById("kpi-gross-mult").textContent = d.gross_notional_multiple + "x / 2.0x Max Gross";
+                    document.getElementById("kpi-gross-mult").textContent = d.gross_notional_multiple + "x / " + (d.max_gross_notional_multiple || 2.0) + "x Max Gross";
                     
                     const tiltEl = document.getElementById("kpi-net-tilt");
                     tiltEl.textContent = d.net_directional_pct + "% " + d.net_direction;
                     tiltEl.className = "kpi-val " + (d.net_direction === "LONG" ? "text-green" : (d.net_direction === "SHORT" ? "text-red" : ""));
+                    const tiltSubEl = document.getElementById("kpi-net-tilt-sub");
+                    if (tiltSubEl && d.max_net_directional_pct != null) {
+                        tiltSubEl.textContent = "Directional skew limit: " + d.max_net_directional_pct + "%";
+                    }
 
                     document.getElementById("kpi-expectancy").textContent = (d.expectancy_r >= 0 ? "+" : "") + d.expectancy_r + " R";
                     document.getElementById("kpi-winrate").textContent = "Win Rate: " + d.win_rate + "% (" + d.total_trades_count + " trades)";
@@ -713,10 +726,12 @@
                         const pnl = p.unrealized_pnl || 0;
                         const pnlClass = pnl >= 0 ? "text-green" : "text-red";
                         const sideBadge = p.direction === "LONG" ? "badge-green" : "badge-red";
+                        const gttTxt = String(p.gtt_status || "NONE");
+                        const gttBadge = gttTxt.startsWith("ACTIVE") ? "badge-blue" : (gttTxt === "PAPER" ? "badge-yellow" : "badge-red");
                         return `
                             <tr>
-                                <td><b>${p.tradingsymbol}</b></td>
-                                <td><span class="badge ${sideBadge}">${p.direction}</span></td>
+                                <td><b>${esc(p.tradingsymbol)}</b></td>
+                                <td><span class="badge ${sideBadge}">${esc(p.direction)}</span></td>
                                 <td>${p.lots} (${p.remaining_qty})</td>
                                 <td>₹${Number(p.entry_price).toFixed(2)}</td>
                                 <td>₹${Number(p.current_price).toFixed(2)}</td>
@@ -724,8 +739,8 @@
                                 <td>₹${Number(p.sl_price).toFixed(2)}</td>
                                 <td>₹${Number(p.t1_price).toFixed(2)}</td>
                                 <td>₹${Number(p.t2_price).toFixed(2)}</td>
-                                <td><span class="badge badge-blue">${p.gtt_status || "ACTIVE"}</span></td>
-                                <td style="color:var(--text-dim); font-family:var(--mono);">${formatEnteredAt(p.entered_at)}</td>
+                                <td><span class="badge ${gttBadge}">${esc(gttTxt)}</span></td>
+                                <td style="color:var(--text-dim); font-family:var(--mono);">${esc(formatEnteredAt(p.entered_at))}</td>
                             </tr>
                         `;
                     }).join("");
@@ -752,12 +767,13 @@
                         const sideBadge = w.side === "LONG" ? "badge-green" : "badge-red";
                         const statusBadge = w.status === "ARMED" ? "badge-green" : (w.status === "TRIGGERED" ? "badge-blue" : ((w.status === "SKIPPED" || w.status === "EXPIRED" || w.status === "CANCELLED") ? "badge-red" : "badge-yellow"));
                         const riskPerLot = Math.abs(w.planned_entry - w.sl) * w.lot_size;
+                        const noteText = w.skip_reason || (w.status === "TRIGGERED" ? "Executed" : "Ready for 09:30");
                         return `
                             <tr>
-                                <td><b>${w.symbol}</b></td>
-                                <td style="font-family:var(--mono);">${w.tradingsymbol}</td>
-                                <td><span class="badge ${sideBadge}">${w.side}</span></td>
-                                <td>${w.bias}</td>
+                                <td><b>${esc(w.symbol)}</b></td>
+                                <td style="font-family:var(--mono);">${esc(w.tradingsymbol)}</td>
+                                <td><span class="badge ${sideBadge}">${esc(w.side)}</span></td>
+                                <td>${esc(w.bias)}</td>
                                 <td><b>${w.score}/100</b></td>
                                 <td>₹${Number(w.planned_entry).toFixed(2)}</td>
                                 <td>₹${Number(w.sl).toFixed(2)}</td>
@@ -765,8 +781,8 @@
                                 <td>₹${Number(w.t2).toFixed(2)}</td>
                                 <td>${w.lots} (size ${w.lot_size})</td>
                                 <td>₹${Number(riskPerLot).toLocaleString("en-IN", {maximumFractionDigits: 0})}</td>
-                                <td><span class="badge ${statusBadge}">${w.status}</span></td>
-                                <td style="color:var(--text-dim);">${w.skip_reason || (w.status === "TRIGGERED" ? "Executed" : "Ready for 09:30")}</td>
+                                <td><span class="badge ${statusBadge}">${esc(w.status)}</span></td>
+                                <td style="color:var(--text-dim);">${esc(noteText)}</td>
                             </tr>
                         `;
                     }).join("");
@@ -796,7 +812,7 @@
                     const patEl = document.getElementById("wl-rejection-patterns");
                     if (d.rejection_summary && d.rejection_summary.length > 0) {
                         patEl.innerHTML = '<span style="color:var(--text-dim); font-weight:600; margin-right:4px;">REJECTION PATTERNS:</span>' +
-                            d.rejection_summary.map(p => `<span class="badge badge-red">${p.reason}: ${p.count} (${p.pct}%)</span>`).join("");
+                            d.rejection_summary.map(p => `<span class="badge badge-red">${esc(p.reason)}: ${p.count} (${p.pct}%)</span>`).join("");
                     } else {
                         patEl.innerHTML = '<span style="color:var(--text-dim);">No rejected watchlist setups recorded yet.</span>';
                     }
@@ -813,15 +829,15 @@
                         const outcome = w.skip_reason || (w.status === "TRIGGERED" ? "Executed" : (w.status === "ARMED" ? "Awaiting 09:30" : "—"));
                         return `
                             <tr>
-                                <td style="font-family:var(--mono);">${w.scan_date}</td>
-                                <td><b>${w.symbol}</b></td>
-                                <td><span class="badge ${sideBadge}">${w.side}</span></td>
+                                <td style="font-family:var(--mono);">${esc(w.scan_date)}</td>
+                                <td><b>${esc(w.symbol)}</b></td>
+                                <td><span class="badge ${sideBadge}">${esc(w.side)}</span></td>
                                 <td><b>${w.score}/100</b></td>
                                 <td>₹${Number(w.planned_entry).toFixed(2)}</td>
                                 <td style="font-family:var(--mono); font-size:12px;">₹${Number(w.sl).toFixed(2)} / ₹${Number(w.t1).toFixed(2)}</td>
                                 <td>${Number(w.r_multiple || 0).toFixed(2)}R</td>
-                                <td><span class="badge ${statusBadge}">${w.status}</span></td>
-                                <td style="color:${w.skip_reason ? 'var(--red, #ef4444)' : 'var(--text-dim)'}; font-family:var(--mono); font-size:12px;">${outcome}</td>
+                                <td><span class="badge ${statusBadge}">${esc(w.status)}</span></td>
+                                <td style="color:${w.skip_reason ? 'var(--red, #ef4444)' : 'var(--text-dim)'}; font-family:var(--mono); font-size:12px;">${esc(outcome)}</td>
                             </tr>
                         `;
                     }).join("");
@@ -837,12 +853,14 @@
                     const r = await res.json();
 
                     // Gross gauge
-                    document.getElementById("gauge-gross-val").textContent = r.gross_notional_multiple + "x / 2.0x";
-                    document.getElementById("gauge-gross-fill").style.width = Math.min((r.gross_notional_multiple / 2.0) * 100, 100) + "%";
+                    const maxGrossMult = Number(r.max_gross_notional_multiple || 2.0);
+                    document.getElementById("gauge-gross-val").textContent = r.gross_notional_multiple + "x / " + maxGrossMult + "x";
+                    document.getElementById("gauge-gross-fill").style.width = Math.min((r.gross_notional_multiple / maxGrossMult) * 100, 100) + "%";
 
                     // Net tilt gauge
-                    document.getElementById("gauge-net-val").textContent = r.net_directional_pct + "% / 60%";
-                    document.getElementById("gauge-net-fill").style.width = Math.min((r.net_directional_pct / 60.0) * 100, 100) + "%";
+                    const maxNetPct = Number(r.max_net_directional_pct || 100.0);
+                    document.getElementById("gauge-net-val").textContent = r.net_directional_pct + "% / " + maxNetPct + "%";
+                    document.getElementById("gauge-net-fill").style.width = Math.min((r.net_directional_pct / maxNetPct) * 100, 100) + "%";
 
                     // Gap stress gauge
                     document.getElementById("gauge-gap-val").textContent = r.gap_stress_loss_pct + "% / 6.0%";
@@ -929,20 +947,24 @@
                     }
 
                     tbody.innerHTML = d.trades.map(t => {
-                        const pnl = t.realized_pnl || 0;
+                        const closedAt = t.closed_at || t.exit_time || "";
+                        const dir = String(t.direction || t.side || "LONG").toUpperCase();
+                        const pnl = t.realized_pnl != null ? Number(t.realized_pnl) : Number(t.pnl || 0);
+                        const rMult = t.r_multiple_realized != null ? t.r_multiple_realized : t.pnl_r;
                         const pnlClass = pnl >= 0 ? "text-green" : "text-red";
-                        const sideBadge = t.direction === "LONG" ? "badge-green" : "badge-red";
+                        const sideBadge = dir === "LONG" ? "badge-green" : "badge-red";
+                        const pnlPrefix = pnl < 0 ? "-₹" : "₹";
                         return `
                             <tr>
-                                <td>${(t.closed_at || "").substring(0, 16)}</td>
-                                <td><b>${t.tradingsymbol}</b></td>
-                                <td><span class="badge ${sideBadge}">${t.direction}</span></td>
+                                <td style="font-family:var(--mono); color:var(--text-dim);">${esc(formatEnteredAt(closedAt))}</td>
+                                <td><b>${esc(t.tradingsymbol)}</b></td>
+                                <td><span class="badge ${sideBadge}">${esc(dir)}</span></td>
                                 <td>${t.lots}</td>
-                                <td>₹${Number(t.entry_price).toFixed(2)}</td>
+                                <td>₹${Number(t.entry_price || 0).toFixed(2)}</td>
                                 <td>₹${Number(t.exit_price || 0).toFixed(2)}</td>
-                                <td class="${pnlClass}" style="font-weight:700;">₹${Number(pnl).toLocaleString("en-IN", {maximumFractionDigits: 0})}</td>
-                                <td>${t.r_multiple_realized != null ? (t.r_multiple_realized >= 0 ? "+" : "") + Number(t.r_multiple_realized).toFixed(2) + " R" : "—"}</td>
-                                <td><span class="badge badge-yellow">${t.exit_reason || "CLOSED"}</span></td>
+                                <td class="${pnlClass}" style="font-weight:700;">${pnlPrefix}${Math.abs(pnl).toLocaleString("en-IN", {maximumFractionDigits: 0})}</td>
+                                <td>${rMult != null ? (Number(rMult) >= 0 ? "+" : "") + Number(rMult).toFixed(2) + " R" : "—"}</td>
+                                <td><span class="badge badge-yellow">${esc(t.exit_reason || "CLOSED")}</span></td>
                             </tr>
                         `;
                     }).join("");

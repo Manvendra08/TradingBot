@@ -46,11 +46,11 @@ class TestExpiryCutoffs:
         mock_dt.now.return_value = _make_ist_dt(15, 30, weekday=3)  # Thu July 2, 2026
         allowed, reason = is_trading_allowed_now("NIFTY", "2026-07-02")
         assert allowed is False
-        assert "end-of-session" in reason
+        assert "0DTE expiry entry cutoff" in reason
 
-        # Window 5: Expiry day trading cutoff after 15:40
+        # Window 5: Expiry day trading cutoff after 15:40 (EXIT hits Window 5; ENTRY hits Window 2 0DTE 14:00 cutoff)
         mock_dt.now.return_value = _make_ist_dt(15, 45, weekday=3)
-        allowed, reason = is_trading_allowed_now("NIFTY", "2026-07-02")
+        allowed, reason = is_trading_allowed_now("NIFTY", "2026-07-02", operation="EXIT")
         assert allowed is False
         assert "Expiry day trading cutoff" in reason
 
@@ -68,6 +68,7 @@ class TestExpiryCutoffs:
     def test_mcx_expiry_cutoff(self, mock_dt):
         import datetime as _real_dt
 
+        mock_dt.side_effect = lambda *a, **kw: _real_dt.datetime(*a, **kw)
         mock_dt.strptime.side_effect = lambda s, f: _real_dt.datetime.strptime(s, f)
 
         # Use Tuesday (not Thursday) to avoid EIA window collision

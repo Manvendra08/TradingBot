@@ -164,7 +164,10 @@ def calculate_setup_score(f: Dict[str, Any], bias: str, regime: str) -> int:
     rs_score = 0
     rs_idx = float(f.get("rs_rank_index", 50.0))
     rs_sec = float(f.get("rs_rank_sector", 50.0))
-    rs_score = int(min(25, (rs_idx + rs_sec) * 0.25))
+    if bias in ("STRONG_BEAR", "BEAR"):
+        rs_score = int(min(25, ((100.0 - rs_idx) + (100.0 - rs_sec)) * 0.25))
+    else:
+        rs_score = int(min(25, (rs_idx + rs_sec) * 0.25))
 
     oi_score = 0
     oi_20d = str(f.get("oi_flow_20d", "NONE"))
@@ -485,7 +488,7 @@ def build_watchlist(
 
         # 6. Sizing: Use fixed min_lots from stockfut.json for all trades
         # (bypassing dynamic risk-based sizing to enforce uniform position sizing).
-        lots = cfg["min_lots"]
+        lots = int(config.get("min_lots", 2))
         
         # Verify the fixed lot size doesn't breach risk limits
         risk_safe_lots, skip_reason = calculate_future_lots(
@@ -493,6 +496,7 @@ def build_watchlist(
             lot_size=contract.lot_size,
             capital=capital,
             budget_pct=budget_pct,
+            min_lots=lots,
             max_risk_mult=max_risk_mult,
         )
         if skip_reason:

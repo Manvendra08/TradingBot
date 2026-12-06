@@ -17,7 +17,7 @@ import logging
 import re
 import time
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
 from config.settings import IST
@@ -46,6 +46,18 @@ def _dte_from_expiry(expiry: str) -> int:
         return 999
 
 
+def _resolve_matrix_config_version() -> int:
+    """Resolve integer decision matrix config major version cleanly."""
+    try:
+        from config.decision_matrix_loader import load_decision_matrix
+        raw_ver = load_decision_matrix().get("version", 1)
+        if isinstance(raw_ver, int):
+            return raw_ver
+        return int(str(raw_ver).split(".")[0])
+    except Exception:
+        return 1
+
+
 _AI_CLOSE_PENDING_PAPER_BOOKS: dict[str, float] = {}
 _AI_CLOSE_EVENT_TIMESTAMPS: list[float] = []
 MAX_AI_CLOSES_PER_15M_WINDOW: int = 3
@@ -64,7 +76,7 @@ def _get_stop_loss_threshold_rupees(book: dict, legs: list[dict], symbol: str) -
 
     base_symbol = symbol.upper().split()[0] if symbol else symbol.upper()
     lot_size = LOT_SIZES.get(symbol, LOT_SIZES.get(base_symbol, 1))
-    total_lots = max((int(leg.get("lots") or 1) for leg in legs), default=1)
+    total_lots = min((int(leg.get("lots") or 1) for leg in legs), default=1)
 
     strategy_type = (book.get("strategy_type") or book.get("structure") or "").upper()
     net_premium = float(book.get("net_premium") or 0.0)
@@ -338,6 +350,28 @@ def _monitor_open_books(
             })
             continue
 
+        # Refresh live leg delta from scan_context option_rows before TESTED_SIDE evaluation
+        sc_rows = list((scan_context or {}).get("option_rows") or [])
+        if sc_rows:
+            for _leg in legs:
+                _l_stk = float(_leg.get("strike") or 0.0)
+                _l_opt = str(_leg.get("option_type") or "").upper().strip()
+                _l_exp = str(_leg.get("expiry") or expiry or "").strip()
+                _l_side = str(_leg.get("side") or "SELL").upper().strip()
+                for _row in sc_rows:
+                    _r_exp = str(_row.get("expiry") or "").strip()
+                    if _l_exp and _r_exp and _r_exp != _l_exp:
+                        continue
+                    if abs(float(_row.get("strike") or 0.0) - _l_stk) < 0.01 and str(_row.get("option_type") or "").upper().strip() == _l_opt:
+                        _raw_d = _row.get("delta")
+                        if _raw_d is not None:
+                            try:
+                                _d_val = float(_raw_d)
+                                _leg["delta"] = -_d_val if _l_side == "SELL" else _d_val
+                            except (TypeError, ValueError):
+                                pass
+                        break
+
         # ── Decision Matrix Exit Priority Evaluation ─────────────────
         from config.decision_matrix_loader import get_decision_matrix_mode, load_decision_matrix
         from src.engine.exit_evaluator import evaluate_exit_priority, order_legs_for_exit
@@ -346,20 +380,31 @@ def _monitor_open_books(
         matrix_mode = get_decision_matrix_mode(symbol)
         dte = _dte_from_expiry(expiry)
         curr_und_val = float((scan_context or {}).get("underlying") or entry_underlying)
+        _verdict_str = (
+            (intel or {}).get("verdict_label")
+            or (scan_context or {}).get("verdict_label")
+            or (scan_context or {}).get("verdict")
+            or (scan_context or {}).get("regime")
+        )
+        _verdict_conf = int((intel or {}).get("confidence") or (scan_context or {}).get("engine_confidence") or 0)
         market_state = {
             "symbol": symbol,
             "underlying": curr_und_val,
             "total_pnl": total_pnl,
             "expiry": expiry,
             "days_to_expiry": dte,
+            "option_rows": sc_rows,
             "candle_close_15m": (scan_context or {}).get("candle_close_15m"),
             "upcoming_event": (intel or {}).get("upcoming_event") or (scan_context or {}).get("upcoming_event"),
-            "new_verdict": (scan_context or {}).get("verdict") or (scan_context or {}).get("regime"),
+            "verdict": _verdict_str,
+            "new_verdict": _verdict_str,
+            "confidence": _verdict_conf,
+            "new_confidence": _verdict_conf,
             "nymex_direction": (scan_context or {}).get("nymex_direction") or (intel or {}).get("nymex_direction"),
             "total_capital": get_total_capital(),
         }
 
-        matrix_cfg = load_decision_matrix(symbol)
+        matrix_cfg = load_decision_matrix()
         matrix_exit_dec = evaluate_exit_priority(
             book=book,
             legs=legs,
@@ -407,28 +452,63 @@ def _monitor_open_books(
                 })
                 continue
 
-        # ── Check exit conditions ──────────────────────────────────────
-        # 4a. Profit target
-        if net_premium > 0:
-            from config.settings import LOT_SIZES
-            base_symbol = symbol.upper().split()[0] if symbol else symbol.upper()
-            lot_size = LOT_SIZES.get(base_symbol, 1)
-            total_lots = max((int(leg.get("lots") or 1) for leg in legs), default=1)
-            max_profit = net_premium * lot_size * total_lots  # Total premium collected for strategy
-            profit_pct = total_pnl / max_profit if max_profit > 0 else 0.0
-            if profit_pct >= profit_target_pct:
+        # ── Check legacy exit conditions (only when matrix is NOT in enforce mode) ──
+        dte = _dte_from_expiry(expiry)
+        now_ist = datetime.now(IST)
+        base_sym_u = symbol.upper().split()[0] if symbol else ""
+        is_mcx = base_sym_u in ("NATURALGAS", "CRUDEOIL", "GOLD", "SILVER")
+        is_weekly_index = base_sym_u in ("NIFTY", "BANKNIFTY", "SENSEX", "FINNIFTY", "MIDCPNIFTY")
+
+        if matrix_mode != "enforce":
+            # 4a. Profit target
+            if net_premium > 0:
+                from config.settings import LOT_SIZES
+                lot_size = LOT_SIZES.get(symbol, LOT_SIZES.get(base_sym_u, 1))
+                total_lots = min((int(leg.get("lots") or 1) for leg in legs), default=1)
+                max_profit = net_premium * lot_size * total_lots  # Total premium collected for strategy
+                profit_pct = total_pnl / max_profit if max_profit > 0 else 0.0
+                if profit_pct >= profit_target_pct:
+                    log.info(
+                        "[multileg-paper] %s: book %s hit profit target %.0f%% >= %.0f%%",
+                        symbol,
+                        book_id,
+                        profit_pct * 100,
+                        profit_target_pct * 100,
+                    )
+                    curr_und = float((scan_context or {}).get("underlying") or entry_underlying)
+                    leg_exits = _build_real_leg_exits(symbol, expiry, legs, scan_context, book)
+                    close_book(
+                        book_id, now_iso, "CLOSED",
+                        f"PROFIT_TARGET ({profit_pct*100:.0f}% of max)",
+                        total_pnl,
+                        curr_und,
+                        leg_exits=leg_exits,
+                    )
+                    closed_actions.append({
+                        "action": "CLOSED",
+                        "book_id": book_id,
+                        "strategy_type": book.get("strategy_type") or book.get("structure"),
+                        "reason": f"Profit target hit: {profit_pct*100:.0f}%",
+                        "total_pnl": total_pnl,
+                        "legs": legs,
+                    })
+                    continue
+
+            # 4b. Stop loss
+            stop_loss_threshold_rupees = _get_stop_loss_threshold_rupees(book, legs, symbol)
+            if total_pnl <= -stop_loss_threshold_rupees:
                 log.info(
-                    "[multileg-paper] %s: book %s hit profit target %.0f%% >= %.0f%%",
+                    "[multileg-paper] %s: book %s hit stop loss — loss ₹%.1f exceeds cap ₹%.1f",
                     symbol,
                     book_id,
-                    profit_pct * 100,
-                    profit_target_pct * 100,
+                    abs(total_pnl),
+                    stop_loss_threshold_rupees,
                 )
                 curr_und = float((scan_context or {}).get("underlying") or entry_underlying)
                 leg_exits = _build_real_leg_exits(symbol, expiry, legs, scan_context, book)
                 close_book(
                     book_id, now_iso, "CLOSED",
-                    f"PROFIT_TARGET ({profit_pct*100:.0f}% of max)",
+                    f"STOP_LOSS (loss ₹{abs(total_pnl):.0f} > cap ₹{stop_loss_threshold_rupees:.0f})",
                     total_pnl,
                     curr_und,
                     leg_exits=leg_exits,
@@ -437,95 +517,63 @@ def _monitor_open_books(
                     "action": "CLOSED",
                     "book_id": book_id,
                     "strategy_type": book.get("strategy_type") or book.get("structure"),
-                    "reason": f"Profit target hit: {profit_pct*100:.0f}%",
+                    "reason": f"Stop loss hit: ₹{abs(total_pnl):.0f} loss",
                     "total_pnl": total_pnl,
                     "legs": legs,
                 })
                 continue
 
-        # 4b. Stop loss
-        stop_loss_threshold_rupees = _get_stop_loss_threshold_rupees(book, legs, symbol)
-        if total_pnl <= -stop_loss_threshold_rupees:
-            log.info(
-                "[multileg-paper] %s: book %s hit stop loss — loss ₹%.1f exceeds cap ₹%.1f",
-                symbol,
-                book_id,
-                abs(total_pnl),
-                stop_loss_threshold_rupees,
-            )
-            curr_und = float((scan_context or {}).get("underlying") or entry_underlying)
-            leg_exits = _build_real_leg_exits(symbol, expiry, legs, scan_context, book)
-            close_book(
-                book_id, now_iso, "CLOSED",
-                f"STOP_LOSS (loss ₹{abs(total_pnl):.0f} > cap ₹{stop_loss_threshold_rupees:.0f})",
-                total_pnl,
-                curr_und,
-                leg_exits=leg_exits,
-            )
-            closed_actions.append({
-                "action": "CLOSED",
-                "book_id": book_id,
-                "strategy_type": book.get("strategy_type") or book.get("structure"),
-                "reason": f"Stop loss hit: ₹{abs(total_pnl):.0f} loss",
-                "total_pnl": total_pnl,
-                "legs": legs,
-            })
-            continue
+            # 4c. Time decay exit (SEBI Dec 7, 2026 schedule-aware)
+            is_dec7_plus = now_ist.date() >= date(2026, 12, 7)
+            is_expiry_close = False
+            if dte == 0:
+                if is_mcx:
+                    is_expiry_close = (now_ist.hour > 23 or (now_ist.hour == 23 and now_ist.minute >= 25))
+                elif is_dec7_plus:
+                    # Expiring index stops at 15:30 IST; exit at 15:20 IST ahead of settlement window
+                    is_expiry_close = (now_ist.hour > 15 or (now_ist.hour == 15 and now_ist.minute >= 20))
+                else:
+                    is_expiry_close = (now_ist.hour > 15 or (now_ist.hour == 15 and now_ist.minute >= 15))
 
-        # 4c. Time decay exit
-        dte = _dte_from_expiry(expiry)
-        now_ist = datetime.now(IST)
-        is_mcx = symbol in ("NATURALGAS", "CRUDEOIL", "GOLD", "SILVER")
-        is_weekly_index = symbol in ("NIFTY", "BANKNIFTY", "SENSEX")
-        is_expiry_close = False
-        if dte == 0:
-            if is_mcx:
-                is_expiry_close = (now_ist.hour > 23 or (now_ist.hour == 23 and now_ist.minute >= 25))
+            if (time_decay_exit_dte > 0 and dte <= time_decay_exit_dte and dte > 0):
+                should_exit_time_decay = True
+                exit_reason_str = f"TIME_DECAY (DTE {dte} <= {time_decay_exit_dte})"
+            elif (dte == 0 and is_expiry_close):
+                should_exit_time_decay = True
+                exp_cutoff_lbl = "23:25 IST" if is_mcx else ("15:20 IST" if is_dec7_plus else "15:15 IST")
+                exit_reason_str = f"EXPIRY_SQUAREOFF ({exp_cutoff_lbl})"
+            elif dte < 0:
+                should_exit_time_decay = True
+                exit_reason_str = f"EXPIRED (DTE {dte})"
             else:
-                # Expiry day mandatory exit at 15:15 IST
-                is_expiry_close = (now_ist.hour > 15 or (now_ist.hour == 15 and now_ist.minute >= 15))
+                should_exit_time_decay = False
 
-        # C15 FIX: Honor configured time_decay_exit_dte for all instruments (NIFTY/BANKNIFTY/SENSEX/MCX)
-        if (time_decay_exit_dte > 0 and dte <= time_decay_exit_dte and dte > 0):
-            should_exit_time_decay = True
-            exit_reason_str = f"TIME_DECAY (DTE {dte} <= {time_decay_exit_dte})"
-        elif (dte == 0 and is_expiry_close):
-            should_exit_time_decay = True
-            exit_reason_str = "EXPIRY_SQUAREOFF (15:15 IST)" if not is_mcx else "EXPIRY_SQUAREOFF (23:25 IST)"
-        elif dte < 0:
-            should_exit_time_decay = True
-            exit_reason_str = f"EXPIRED (DTE {dte})"
-        else:
-            should_exit_time_decay = False
-
-        if should_exit_time_decay:
-            log.info(
-                "[multileg-paper] %s: book %s time decay exit — DTE %d (time_decay_exit_dte=%d)",
-                symbol,
-                book_id,
-                dte,
-                time_decay_exit_dte,
-            )
-            curr_und = float((scan_context or {}).get("underlying") or entry_underlying)
-            leg_exits = _build_real_leg_exits(symbol, expiry, legs, scan_context, book)
-
-            curr_und = float((scan_context or {}).get("underlying") or entry_underlying)
-            close_book(
-                book_id, now_iso, "CLOSED",
-                exit_reason_str,
-                total_pnl,
-                curr_und,
-                leg_exits=leg_exits,
-            )
-            closed_actions.append({
-                "action": "CLOSED",
-                "book_id": book_id,
-                "strategy_type": book.get("strategy_type") or book.get("structure"),
-                "reason": exit_reason_str,
-                "total_pnl": total_pnl,
-                "legs": legs,
-            })
-            continue
+            if should_exit_time_decay:
+                log.info(
+                    "[multileg-paper] %s: book %s time decay exit — DTE %d (time_decay_exit_dte=%d)",
+                    symbol,
+                    book_id,
+                    dte,
+                    time_decay_exit_dte,
+                )
+                curr_und = float((scan_context or {}).get("underlying") or entry_underlying)
+                leg_exits = _build_real_leg_exits(symbol, expiry, legs, scan_context, book)
+                close_book(
+                    book_id, now_iso, "CLOSED",
+                    exit_reason_str,
+                    total_pnl,
+                    curr_und,
+                    leg_exits=leg_exits,
+                )
+                closed_actions.append({
+                    "action": "CLOSED",
+                    "book_id": book_id,
+                    "strategy_type": book.get("strategy_type") or book.get("structure"),
+                    "reason": exit_reason_str,
+                    "total_pnl": total_pnl,
+                    "legs": legs,
+                })
+                continue
 
         # 4d. Structural Invalidation exit (spot breached thesis invalidation level)
         inval_spot = None
@@ -584,6 +632,7 @@ def _monitor_open_books(
                 log.debug("[multileg-paper] Invalidation check error: %s", _ie)
 
         # 4e. AI exit advice (full mode only)
+        book_closed = False
         if ai_mode == "full":
             try:
                 from src.engine.llm_enrichment import get_multileg_exit_advice
@@ -607,44 +656,94 @@ def _monitor_open_books(
                         if exit_advisor_enabled:
                             # 0DTE Safety Guard: For weekly index options on expiry day (DTE 0) before 13:00 IST,
                             # do NOT autonomously close if P&L >= 0 (e.g. early morning time/pin-risk hallucinations).
-                            if is_weekly_index and dte == 0 and (now_ist.hour < 15 or (now_ist.hour == 15 and now_ist.minute < 15)) and total_pnl >= 0:
-                                log.info(
-                                    "[multileg-paper] %s: book %s — Suppressed premature 0DTE morning AI close (%s IST, PnL=₹%.0f): %s",
-                                    symbol,
-                                    book_id,
-                                    now_ist.strftime("%H:%M"),
-                                    total_pnl,
-                                    reasoning,
-                                )
-                                continue
-
-                            # Non-Expiry Guard: For weekly index options on non-expiry days (DTE > 0),
-                            # strictly suppress AI closes that cite expiry day, 0DTE, or time decay triggers.
+                            suppressed_0dte = is_weekly_index and dte == 0 and now_ist.hour < 13 and total_pnl >= 0
                             lower_reason = reasoning.lower()
                             is_expiry_reason = any(term in lower_reason for term in (
                                 "dte is 0", "dte 0", "0 dte", "0dte", "zero days to", "0 days to",
                                 "expiry day", "past 13:00", "past the 13:00", "time decay",
                                 "expiry-day", "expiration day", "time exit", "time-exit"
                             ))
-                            if is_weekly_index and dte > 0 and is_expiry_reason:
+                            suppressed_non_expiry = is_weekly_index and dte > 0 and is_expiry_reason
+
+                            if suppressed_0dte:
+                                log.info(
+                                    "[multileg-paper] %s: book %s — Suppressed premature 0DTE morning AI close (%s IST, PnL=₹%.0f): %s",
+                                    symbol, book_id, now_ist.strftime("%H:%M"), total_pnl, reasoning,
+                                )
+                            elif suppressed_non_expiry:
                                 _AI_CLOSE_PENDING_PAPER_BOOKS.pop(book_id, None)
                                 log.warning(
                                     "[multileg-paper] %s: book %s — Suppressed false AI expiry/time-decay close on non-expiry day (DTE=%d, expiry=%s): %s",
-                                    symbol,
-                                    book_id,
-                                    dte,
-                                    expiry,
-                                    reasoning,
+                                    symbol, book_id, dte, expiry, reasoning,
                                 )
-                                continue
+                            else:
+                                import time as _time
+                                now_ts = _time.time()
+                                ai_exit_dec = evaluate_exit_priority(
+                                    book=book,
+                                    legs=legs,
+                                    market_state=market_state,
+                                    cfg=matrix_cfg,
+                                    now_ist=now_ist,
+                                    ai_verdict=advice,
+                                )
+                                if not (ai_exit_dec.should_exit and ai_exit_dec.exit_reason == "AI_TIGHTEN"):
+                                    log.info(
+                                        "[multileg-paper] %s: book %s — AI CLOSE rejected by ai_authority gate"
+                                        " (PnL=₹%.0f not yet at 30%% profit or 50%% SL ratio): %s",
+                                        symbol, book_id, total_pnl, reasoning,
+                                    )
+                                    _AI_CLOSE_PENDING_PAPER_BOOKS.pop(book_id, None)
+                                else:
+                                    _AI_CLOSE_EVENT_TIMESTAMPS[:] = [ts for ts in _AI_CLOSE_EVENT_TIMESTAMPS if (now_ts - ts) <= 900]
+                                    if len(_AI_CLOSE_EVENT_TIMESTAMPS) >= MAX_AI_CLOSES_PER_15M_WINDOW:
+                                        log.warning(
+                                            "[multileg-paper] %s: book %s — AI CLOSE throttled by mass-close circuit breaker (%d closes in last 15m >= cap %d): %s",
+                                            symbol, book_id, len(_AI_CLOSE_EVENT_TIMESTAMPS), MAX_AI_CLOSES_PER_15M_WINDOW, reasoning,
+                                        )
+                                    else:
+                                        _AI_CLOSE_EVENT_TIMESTAMPS.append(now_ts)
+                                        _AI_CLOSE_PENDING_PAPER_BOOKS.pop(book_id, None)
+                                        log.info(
+                                            "[multileg-paper] %s: book %s — AI executing CLOSE authorized by ai_authority gate"
+                                            " (ai_tighten=%s, detail=%s): %s",
+                                            symbol, book_id, ai_exit_dec.should_exit, ai_exit_dec.details, reasoning,
+                                        )
+                                        clean_reason = " ".join(reasoning.split()).strip()
+                                        exit_reason_str = f"CLOSED_AI_EXIT ({clean_reason})" if clean_reason else "CLOSED_AI_EXIT"
+                                        curr_und = float((scan_context or {}).get("underlying") or entry_underlying)
+                                        leg_exits = _build_real_leg_exits(symbol, expiry, legs, scan_context, book)
+                                        close_book(
+                                            book_id, now_iso, "CLOSED",
+                                            exit_reason_str,
+                                            total_pnl,
+                                            curr_und,
+                                            leg_exits=leg_exits,
+                                        )
+                                        closed_actions.append({
+                                            "action": "CLOSED",
+                                            "book_id": book_id,
+                                            "strategy_type": book.get("strategy_type") or book.get("structure"),
+                                            "reason": exit_reason_str,
+                                            "total_pnl": total_pnl,
+                                            "legs": legs,
+                                        })
+                                        book_closed = True
+                        else:
+                            log.info(
+                                "[multileg-paper] %s: book %s — AI recommends CLOSE (advisory only; AI Exit Advisor disabled): %s",
+                                symbol, book_id, reasoning,
+                            )
+                    else:
+                        _AI_CLOSE_PENDING_PAPER_BOOKS.pop(book_id, None)
 
-                            # AI-Authority Gate (replaces legacy is_consecutive/pnl_co_sign heuristics).
-                            # evaluate_exit_priority with ai_verdict checks close_allowed_min_profit_credit_pct (30%)
-                            # and close_allowed_min_loss_stop_ratio (50%) from ai_authority config block.
-                            # AI may only close when EITHER profit OR loss threshold is genuinely reached.
-                            import time as _time
-                            now_ts = _time.time()
-                            ai_exit_dec = evaluate_exit_priority(
+                    if not book_closed and action == "ADJUST":
+                        adjustment_details = advice.get("adjustment")
+                        from config.runtime_config import load_runtime_config
+                        exit_advisor_enabled = load_runtime_config().get("live_ai_exit_advisor_enabled", True)
+                        if exit_advisor_enabled and adjustment_details and adjustment_count < 3:
+                            # Gate ADJUST through AI_TIGHTEN authority check just like CLOSE
+                            adj_auth_dec = evaluate_exit_priority(
                                 book=book,
                                 legs=legs,
                                 market_state=market_state,
@@ -652,207 +751,147 @@ def _monitor_open_books(
                                 now_ist=now_ist,
                                 ai_verdict=advice,
                             )
-                            if not (ai_exit_dec.should_exit and ai_exit_dec.exit_reason == "AI_TIGHTEN"):
+                            if not (adj_auth_dec.should_exit and adj_auth_dec.exit_reason == "AI_TIGHTEN"):
                                 log.info(
-                                    "[multileg-paper] %s: book %s — AI CLOSE rejected by ai_authority gate"
-                                    " (PnL=₹%.0f not yet at 30%% profit or 50%% SL ratio): %s",
-                                    symbol,
-                                    book_id,
-                                    total_pnl,
-                                    reasoning,
+                                    "[multileg-paper] %s: book %s — AI ADJUST rejected by ai_authority gate (PnL=₹%.0f): %s",
+                                    symbol, book_id, total_pnl, reasoning,
                                 )
-                                _AI_CLOSE_PENDING_PAPER_BOOKS.pop(book_id, None)
-                                continue
+                            else:
+                                close_strike = float(adjustment_details.get("close_strike") or 0.0)
+                                close_opt = str(adjustment_details.get("close_option_type") or "").upper().strip()
+                                new_strike = float(adjustment_details.get("new_strike") or 0.0)
+                                new_opt = str(adjustment_details.get("new_option_type") or close_opt).upper().strip()
+                                adj_rationale = str(adjustment_details.get("rationale") or reasoning)
 
-                            # Cluster / Mass-Exit Breaker: Throttle if more than 3 AI closes trigger within 15 minutes
-                            _AI_CLOSE_EVENT_TIMESTAMPS[:] = [ts for ts in _AI_CLOSE_EVENT_TIMESTAMPS if (now_ts - ts) <= 900]
-                            if len(_AI_CLOSE_EVENT_TIMESTAMPS) >= MAX_AI_CLOSES_PER_15M_WINDOW:
-                                log.warning(
-                                    "[multileg-paper] %s: book %s — AI CLOSE throttled by mass-close circuit breaker (%d closes in last 15m >= cap %d): %s",
-                                    symbol,
-                                    book_id,
-                                    len(_AI_CLOSE_EVENT_TIMESTAMPS),
-                                    MAX_AI_CLOSES_PER_15M_WINDOW,
-                                    reasoning,
-                                )
-                                continue
+                                target_leg = None
+                                for l in legs:
+                                    if abs(float(l.get("strike") or 0.0) - close_strike) < 0.01 and str(l.get("option_type") or "").upper().strip() == close_opt:
+                                        target_leg = l
+                                        break
+                                if not target_leg and close_opt:
+                                    same_opt_legs = [l for l in legs if str(l.get("option_type") or "").upper().strip() == close_opt]
+                                    if len(same_opt_legs) == 1:
+                                        target_leg = same_opt_legs[0]
 
-                            # Authorized — record timestamp, clear pending flag and proceed to close
-                            _AI_CLOSE_EVENT_TIMESTAMPS.append(now_ts)
-                            _AI_CLOSE_PENDING_PAPER_BOOKS.pop(book_id, None)
+                                roll_valid = bool(target_leg and new_strike > 0 and new_opt in ("CE", "PE"))
+                                if roll_valid and target_leg is not None:
+                                    target_side = str(target_leg.get("side") or "SELL").upper()
+                                    target_stk = float(target_leg.get("strike") or 0.0)
+                                    if target_side == "SELL":
+                                        if new_opt == "PE":
+                                            if new_strike >= target_stk:
+                                                log.warning("[multileg-paper] %s: AI roll rejected — Put roll must move further OTM (new strike %.1f >= current %.1f)", symbol, new_strike, target_stk)
+                                                roll_valid = False
+                                            pe_wings = [float(l.get("strike") or 0.0) for l in legs if str(l.get("option_type") or "").upper().strip() == "PE" and str(l.get("side") or "").upper().strip() == "BUY"]
+                                            if roll_valid and pe_wings and new_strike <= max(pe_wings):
+                                                log.warning("[multileg-paper] %s: AI roll rejected — Put roll would breach/invert long wing (new strike %.1f <= wing %.1f)", symbol, new_strike, max(pe_wings))
+                                                roll_valid = False
+                                        elif new_opt == "CE":
+                                            if new_strike <= target_stk:
+                                                log.warning("[multileg-paper] %s: AI roll rejected — Call roll must move further OTM (new strike %.1f <= current %.1f)", symbol, new_strike, target_stk)
+                                                roll_valid = False
+                                            ce_wings = [float(l.get("strike") or 0.0) for l in legs if str(l.get("option_type") or "").upper().strip() == "CE" and str(l.get("side") or "").upper().strip() == "BUY"]
+                                            if roll_valid and ce_wings and new_strike >= min(ce_wings):
+                                                log.warning("[multileg-paper] %s: AI roll rejected — Call roll would breach/invert long wing (new strike %.1f >= wing %.1f)", symbol, new_strike, min(ce_wings))
+                                                roll_valid = False
 
-                            log.info(
-                                "[multileg-paper] %s: book %s — AI executing CLOSE authorized by ai_authority gate"
-                                " (ai_tighten=%s, detail=%s): %s",
-                                symbol,
-                                book_id,
-                                ai_exit_dec.should_exit,
-                                ai_exit_dec.details,
-                                reasoning,
-                            )
-                            clean_reason = " ".join(reasoning.split()).strip()
-                            exit_reason_str = f"CLOSED_AI_EXIT ({clean_reason})" if clean_reason else "CLOSED_AI_EXIT"
-                            curr_und = float((scan_context or {}).get("underlying") or entry_underlying)
-                            leg_exits = _build_real_leg_exits(symbol, expiry, legs, scan_context, book)
-                            close_book(
-                                book_id, now_iso, "CLOSED",
-                                exit_reason_str,
-                                total_pnl,
-                                curr_und,
-                                leg_exits=leg_exits,
-                            )
-                            closed_actions.append({
-                                "action": "CLOSED",
-                                "book_id": book_id,
-                                "strategy_type": book.get("strategy_type") or book.get("structure"),
-                                "reason": exit_reason_str,
-                                "total_pnl": total_pnl,
-                                "legs": legs,
-                            })
-                            continue
-                        else:
-                            log.info(
-                                "[multileg-paper] %s: book %s — AI recommends CLOSE (advisory only; AI Exit Advisor disabled): %s",
-                                symbol,
-                                book_id,
-                                reasoning,
-                            )
-                    else:
-                        # C20 FIX: Clear staged close when AI action is HOLD or non-CLOSE
-                        _AI_CLOSE_PENDING_PAPER_BOOKS.pop(book_id, None)
+                                if roll_valid and target_leg is not None:
+                                    from src.engine.multileg_pnl import _resolve_leg_current_premium
+                                    from src.engine.trade_plan import get_option_premium
+                                    close_exit_prem = _resolve_leg_current_premium(symbol, target_leg, scan_context, book)
+                                    curr_und = float((scan_context or {}).get("underlying") or entry_underlying)
+                                    opt_rows = (scan_context or {}).get("option_rows") or []
+                                    new_prem = get_option_premium(
+                                        symbol=symbol,
+                                        expiry=expiry,
+                                        strike=new_strike,
+                                        option_type=new_opt,
+                                        option_rows=opt_rows,
+                                        underlying_price=curr_und,
+                                    ) or 0.0
+                                    if new_prem <= 0:
+                                        for row in opt_rows:
+                                            r_exp = str(row.get("expiry") or "").strip()
+                                            if expiry and r_exp and r_exp != expiry:
+                                                continue
+                                            if abs(float(row.get("strike") or 0.0) - new_strike) < 0.01 and str(row.get("option_type") or "").upper().strip() == new_opt:
+                                                new_prem = float(row.get("ltp") or 0.0)
+                                                break
 
-                    if action == "ADJUST":
-                        adjustment_details = advice.get("adjustment")
-                        from config.runtime_config import load_runtime_config
-                        exit_advisor_enabled = load_runtime_config().get("live_ai_exit_advisor_enabled", True)
-                        if exit_advisor_enabled and adjustment_details and adjustment_count < 3:
-                            close_strike = float(adjustment_details.get("close_strike") or 0.0)
-                            close_opt = str(adjustment_details.get("close_option_type") or "").upper().strip()
-                            new_strike = float(adjustment_details.get("new_strike") or 0.0)
-                            new_opt = str(adjustment_details.get("new_option_type") or close_opt).upper().strip()
-                            new_side = str(adjustment_details.get("new_side") or "SELL").upper().strip()
-                            adj_rationale = str(adjustment_details.get("rationale") or reasoning)
+                                    if new_prem > 0:
+                                        new_delta_val = 0.20 if new_opt == "CE" else -0.20
+                                        for row in opt_rows:
+                                            r_exp = str(row.get("expiry") or "").strip()
+                                            if expiry and r_exp and r_exp != expiry:
+                                                continue
+                                            if abs(float(row.get("strike") or 0.0) - new_strike) < 0.01 and str(row.get("option_type") or "").upper().strip() == new_opt:
+                                                if row.get("delta") is not None:
+                                                    _rd = float(row.get("delta"))
+                                                    new_delta_val = -_rd if str(target_leg.get("side") or "SELL").upper() == "SELL" else _rd
+                                                break
 
-                            # Locate leg to close
-                            target_leg = None
-                            for l in legs:
-                                if abs(float(l.get("strike") or 0.0) - close_strike) < 0.01 and str(l.get("option_type") or "").upper().strip() == close_opt:
-                                    target_leg = l
-                                    break
-                            if not target_leg and close_opt:
-                                same_opt_legs = [l for l in legs if str(l.get("option_type") or "").upper().strip() == close_opt]
-                                if len(same_opt_legs) == 1:
-                                    target_leg = same_opt_legs[0]
-
-                            # C2 FIX: Strictly enforce side preservation and OTM roll direction
-                            if target_leg and new_strike > 0:
-                                target_side = str(target_leg.get("side") or "SELL").upper()
-                                target_stk = float(target_leg.get("strike") or 0.0)
-                                if target_side == "SELL":
-                                    # Short rolls must move further OTM
-                                    if close_opt == "PE":
-                                        if new_strike >= target_stk:
-                                            log.warning("[multileg-paper] %s: AI roll rejected — Put roll must move further OTM (new strike %.1f >= current %.1f)", symbol, new_strike, target_stk)
-                                            continue
-                                        # Guard: Short leg must stay inside long hedge wing (prevent wing inversion)
-                                        pe_wings = [float(l.get("strike") or 0.0) for l in legs if str(l.get("option_type") or "").upper().strip() == "PE" and str(l.get("side") or "").upper().strip() == "BUY"]
-                                        if pe_wings and new_strike <= max(pe_wings):
-                                            log.warning("[multileg-paper] %s: AI roll rejected — Put roll would breach/invert long wing (new strike %.1f <= wing %.1f)", symbol, new_strike, max(pe_wings))
-                                            continue
-                                    elif close_opt == "CE":
-                                        if new_strike <= target_stk:
-                                            log.warning("[multileg-paper] %s: AI roll rejected — Call roll must move further OTM (new strike %.1f <= current %.1f)", symbol, new_strike, target_stk)
-                                            continue
-                                        # Guard: Short leg must stay inside long hedge wing (prevent wing inversion)
-                                        ce_wings = [float(l.get("strike") or 0.0) for l in legs if str(l.get("option_type") or "").upper().strip() == "CE" and str(l.get("side") or "").upper().strip() == "BUY"]
-                                        if ce_wings and new_strike >= min(ce_wings):
-                                            log.warning("[multileg-paper] %s: AI roll rejected — Call roll would breach/invert long wing (new strike %.1f >= wing %.1f)", symbol, new_strike, min(ce_wings))
-                                            continue
-
-                                close_exit_prem = float(target_leg.get("current_premium") or target_leg.get("entry_premium") or 0.0)
-                                from src.engine.trade_plan import get_option_premium
-                                new_prem = get_option_premium(
-                                    symbol=symbol,
-                                    expiry=expiry,
-                                    strike=new_strike,
-                                    option_type=new_opt,
-                                    option_rows=(scan_context or {}).get("option_rows") or [],
-                                    underlying_price=entry_underlying,
-                                ) or 0.0
-                                if new_prem <= 0:
-                                    for row in (scan_context or {}).get("option_rows") or []:
-                                        if abs(float(row.get("strike") or 0.0) - new_strike) < 0.01 and str(row.get("option_type") or "").upper().strip() == new_opt:
-                                            new_prem = float(row.get("ltp") or 0.0)
-                                            break
-
-                                if new_prem > 0:
-                                    target_lots = int(target_leg.get("lots") or 1)
-                                    from src.models.schema import execute_multi_leg_adjustment
-                                    # C2 FIX: Preserve side and populate book_id/expiry/trade_mode
-                                    new_leg_dict = {
-                                        "book_id": book_id,
-                                        "expiry": expiry,
-                                        "trade_mode": str(book.get("trade_mode") or "PAPER").upper(),
-                                        "side": target_leg.get("side", "SELL"),
-                                        "lots": target_lots,
-                                        "strike": new_strike,
-                                        "option_type": close_opt,
-                                        "entry_premium": new_prem,
-                                        "exit_premium": 0.0,
-                                        "delta": float(target_leg.get("delta") or 0.20),
-                                        "theta": 0.0,
-                                        "vega": 0.0,
-                                        "iv": 0.0,
-                                        "rationale": adj_rationale,
-                                        "status": "OPEN",
-                                        "closed_at": None,
-                                        "exit_reason": None,
-                                        "broker_order_id": None,
-                                    }
-                                    roll_ok = execute_multi_leg_adjustment(
-                                        book_id=book_id,
-                                        close_leg_id=int(target_leg["id"]),
-                                        exit_premium=close_exit_prem,
-                                        new_leg=new_leg_dict,
-                                    )
-                                    if roll_ok:
-                                        log.info(
-                                            "[multileg-paper] %s: book %s — AI executed autonomous ADJUST: rolled %s %.1f @ %.2f -> %s %.1f @ %.2f (adj #%d): %s",
-                                            symbol,
-                                            book_id,
-                                            close_opt,
-                                            close_strike,
-                                            close_exit_prem,
-                                            new_opt,
-                                            new_strike,
-                                            new_prem,
-                                            adjustment_count + 1,
-                                            reasoning,
+                                        target_lots = int(target_leg.get("lots") or 1)
+                                        from src.models.schema import execute_multi_leg_adjustment
+                                        new_leg_dict = {
+                                            "book_id": book_id,
+                                            "expiry": expiry,
+                                            "trade_mode": str(book.get("trade_mode") or "PAPER").upper(),
+                                            "side": target_leg.get("side", "SELL"),
+                                            "lots": target_lots,
+                                            "strike": new_strike,
+                                            "option_type": new_opt,
+                                            "entry_premium": new_prem,
+                                            "current_premium": new_prem,
+                                            "exit_premium": 0.0,
+                                            "delta": new_delta_val,
+                                            "theta": 0.0,
+                                            "vega": 0.0,
+                                            "iv": 0.0,
+                                            "rationale": adj_rationale,
+                                            "status": "OPEN",
+                                            "closed_at": None,
+                                            "exit_reason": None,
+                                            "broker_order_id": None,
+                                        }
+                                        # Recompute updated book net_premium from remaining open legs + new replacement leg
+                                        rem_legs = [l for l in legs if l.get("id") != target_leg.get("id")] + [new_leg_dict]
+                                        new_net_prem = round(
+                                            sum(float(l.get("entry_premium") or 0.0) for l in rem_legs if str(l.get("side") or "SELL").upper() == "SELL")
+                                            - sum(float(l.get("entry_premium") or 0.0) for l in rem_legs if str(l.get("side") or "SELL").upper() == "BUY"),
+                                            2,
                                         )
-                                        ai_advice_seen["action"] = "ADJUSTED"
-                                        continue
-
-                            log.info(
-                                "[multileg-paper] %s: book %s — AI executing autonomous ADJUST: %s (target/premium resolution fallback)",
-                                symbol,
-                                book_id,
-                                reasoning,
-                            )
-                            increment_adjustment_count(book_id)
-                            ai_advice_seen["action"] = "ADJUSTED"
+                                        roll_ok = execute_multi_leg_adjustment(
+                                            book_id=book_id,
+                                            close_leg_id=int(target_leg["id"]),
+                                            exit_premium=close_exit_prem,
+                                            new_leg=new_leg_dict,
+                                            new_net_premium=new_net_prem,
+                                        )
+                                        if roll_ok:
+                                            log.info(
+                                                "[multileg-paper] %s: book %s — AI executed autonomous ADJUST: rolled %s %.1f @ %.2f -> %s %.1f @ %.2f (adj #%d): %s",
+                                                symbol, book_id, close_opt, close_strike, close_exit_prem,
+                                                new_opt, new_strike, new_prem, adjustment_count + 1, reasoning,
+                                            )
+                                            ai_advice_seen["action"] = "ADJUSTED"
+                                            legs = rem_legs
+                                            net_premium = new_net_prem
+                                            adjustment_count += 1
+                                        else:
+                                            log.warning("[multileg-paper] %s: book %s — AI ADJUST failed DB roll; adjustment_count unchanged", symbol, book_id)
+                                    else:
+                                        log.warning("[multileg-paper] %s: book %s — AI ADJUST aborted (new strike %.1f %s has no valid premium); adjustment_count unchanged", symbol, book_id, new_strike, new_opt)
+                                else:
+                                    log.warning("[multileg-paper] %s: book %s — AI ADJUST aborted (invalid/unmatched target leg); adjustment_count unchanged", symbol, book_id)
                         elif not exit_advisor_enabled and adjustment_details and adjustment_count < 3:
                             log.info(
                                 "[multileg-paper] %s: book %s — AI recommends ADJUST (advisory only; AI Exit Advisor disabled): %s",
-                                symbol,
-                                book_id,
-                                reasoning,
+                                symbol, book_id, reasoning,
                             )
                         else:
                             log.info(
                                 "[multileg-paper] %s: book %s — ADJUST advisory ignored; max adjustments (%d) reached or no details",
-                                symbol,
-                                book_id,
-                                adjustment_count,
+                                symbol, book_id, adjustment_count,
                             )
             except Exception as e:
                 log.warning(
@@ -861,12 +900,15 @@ def _monitor_open_books(
                     e,
                 )
 
+        if book_closed:
+            continue
+
         max_profit_rupees = 0.0
         try:
             from config.settings import LOT_SIZES
             _base = symbol.upper().split()[0] if symbol else ""
             _lot = LOT_SIZES.get(symbol, LOT_SIZES.get(_base, 1))
-            _lots = max((int(l.get("lots") or 1) for l in legs), default=1)
+            _lots = min((int(l.get("lots") or 1) for l in legs), default=1)
             max_profit_rupees = net_premium * _lot * _lots
         except Exception:
             pass
@@ -1079,6 +1121,19 @@ def _try_directional_spread_fallback(
                 },
                 underlying=underlying,
             )
+            _fb_raw_dte = (scan_context or {}).get("days_to_expiry")
+            if _fb_raw_dte is None:
+                _fb_raw_dte = (scan_context or {}).get("dte")
+            if _fb_raw_dte is not None:
+                try:
+                    _fb_dte = int(_fb_raw_dte)
+                except (TypeError, ValueError):
+                    _fb_dte = None
+            elif expiry:
+                _d_tmp = _dte_from_expiry(expiry)
+                _fb_dte = _d_tmp if _d_tmp != 999 else None
+            else:
+                _fb_dte = None
             val_res = validate_multileg_trade(
                 proposal=proposal,
                 engine_verdict=engine_verdict_str,
@@ -1087,6 +1142,9 @@ def _try_directional_spread_fallback(
                 max_net_delta=max_net_delta,
                 symbol=symbol,
                 market_regime=regime_upper,
+                option_rows=option_rows,
+                dte=_fb_dte,
+                expiry=expiry,
             )
             if val_res.is_valid:
                 log.info(
@@ -1139,9 +1197,9 @@ def _attempt_new_entry(
             "open_books": len(open_books),
         }
 
-    # C10 FIX: Cross-book net-delta cap per symbol (max 0.60 net delta across all open books)
+    # C10 FIX: Cross-book net-delta cap per symbol (net signed delta across all open books, max ±0.60)
     if open_books:
-        total_open_net_delta = sum(abs(float(b.get("net_delta") or 0.0)) for b in open_books)
+        total_open_net_delta = abs(sum(float(b.get("net_delta") or 0.0) for b in open_books))
         if total_open_net_delta >= 0.60:
             log.warning(
                 "[multileg-paper] %s: cross-book net delta cap reached (%.2f >= 0.60) — new entries prohibited",
@@ -1401,7 +1459,7 @@ def _attempt_new_entry(
         or ""
     )
     proposal_action = getattr(verdict, "action", "") or (
-        "GO_LONG" if "BULL" in strategy_type else "GO_SHORT" if "BEAR" in strategy_type else "NEUTRAL"
+        "GO_LONG" if ("BULL" in strategy_type or strategy_type == "JADE_LIZARD") else "GO_SHORT" if "BEAR" in strategy_type else "NEUTRAL"
     )
     fallback_used = False
 
@@ -1451,11 +1509,47 @@ def _attempt_new_entry(
     try:
         from src.engine.execution_parser import parse_llm_execution
         from src.engine.multileg_validator import validate_multileg_trade
+        _pre_sell = sum(
+            float(l.get("entry_premium") or l.get("premium") or 0.0) * max(1, int(l.get("ratio") or 1))
+            for l in legs if str(l.get("side") or "SELL").upper() == "SELL"
+        )
+        _pre_buy = sum(
+            float(l.get("entry_premium") or l.get("premium") or 0.0) * max(1, int(l.get("ratio") or 1))
+            for l in legs if str(l.get("side") or "SELL").upper() == "BUY"
+        )
+        _pre_net_credit = round(_pre_sell - _pre_buy, 2)
+        _pre_max_risk = 0.0
+        if compute_book_risk_profile is not None:
+            try:
+                _pre_rp = compute_book_risk_profile(strategy_type, legs, _pre_net_credit, underlying)
+                _pre_max_risk = float(_pre_rp.get("max_loss") or 0.0)
+            except Exception:
+                _pre_max_risk = 0.0
+        _proposal_legs = [
+            {**l, **({"expiry": expiry} if expiry and not l.get("expiry") else {})}
+            for l in legs
+        ]
         raw_proposal = {
             "strategy": strategy_type,
             "action": proposal_action,
-            "legs": legs,
+            "legs": _proposal_legs,
+            "net_credit": _pre_net_credit,
+            "max_risk": _pre_max_risk,
+            "max_loss": _pre_max_risk,
         }
+        _raw_dte = (scan_context or {}).get("days_to_expiry")
+        if _raw_dte is None:
+            _raw_dte = (scan_context or {}).get("dte")
+        if _raw_dte is not None:
+            try:
+                _dte_val = int(_raw_dte)
+            except (TypeError, ValueError):
+                _dte_val = None
+        elif expiry:
+            _d_tmp = _dte_from_expiry(expiry)
+            _dte_val = _d_tmp if _d_tmp != 999 else None
+        else:
+            _dte_val = None
         proposal = parse_llm_execution(raw_proposal, underlying=underlying)
         val_res = validate_multileg_trade(
             proposal=proposal,
@@ -1465,6 +1559,9 @@ def _attempt_new_entry(
             max_net_delta=MAX_NET_DELTA,
             symbol=symbol,
             market_regime=market_regime_str,
+            option_rows=option_rows,
+            dte=_dte_val,
+            expiry=expiry,
         )
         if not val_res.is_valid and not fallback_used:
             if (
@@ -1533,9 +1630,15 @@ def _attempt_new_entry(
     underlying = float((scan_context or {}).get("underlying") or 0.0)
     option_rows = list((scan_context or {}).get("option_rows") or [])
 
-    # Calculate net_premium from legs to protect against LLM returning 0.0
-    sell_prem_sum = sum(float(l.get("entry_premium") or l.get("premium") or 0.0) for l in legs if (l.get("side") or "SELL").upper() == "SELL")
-    buy_prem_sum = sum(float(l.get("entry_premium") or l.get("premium") or 0.0) for l in legs if (l.get("side") or "SELL").upper() == "BUY")
+    # Calculate net_premium from legs (ratio-weighted) to protect against LLM returning 0.0
+    sell_prem_sum = sum(
+        float(l.get("entry_premium") or l.get("premium") or 0.0) * max(1, int(l.get("ratio") or 1))
+        for l in legs if (l.get("side") or "SELL").upper() == "SELL"
+    )
+    buy_prem_sum = sum(
+        float(l.get("entry_premium") or l.get("premium") or 0.0) * max(1, int(l.get("ratio") or 1))
+        for l in legs if (l.get("side") or "SELL").upper() == "BUY"
+    )
     calc_net_prem = round(sell_prem_sum - buy_prem_sum, 2)
     net_premium = calc_net_prem if calc_net_prem > 0 else (verdict.net_premium or 0.0)
 
@@ -1803,11 +1906,14 @@ def _attempt_new_entry(
     book_id = f"ML-{symbol[:3]}-{uuid.uuid4().hex[:8]}"
     trade_id = int(uuid.uuid4().int % 999999999)  # Fallback; DB generates real ID
 
-    entry_reason = (
-        getattr(verdict, "entry_rationale", None)
-        or getattr(verdict, "thesis", None)
-        or f"{strategy_type} setup for {symbol} ({len(legs)} legs, net prem ₹{net_premium:.2f})"
-    )
+    if fallback_used:
+        entry_reason = f"{strategy_type} (regime fallback from {getattr(verdict, 'strategy_type', 'NEUTRAL')}; net prem ₹{net_premium:.2f})"
+    else:
+        entry_reason = (
+            getattr(verdict, "entry_rationale", None)
+            or getattr(verdict, "thesis", None)
+            or f"{strategy_type} setup for {symbol} ({len(legs)} legs, net prem ₹{net_premium:.2f})"
+        )
     if getattr(verdict, "structural_invalidation_spot", None):
         entry_reason = f"{entry_reason} | Invalidation: Spot {verdict.structural_invalidation_spot}"
     if not entry_reason:
@@ -1871,9 +1977,9 @@ def _attempt_new_entry(
         "ai_model_name": verdict.model_name,
         "snapshot_id": (scan_context or {}).get("snapshot_id"),
         "trade_mode": "PAPER",
-        "structural_invalidation_spot": float(getattr(verdict, "structural_invalidation_spot", 0.0) or 0.0) or None,
+        "structural_invalidation_spot": None if fallback_used else (float(getattr(verdict, "structural_invalidation_spot", 0.0) or 0.0) or None),
         "initial_sl_underlying": underlying,
-        "config_version": (load_decision_matrix(symbol).get("version", 1) if "load_decision_matrix" in globals() else 1),
+        "config_version": _resolve_matrix_config_version(),
     }
 
     per_leg_greeks = book_greeks.get("per_leg_greeks") or []
@@ -2091,11 +2197,13 @@ def _build_real_leg_exits(
         entry_prem = float(leg.get("entry_premium") or 0.0)
         curr_prem = float(leg.get("current_premium") or 0.0)
 
-        # Check in-memory option rows for bid/ask depth
+        # Check in-memory option rows for bid/ask depth (expiry-aware when row specifies expiry)
+        leg_exp = str(leg.get("expiry") or expiry or "").strip()
         matching_row = next(
             (
                 r for r in option_rows
-                if abs(float(r.get("strike") or 0.0) - leg_strike) < 0.01
+                if not (leg_exp and str(r.get("expiry") or "").strip() and str(r.get("expiry") or "").strip() != leg_exp)
+                and abs(float(r.get("strike") or 0.0) - leg_strike) < 0.01
                 and str(r.get("option_type") or "").upper() == leg_opt
             ),
             None,
@@ -2136,7 +2244,8 @@ def _build_real_leg_exits(
                 elif current_underlying > 0 and book and book.get("entry_underlying"):
                     entry_und = float(book.get("entry_underlying") or current_underlying)
                     und_move = current_underlying - entry_und
-                    delta = float(leg.get("delta") or 0.25)
+                    raw_d = leg.get("delta")
+                    delta = float(raw_d) if raw_d is not None else 0.25
                     # C3 FIX: CE moves with spot, PE moves inversely
                     delta_sign = abs(delta) if leg_opt == "CE" else -abs(delta)
                     est = max(0.05, round(entry_prem + delta_sign * und_move, 2))

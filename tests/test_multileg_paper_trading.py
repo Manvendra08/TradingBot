@@ -482,11 +482,11 @@ def _make_ng_ctx(market_regime: str):
         "expiry": "2026-12-23",
         "market_regime": market_regime,
         "option_rows": [
-            {"strike": 350.0, "option_type": "CE", "ltp": 10.0, "oi": 2000, "volume": 200, "bid": 9.9, "ask": 10.1, "delta": 0.22},
-            {"strike": 360.0, "option_type": "CE", "ltp": 8.0, "oi": 1500, "volume": 150, "bid": 7.9, "ask": 8.1, "delta": 0.12},
-            {"strike": 330.0, "option_type": "PE", "ltp": 12.0, "oi": 4000, "volume": 300, "bid": 11.9, "ask": 12.1, "delta": -0.24},
-            {"strike": 325.0, "option_type": "PE", "ltp": 10.0, "oi": 3000, "volume": 200, "bid": 9.9, "ask": 10.1, "delta": -0.20},
-            {"strike": 315.0, "option_type": "PE", "ltp": 4.0, "oi": 2500, "volume": 180, "bid": 3.9, "ask": 4.1, "delta": -0.09},
+            {"strike": 350.0, "option_type": "CE", "ltp": 10.0, "oi": 2000, "volume": 2000, "bid": 9.9, "ask": 10.1, "delta": 0.22},
+            {"strike": 360.0, "option_type": "CE", "ltp": 8.0, "oi": 1500, "volume": 1500, "bid": 7.9, "ask": 8.1, "delta": 0.12},
+            {"strike": 330.0, "option_type": "PE", "ltp": 12.0, "oi": 4000, "volume": 3000, "bid": 11.9, "ask": 12.1, "delta": -0.24},
+            {"strike": 325.0, "option_type": "PE", "ltp": 10.0, "oi": 3000, "volume": 2000, "bid": 9.9, "ask": 10.1, "delta": -0.20},
+            {"strike": 315.0, "option_type": "PE", "ltp": 4.0, "oi": 2500, "volume": 1800, "bid": 3.9, "ask": 4.1, "delta": -0.09},
         ],
         "engine_confidence": 55,
     }
@@ -562,11 +562,11 @@ def test_ng_fallback_switches_on_regime_conflict_even_without_hedge_drag():
         "expiry": "2026-12-23",
         "market_regime": "TRENDING_DOWN",
         "option_rows": [
-            {"strike": 345.0, "option_type": "CE", "ltp": 11.0, "oi": 4000, "volume": 300, "bid": 10.9, "ask": 11.1, "delta": 0.24},
-            {"strike": 350.0, "option_type": "CE", "ltp": 10.0, "oi": 3000, "volume": 200, "bid": 9.9, "ask": 10.1, "delta": 0.20},
-            {"strike": 360.0, "option_type": "CE", "ltp": 3.0, "oi": 2500, "volume": 180, "bid": 2.95, "ask": 3.05, "delta": 0.10},
-            {"strike": 325.0, "option_type": "PE", "ltp": 10.0, "oi": 3000, "volume": 200, "bid": 9.9, "ask": 10.1, "delta": -0.20},
-            {"strike": 315.0, "option_type": "PE", "ltp": 3.0, "oi": 2500, "volume": 180, "bid": 2.95, "ask": 3.05, "delta": -0.09},
+            {"strike": 345.0, "option_type": "CE", "ltp": 11.0, "oi": 4000, "volume": 3000, "bid": 10.9, "ask": 11.1, "delta": 0.24},
+            {"strike": 350.0, "option_type": "CE", "ltp": 10.0, "oi": 3000, "volume": 2000, "bid": 9.9, "ask": 10.1, "delta": 0.20},
+            {"strike": 360.0, "option_type": "CE", "ltp": 3.0, "oi": 2500, "volume": 1800, "bid": 2.95, "ask": 3.05, "delta": 0.10},
+            {"strike": 325.0, "option_type": "PE", "ltp": 10.0, "oi": 3000, "volume": 2000, "bid": 9.9, "ask": 10.1, "delta": -0.20},
+            {"strike": 315.0, "option_type": "PE", "ltp": 3.0, "oi": 2500, "volume": 1800, "bid": 2.95, "ask": 3.05, "delta": -0.09},
         ],
         "engine_confidence": 55,
     }

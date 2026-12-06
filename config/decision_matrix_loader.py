@@ -18,6 +18,7 @@ DECISION_MATRIX_PATH = Path(__file__).parent / "decision_matrix.json"
 
 _CACHED_CONFIG: dict[str, Any] | None = None
 _CACHED_MTIME: float = 0.0
+_CACHED_BY_PATH: dict[str, tuple[float, dict[str, Any]]] = {}
 _CONFIG_LOCK = threading.RLock()
 
 # Deep copyable compile-time fallback defaults (fail-closed)
@@ -53,7 +54,11 @@ DEFAULTS: dict[str, Any] = {
     "overrides": {
         "mcx_no_naked": {
             "enabled": True,
-            "replacement": {"SHORT_STRANGLE": "IRON_CONDOR"},
+            "replacement": {
+                "SHORT_STRANGLE": "IRON_CONDOR",
+                "SHORT_STRADDLE": "IRON_CONDOR",
+                "JADE_LIZARD": "BULL_PUT_SPREAD",
+            },
         },
         "event_window": {
             "enabled": True,
@@ -126,8 +131,8 @@ DEFAULTS: dict[str, Any] = {
     },
     "credit_rules": {
         "min_credit_ratio_full_size": 0.30,
-        "min_credit_ratio_half_size": 0.25,
-        "reject_below_ratio": 0.25,
+        "min_credit_ratio_half_size": 0.22,
+        "reject_below_ratio": 0.22,
     },
     "strike_rules": {
         "beyond_oi_wall": True,
@@ -320,6 +325,13 @@ def validate_decision_matrix(cfg: dict[str, Any]) -> list[str]:
         if not isinstance(order, list) or len(order) == 0:
             errors.append("exits.priority_order must be a non-empty list")
 
+    overrides_by_sym = cfg.get("overrides_by_symbol", {})
+    if isinstance(overrides_by_sym, dict):
+        for sym, sym_ov in overrides_by_sym.items():
+            if isinstance(sym_ov, dict) and "mode" in sym_ov:
+                if str(sym_ov["mode"]).lower() not in ("off", "shadow", "enforce"):
+                    errors.append(f"Invalid overrides_by_symbol.{sym}.mode '{sym_ov['mode']}'")
+
     return errors
 
 
@@ -329,28 +341,36 @@ def load_decision_matrix(
 ) -> dict[str, Any]:
     """
     Load decision matrix config with hot-reloading and fail-closed fallback to DEFAULTS.
-    Stamps 'config_version' on return.
+    Stamps 'config_version' on return. Cache is keyed per resolved file path.
     """
     global _CACHED_CONFIG, _CACHED_MTIME
 
     target_path = Path(path) if path else DECISION_MATRIX_PATH
+    try:
+        cache_key = str(target_path.resolve())
+    except OSError:
+        cache_key = str(target_path)
 
     with _CONFIG_LOCK:
-        if not force_reload and _CACHED_CONFIG is not None:
+        cached_entry = _CACHED_BY_PATH.get(cache_key)
+        if not force_reload and cached_entry is not None:
+            cached_mtime, cached_cfg = cached_entry
             try:
                 current_mtime = os.path.getmtime(target_path)
-                if current_mtime == _CACHED_MTIME:
-                    return copy.deepcopy(_CACHED_CONFIG)
+                if current_mtime == cached_mtime:
+                    return copy.deepcopy(cached_cfg)
             except OSError:
-                # File temporarily missing or unreadable -> keep existing cached config
-                return copy.deepcopy(_CACHED_CONFIG)
+                # File temporarily missing or unreadable -> keep existing cached config for this path
+                return copy.deepcopy(cached_cfg)
 
         if not target_path.exists():
             log.warning("[decision_matrix] %s missing -> using fail-closed DEFAULTS", target_path)
             fallback = copy.deepcopy(DEFAULTS)
             fallback["config_version"] = f"{fallback.get('version', '1.0.0')}-fallback-missing"
-            _CACHED_CONFIG = fallback
-            _CACHED_MTIME = 0.0
+            _CACHED_BY_PATH[cache_key] = (0.0, fallback)
+            if target_path == DECISION_MATRIX_PATH:
+                _CACHED_CONFIG = fallback
+                _CACHED_MTIME = 0.0
             return copy.deepcopy(fallback)
 
         try:
@@ -368,13 +388,17 @@ def load_decision_matrix(
                 )
                 fallback = copy.deepcopy(DEFAULTS)
                 fallback["config_version"] = f"{fallback.get('version', '1.0.0')}-fallback-invalid"
-                _CACHED_CONFIG = fallback
-                _CACHED_MTIME = mtime
+                _CACHED_BY_PATH[cache_key] = (mtime, fallback)
+                if target_path == DECISION_MATRIX_PATH:
+                    _CACHED_CONFIG = fallback
+                    _CACHED_MTIME = mtime
                 return copy.deepcopy(fallback)
 
             merged["config_version"] = str(merged.get("version", "1.0.0"))
-            _CACHED_CONFIG = merged
-            _CACHED_MTIME = mtime
+            _CACHED_BY_PATH[cache_key] = (mtime, merged)
+            if target_path == DECISION_MATRIX_PATH:
+                _CACHED_CONFIG = merged
+                _CACHED_MTIME = mtime
             log.debug("[decision_matrix] Loaded config version %s from %s", merged["config_version"], target_path)
             return copy.deepcopy(merged)
 
@@ -382,8 +406,10 @@ def load_decision_matrix(
             log.exception("[decision_matrix] Error reading %s: %s -> falling back to DEFAULTS", target_path, exc)
             fallback = copy.deepcopy(DEFAULTS)
             fallback["config_version"] = f"{fallback.get('version', '1.0.0')}-fallback-exception"
-            _CACHED_CONFIG = fallback
-            _CACHED_MTIME = 0.0
+            _CACHED_BY_PATH[cache_key] = (0.0, fallback)
+            if target_path == DECISION_MATRIX_PATH:
+                _CACHED_CONFIG = fallback
+                _CACHED_MTIME = 0.0
             return copy.deepcopy(fallback)
 
 
@@ -397,6 +423,10 @@ def save_decision_matrix(
     global _CACHED_CONFIG, _CACHED_MTIME
 
     target_path = Path(path) if path else DECISION_MATRIX_PATH
+    try:
+        cache_key = str(target_path.resolve())
+    except OSError:
+        cache_key = str(target_path)
 
     errors = validate_decision_matrix(cfg)
     if errors:
@@ -404,20 +434,29 @@ def save_decision_matrix(
         return False
 
     with _CONFIG_LOCK:
+        tmp_path = target_path.with_suffix(f".{os.getpid()}_{threading.get_ident()}.tmp")
         try:
             target_path.parent.mkdir(parents=True, exist_ok=True)
             content = json.dumps(cfg, indent=2)
-            tmp_path = target_path.with_suffix(f".{os.getpid()}_{threading.get_ident()}.tmp")
             tmp_path.write_text(content, encoding="utf-8")
             os.replace(tmp_path, target_path)
 
-            _CACHED_CONFIG = copy.deepcopy(cfg)
-            _CACHED_CONFIG["config_version"] = str(cfg.get("version", "1.0.0"))
-            _CACHED_MTIME = os.path.getmtime(target_path)
-            log.info("[decision_matrix] Saved config v%s to %s", _CACHED_CONFIG["config_version"], target_path)
+            saved_cfg = copy.deepcopy(cfg)
+            saved_cfg["config_version"] = str(cfg.get("version", "1.0.0"))
+            saved_mtime = os.path.getmtime(target_path)
+            _CACHED_BY_PATH[cache_key] = (saved_mtime, saved_cfg)
+            if target_path == DECISION_MATRIX_PATH:
+                _CACHED_CONFIG = saved_cfg
+                _CACHED_MTIME = saved_mtime
+            log.info("[decision_matrix] Saved config v%s to %s", saved_cfg["config_version"], target_path)
             return True
         except Exception as exc:
             log.exception("[decision_matrix] Failed to save config to %s: %s", target_path, exc)
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
             return False
 
 
@@ -438,8 +477,15 @@ def get_decision_matrix_mode(
     if cfg is None:
         cfg = load_decision_matrix()
 
-    if symbol and "overrides_by_symbol" in cfg and symbol in cfg["overrides_by_symbol"]:
-        sym_ov = cfg["overrides_by_symbol"][symbol]
+    if symbol and isinstance(cfg.get("overrides_by_symbol"), dict):
+        ov_map = cfg["overrides_by_symbol"]
+        sym_norm = str(symbol).upper().strip().split()[0]
+        sym_ov = ov_map.get(symbol) or ov_map.get(sym_norm)
+        if sym_ov is None:
+            for k, v in ov_map.items():
+                if str(k).upper().strip() == sym_norm:
+                    sym_ov = v
+                    break
         if isinstance(sym_ov, dict) and "mode" in sym_ov:
             return str(sym_ov["mode"]).lower()
 

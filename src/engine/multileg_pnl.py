@@ -35,6 +35,7 @@ def _resolve_leg_current_premium(
     from src.models.schema import get_read_conn
 
     sc = scan_context or {}
+    bk = book or {}
     option_rows = list(sc.get("option_rows") or [])
     base_sym = (symbol or "").upper().split()[0]
     lot_size = LOT_SIZES.get(symbol, LOT_SIZES.get(base_sym, 1))
@@ -42,9 +43,9 @@ def _resolve_leg_current_premium(
     strike = float(leg.get("strike") or 0.0)
     option_type = (leg.get("option_type") or "").upper()
     entry_premium = float(leg.get("entry_premium") or leg.get("premium") or 0.0)
-    leg_expiry = str(leg.get("expiry") or book.get("expiry") or "").strip()
+    leg_expiry = str(leg.get("expiry") or bk.get("expiry") or "").strip()
     underlying = float(
-        sc.get("underlying") or book.get("entry_underlying") or 0.0
+        sc.get("underlying") or bk.get("entry_underlying") or 0.0
     )
 
     current_premium: float | None = None
@@ -112,12 +113,13 @@ def _resolve_leg_current_premium(
             )
 
     # 3) Delta-approximation fallback
-    if current_premium is None and underlying > 0 and book.get("entry_underlying"):
-        entry_und = float(book.get("entry_underlying") or underlying)
+    if current_premium is None and underlying > 0 and bk.get("entry_underlying"):
+        entry_und = float(bk.get("entry_underlying") or underlying)
         und_move = underlying - entry_und
         # C3 FIX: Stored deltas for short legs are negative. Contract delta for CE is always positive
         # (Call price rises as underlying rises; Put price falls as underlying rises).
-        delta = float(leg.get("delta") or 0.25)
+        raw_delta = leg.get("delta")
+        delta = float(raw_delta) if raw_delta is not None else 0.25
         delta_sign = abs(delta) if option_type == "CE" else -abs(delta)
         current_premium = max(0.05, entry_premium + delta_sign * und_move)
         log.warning(

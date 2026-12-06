@@ -52,6 +52,7 @@ def test_b15_time_guards_allow_exits():
 
     # 2. CME Holiday for NATURALGAS
     with patch("src.engine.time_guards.datetime") as mock_dt, \
+         patch("config.holidays.is_market_holiday", return_value=False), \
          patch("config.cme_holidays.is_cme_closed", return_value=True):
         mock_now = datetime(2026, 12, 25, 14, 0, tzinfo=timezone.utc)
         mock_dt.now.return_value = mock_now
@@ -78,7 +79,10 @@ def test_c4_close_live_book_closes_short_legs_first():
 
     # In shadow/db_only close, verify order of legs processed
     processed_order = []
-    with patch("src.models.schema.close_leg", side_effect=lambda lid, *args: processed_order.append(lid)), \
+    mock_conn = MagicMock()
+    mock_conn.__enter__.return_value.execute.return_value.rowcount = 1
+    with patch("src.models.schema.get_conn", return_value=mock_conn), \
+         patch("src.models.schema.close_leg", side_effect=lambda lid, *args: processed_order.append(lid)), \
          patch("src.models.schema.close_book"):
         _close_live_book("NIFTY", "test_b1", legs, "2026-10-26T14:00:00", "CLOSED", "test", 0.0)
 

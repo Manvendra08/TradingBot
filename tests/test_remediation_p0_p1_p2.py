@@ -203,7 +203,7 @@ class TestLiveMonitorAdjustRiskGate:
             "legs": [
                 {
                     "id": 10,
-                    "strike": 24600.0,
+                    "strike": 24200.0,
                     "option_type": "PE",
                     "side": "SELL",
                     "lots": 1,

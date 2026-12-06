@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from typing import Optional
 
 from config.decision_matrix_loader import load_decision_matrix
@@ -80,7 +80,7 @@ def evaluate_exit_priority(
     """
     symbol = str(book.get("symbol") or market_state.get("symbol") or "").upper().strip()
     if cfg is None:
-        cfg = load_decision_matrix(symbol)
+        cfg = load_decision_matrix()
 
     if now_ist is None:
         now_ist = datetime.now(IST)
@@ -101,8 +101,34 @@ def evaluate_exit_priority(
     is_defined_risk = strategy_type in ("IRON_CONDOR", "BEAR_CALL_SPREAD", "BULL_PUT_SPREAD", "SPREAD")
 
     underlying = float(market_state.get("underlying") or book.get("entry_underlying") or 0.0)
-    current_pnl = float(market_state.get("total_pnl") or market_state.get("pnl_rupees") or 0.0)
+    current_pnl = float(market_state.get("total_pnl") if market_state.get("total_pnl") is not None else (market_state.get("pnl_rupees") or 0.0))
     net_credit = float(book.get("net_premium") or 0.0)
+    option_rows = list(market_state.get("option_rows") or [])
+    book_expiry = str(book.get("expiry") or market_state.get("expiry") or "").strip()
+
+    from config.settings import LOT_SIZES
+    base_sym = symbol.split()[0] if symbol else ""
+    lot_size = LOT_SIZES.get(symbol, LOT_SIZES.get(base_sym, 1))
+    base_lots = min((int(leg.get("lots") or 1) for leg in legs), default=1)
+
+    def _live_leg_delta(strike: float, opt_type: str, leg_exp: str, fallback_delta: object) -> float:
+        if option_rows and strike > 0 and opt_type in ("CE", "PE"):
+            for row in option_rows:
+                row_exp = str(row.get("expiry") or "").strip()
+                if leg_exp and row_exp and row_exp != leg_exp:
+                    continue
+                if abs(float(row.get("strike") or 0.0) - strike) < 0.01 and str(row.get("option_type") or "").upper() == opt_type:
+                    raw_d = row.get("delta")
+                    if raw_d is not None:
+                        try:
+                            return abs(float(raw_d))
+                        except (TypeError, ValueError):
+                            pass
+                    break
+        try:
+            return abs(float(fallback_delta or 0.0))
+        except (TypeError, ValueError):
+            return 0.0
 
     # Order legs so short legs close first
     ordered_legs = order_legs_for_exit(legs)
@@ -174,7 +200,8 @@ def evaluate_exit_priority(
 
                 strike = float(leg.get("strike") or 0.0)
                 opt_type = str(leg.get("option_type") or "").upper().strip()
-                delta = abs(float(leg.get("delta") or 0.0))
+                leg_exp = str(leg.get("expiry") or book_expiry).strip()
+                delta = _live_leg_delta(strike, opt_type, leg_exp, leg.get("delta"))
 
                 # Delta trigger breach
                 # Physical validity guard: A short call cannot be tested if spot is far below strike (deep OTM),
@@ -197,21 +224,26 @@ def evaluate_exit_priority(
                     )
 
                 # 15-min candle close / spot breach past short strike
-                if check_candle_close and strike > 0 and underlying > 0:
-                    if opt_type == "CE" and underlying >= strike:
+                raw_candle = market_state.get("candle_close_15m")
+                try:
+                    breach_spot = float(raw_candle) if raw_candle is not None and float(raw_candle) > 0 else underlying
+                except (TypeError, ValueError):
+                    breach_spot = underlying
+                if check_candle_close and strike > 0 and breach_spot > 0:
+                    if opt_type == "CE" and breach_spot >= strike:
                         return ExitDecision(
                             should_exit=True,
                             exit_reason="TESTED_SIDE",
-                            details=f"Underlying spot {underlying:.2f} breached short CE strike {strike:.1f}",
+                            details=f"Underlying spot {breach_spot:.2f} breached short CE strike {strike:.1f}",
                             priority=rank,
                             ordered_legs=ordered_legs,
                             action="CLOSED",
                         )
-                    elif opt_type == "PE" and underlying <= strike:
+                    elif opt_type == "PE" and breach_spot <= strike:
                         return ExitDecision(
                             should_exit=True,
                             exit_reason="TESTED_SIDE",
-                            details=f"Underlying spot {underlying:.2f} breached short PE strike {strike:.1f}",
+                            details=f"Underlying spot {breach_spot:.2f} breached short PE strike {strike:.1f}",
                             priority=rank,
                             ordered_legs=ordered_legs,
                             action="CLOSED",
@@ -222,6 +254,49 @@ def evaluate_exit_priority(
         # -------------------------------------------------------------------
         elif reason == "EVENT":
             close_min_prior = int(exits_cfg.get("event", {}).get("close_minutes_prior", 30))
+            upcoming = market_state.get("upcoming_event")
+            if isinstance(upcoming, dict):
+                mins_to_ev = upcoming.get("minutes_to_event")
+                if mins_to_ev is not None:
+                    try:
+                        if 0 <= float(mins_to_ev) <= close_min_prior:
+                            return ExitDecision(
+                                should_exit=True,
+                                exit_reason="EVENT",
+                                details=f"Event {upcoming.get('name', 'UPCOMING')} in {float(mins_to_ev):.0f}m (threshold {close_min_prior}m)",
+                                priority=rank,
+                                ordered_legs=ordered_legs,
+                                action="CLOSED",
+                            )
+                    except (TypeError, ValueError):
+                        pass
+            elif isinstance(upcoming, bool) and upcoming:
+                return ExitDecision(
+                    should_exit=True,
+                    exit_reason="EVENT",
+                    details="Active event exit signal from market_state",
+                    priority=rank,
+                    ordered_legs=ordered_legs,
+                    action="CLOSED",
+                )
+
+            if any(s in symbol for s in ("NATURALGAS", "NATGAS")):
+                try:
+                    from src.engine.time_guards import get_eia_schedule
+                    eia_sched = get_eia_schedule(now_ist)
+                    eia_mins = float(eia_sched.get("hours_until", 999)) * 60.0
+                    if 0 <= eia_mins <= close_min_prior:
+                        return ExitDecision(
+                            should_exit=True,
+                            exit_reason="EVENT",
+                            details=f"EIA Natural Gas release in {eia_mins:.0f}m (threshold {close_min_prior}m)",
+                            priority=rank,
+                            ordered_legs=ordered_legs,
+                            action="CLOSED",
+                        )
+                except Exception:
+                    pass
+
             events = cfg.get("events", [])
             for ev in events:
                 ev_name = ev.get("name", "EVENT")
@@ -247,15 +322,16 @@ def evaluate_exit_priority(
                             continue
 
         # -------------------------------------------------------------------
-        # 4. EXPIRY
+        # 4. EXPIRY / CAS_CLOSE / FRIDAY_CLOSE
         # -------------------------------------------------------------------
-        elif reason == "EXPIRY":
+        elif reason in ("EXPIRY", "CAS_CLOSE", "FRIDAY_CLOSE"):
             exp_cfg = exits_cfg.get("expiry", {})
             from config.settings import MCX_SYMBOLS
             NSE_INDICES = frozenset({'NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX'})
 
             is_mcx = any(s in symbol for s in MCX_SYMBOLS)
             is_index = any(s in symbol for s in NSE_INDICES)
+            is_dec7_plus = now_ist.date() >= date(2026, 12, 7)
 
             # Expiry day check
             expiry_str = str(book.get("expiry") or market_state.get("expiry") or "")
@@ -273,53 +349,78 @@ def evaluate_exit_priority(
             if dte == 0:
                 is_expiry_today = True
 
-            # NSE Indices exit at configured time on expiry day
-            if is_index and is_expiry_today:
-                exit_time_str = exp_cfg.get("indices_exit_time_ist", "15:15")
-                ex_h, ex_m = map(int, exit_time_str.split(":"))
-                target_exit_time = now_ist.replace(hour=ex_h, minute=ex_m, second=0, microsecond=0)
-                if now_ist >= target_exit_time:
+            if reason in ("EXPIRY", "CAS_CLOSE"):
+                # NSE Indices exit at configured time on expiry day
+                if is_index and is_expiry_today:
+                    exit_time_str = exp_cfg.get("indices_exit_time_ist", "15:15")
+                    ex_h, ex_m = map(int, exit_time_str.split(":"))
+                    target_exit_time = now_ist.replace(hour=ex_h, minute=ex_m, second=0, microsecond=0)
+                    if now_ist >= target_exit_time:
+                        return ExitDecision(
+                            should_exit=True,
+                            exit_reason=reason,
+                            details=f"NSE Index expiry time reached ({now_ist.strftime('%H:%M')} >= {exit_time_str} IST)",
+                            priority=rank,
+                            ordered_legs=ordered_legs,
+                            action="CLOSED",
+                        )
+
+                # MCX Options pre-tender / pre-expiry exit
+                if is_mcx and dte is not None:
+                    mcx_days_floor = int(exp_cfg.get("mcx_days_before_expiry", 1))
+                    if dte <= mcx_days_floor:
+                        return ExitDecision(
+                            should_exit=True,
+                            exit_reason=reason,
+                            details=f"MCX contract DTE {dte} <= required buffer {mcx_days_floor} day(s)",
+                            priority=rank,
+                            ordered_legs=ordered_legs,
+                            action="CLOSED",
+                        )
+
+                # Session close buffer (SEBI Dec 7, 2026: expiring index 15:30, other NSE F&O 15:45; pre-Dec 7: 15:40)
+                buffer_min = int(exp_cfg.get("session_close_buffer_minutes", 10))
+                if is_mcx:
+                    from src.engine.time_guards import get_mcx_close_time
+                    close_h, close_m = get_mcx_close_time(now_ist)
+                elif is_dec7_plus:
+                    close_h, close_m = (15, 30) if (is_index and is_expiry_today) else (15, 45)
+                else:
+                    close_h, close_m = (15, 30) if (is_index and is_expiry_today) else (15, 40)
+
+                session_close_dt = now_ist.replace(hour=close_h, minute=close_m, second=0, microsecond=0)
+                diff_to_close_sec = (session_close_dt - now_ist).total_seconds()
+                if 0 <= diff_to_close_sec <= (buffer_min * 60) and (is_expiry_today or reason == "CAS_CLOSE"):
                     return ExitDecision(
                         should_exit=True,
-                        exit_reason="EXPIRY",
-                        details=f"NSE Index expiry time reached ({now_ist.strftime('%H:%M')} >= {exit_time_str} IST)",
+                        exit_reason=reason,
+                        details=f"Session close within {diff_to_close_sec/60:.0f}m ({close_h:02d}:{close_m:02d} IST)",
                         priority=rank,
                         ordered_legs=ordered_legs,
                         action="CLOSED",
                     )
 
-            # MCX Options pre-tender / pre-expiry exit
-            if is_mcx and dte is not None:
-                mcx_days_floor = int(exp_cfg.get("mcx_days_before_expiry", 1))
-                if dte <= mcx_days_floor:
+            # Mandatory Friday weekend-risk square-off (Dec 7+: 15:40-15:45 NSE, pre-Dec 7: 15:35-15:40 NSE, 23:25+ MCX)
+            if reason in ("EXPIRY", "FRIDAY_CLOSE") and now_ist.weekday() == 4:
+                now_hm = (now_ist.hour, now_ist.minute)
+                if is_mcx:
+                    friday_hit = now_hm >= (23, 25)
+                    win_desc = "23:25 IST"
+                elif is_dec7_plus:
+                    friday_hit = now_hm >= (15, 40)
+                    win_desc = "15:40-15:45 IST"
+                else:
+                    friday_hit = now_hm >= (15, 35)
+                    win_desc = "15:35-15:40 IST"
+                if friday_hit:
                     return ExitDecision(
                         should_exit=True,
-                        exit_reason="EXPIRY",
-                        details=f"MCX contract DTE {dte} <= required buffer {mcx_days_floor} day(s)",
+                        exit_reason="FRIDAY_CLOSE" if reason == "FRIDAY_CLOSE" else "EXPIRY",
+                        details=f"Mandatory Friday weekend-risk square-off ({win_desc})",
                         priority=rank,
                         ordered_legs=ordered_legs,
                         action="CLOSED",
                     )
-
-            # Session close buffer (10 min before exchange close)
-            buffer_min = int(exp_cfg.get("session_close_buffer_minutes", 10))
-            if is_mcx:
-                from src.engine.time_guards import get_mcx_close_time
-                close_h, close_m = get_mcx_close_time(now_ist)
-            else:
-                close_h, close_m = (15, 30)
-
-            session_close_dt = now_ist.replace(hour=close_h, minute=close_m, second=0, microsecond=0)
-            diff_to_close_sec = (session_close_dt - now_ist).total_seconds()
-            if 0 <= diff_to_close_sec <= (buffer_min * 60) and is_expiry_today:
-                return ExitDecision(
-                    should_exit=True,
-                    exit_reason="EXPIRY",
-                    details=f"Session close within {diff_to_close_sec/60:.0f}m on expiry day",
-                    priority=rank,
-                    ordered_legs=ordered_legs,
-                    action="CLOSED",
-                )
 
         # -------------------------------------------------------------------
         # 5. REGIME_FLIP
@@ -327,16 +428,18 @@ def evaluate_exit_priority(
         elif reason == "REGIME_FLIP":
             rf_cfg = exits_cfg.get("regime_flip", {})
             conf_threshold = int(rf_cfg.get("confidence_threshold", 75))
-            new_verdict = str(market_state.get("verdict") or market_state.get("new_verdict") or "").upper()
+            raw_verdict = str(market_state.get("verdict") or market_state.get("new_verdict") or "").strip()
+            new_verdict = raw_verdict.upper()
             new_conf = int(market_state.get("confidence") or market_state.get("new_confidence") or 0)
 
             if new_verdict and new_conf >= conf_threshold:
-                # Determine opposing verdict
+                from src.engine.verdict_sets import is_bearish as _vs_bearish, is_bullish as _vs_bullish
+
                 is_trade_bullish = "BULL" in strategy_type or "PUT_SPREAD" in strategy_type
                 is_trade_bearish = "BEAR" in strategy_type or "CALL_SPREAD" in strategy_type
 
-                is_verdict_bullish = any(w in new_verdict for w in ("BUY", "BULLISH", "LONG"))
-                is_verdict_bearish = any(w in new_verdict for w in ("SELL", "BEARISH", "SHORT"))
+                is_verdict_bullish = _vs_bullish(raw_verdict) or any(w in new_verdict for w in ("BUY", "BULLISH"))
+                is_verdict_bearish = _vs_bearish(raw_verdict) or any(w in new_verdict for w in ("SELL", "BEARISH"))
 
                 flipped = (is_trade_bullish and is_verdict_bearish) or (is_trade_bearish and is_verdict_bullish)
 
@@ -371,10 +474,7 @@ def evaluate_exit_priority(
         # -------------------------------------------------------------------
         elif reason == "TARGET":
             from src.engine.trade_plan import calculate_option_book_stop_target
-            from config.settings import LOT_SIZES
 
-            lot_size = LOT_SIZES.get(symbol, LOT_SIZES.get(symbol.split()[0], 1))
-            total_lots = max((int(leg.get("lots") or 1) for leg in legs), default=1)
             expiry_str = str(book.get("expiry") or market_state.get("expiry") or "")
             is_expiry_today = False
             if expiry_str:
@@ -390,7 +490,7 @@ def evaluate_exit_priority(
                 is_expiry_day=is_expiry_today,
                 symbol=symbol,
                 lot_size=lot_size,
-                total_lots=total_lots,
+                total_lots=base_lots,
             )
             target_rupees = target_res["target_profit_rupees"]
             target_pct = target_res["target_profit_pct"]
@@ -417,13 +517,16 @@ def evaluate_exit_priority(
             if opened_at_str:
                 try:
                     opened_at = datetime.fromisoformat(opened_at_str.replace("Z", "+00:00"))
+                    if opened_at.tzinfo is None:
+                        opened_at = opened_at.replace(tzinfo=timezone.utc)
                     age_days = (datetime.now(timezone.utc) - opened_at).total_seconds() / 86400.0
-                    max_profit = float(book.get("max_profit") or 1.0)
-                    if age_days >= days_threshold and (current_pnl / max_profit) < max_pnl_pct:
+                    max_profit_pts = float(book.get("max_profit") or net_credit or 0.0)
+                    max_profit_rupees = max(max_profit_pts * lot_size * base_lots, 1.0)
+                    if age_days >= days_threshold and (current_pnl / max_profit_rupees) < max_pnl_pct:
                         return ExitDecision(
                             should_exit=True,
                             exit_reason="DEAD_TRADE",
-                            details=f"Trade age {age_days:.1f}d >= {days_threshold}d with stagnant PnL {current_pnl/max_profit*100:.1f}% < {max_pnl_pct*100:.1f}%",
+                            details=f"Trade age {age_days:.1f}d >= {days_threshold}d with stagnant PnL {current_pnl/max_profit_rupees*100:.1f}% < {max_pnl_pct*100:.1f}%",
                             priority=rank,
                             ordered_legs=ordered_legs,
                             action="CLOSED",
@@ -446,10 +549,8 @@ def evaluate_exit_priority(
                 except Exception:
                     sl_rupees = 50000.0
 
-                from config.settings import LOT_SIZES
-                lot_size = LOT_SIZES.get(symbol, LOT_SIZES.get(symbol.split()[0], 1))
-                total_lots = max((int(leg.get("lots") or 1) for leg in legs), default=1)
-                credit_rupees = net_credit * lot_size * total_lots
+                credit_pts = net_credit if net_credit > 0 else float(book.get("max_profit") or 0.0)
+                credit_rupees = credit_pts * lot_size * base_lots
 
                 has_qualifying_profit = (credit_rupees > 0 and current_pnl >= min_prof_pct * credit_rupees)
                 has_qualifying_loss = (sl_rupees > 0 and current_pnl <= -min_loss_ratio * sl_rupees)
