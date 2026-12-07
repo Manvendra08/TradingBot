@@ -3515,10 +3515,19 @@
                     const books = (Array.isArray(allBooks) ? allBooks : []).filter(
                         (b) => String(b.trade_mode || "").toUpperCase() !== "PAPER"
                     );
+                    window._brokerMultilegSymbols = new Set(
+                        books.map((b) => getBaseSymbol(b.symbol)).filter(Boolean)
+                    );
                     if (!books.length) {
                         card.style.display = "none";
                         tbody.innerHTML = "";
+                        if (typeof openPositions !== "undefined" && openPositions.length > 0) {
+                            renderAllPositions(false);
+                        }
                         return;
+                    }
+                    if (typeof openPositions !== "undefined" && openPositions.length > 0) {
+                        renderAllPositions(false);
                     }
                     card.style.display = "flex";
                     if (badge) badge.textContent = `${books.length} Open`;
@@ -3844,7 +3853,14 @@
                 updateM2MHeader(totalM2M, botM2M, kiteM2M);
 
                 let cardsHtml = "";
-                Object.keys(groups).forEach((base) => {
+                const mlSymbols = window._brokerMultilegSymbols;
+                const cardBases = Object.keys(groups).filter(
+                    (base) => !mlSymbols || mlSymbols.has(base)
+                );
+                if (cardBases.length === 0) {
+                    container.innerHTML = `<div style="color:var(--text-dim); font-size:13px; grid-column: 1/-1; text-align:center; padding:16px;">💡 No multileg positions to aggregate</div>`;
+                } else {
+                cardBases.forEach((base) => {
                     const g = groups[base];
                     const pnlClass = g.pnl > 0 ? "pnl-green" : g.pnl < 0 ? "pnl-red" : "";
                     const borderClass =
@@ -3885,8 +3901,10 @@
                 });
                 container.innerHTML = cardsHtml;
 
-                Object.keys(groups).forEach((base) => {
+                cardBases.forEach((base) => {
                     fetchSparklineData(base, groups[base].pnl >= 0);
+                });
+                }
                 });
 
                 // Fetch advanced IQ200 metrics for the portfolio cards
