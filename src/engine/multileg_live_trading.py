@@ -113,6 +113,24 @@ def _broker_position_is_flat(kite, tradingsymbol: str) -> bool:
     return False
 
 
+def _compute_net_premium_from_legs(legs: list[dict]) -> float:
+    """Compute ratio-weighted net credit/debit from placed legs using actual fill prices."""
+    lots_vals = [int(l.get("lots") or 0) for l in legs if int(l.get("lots") or 0) > 0]
+    min_lots = min(lots_vals) if lots_vals else 1
+    sell_sum = 0.0
+    buy_sum = 0.0
+    for l in legs:
+        ep = float(l.get("entry_premium") or l.get("premium") or 0.0)
+        lots = int(l.get("lots") or 0)
+        ratio = max(1, lots // max(1, min_lots)) if lots > 0 else 1
+        side_up = str(l.get("side") or "SELL").upper()
+        if side_up == "SELL":
+            sell_sum += ep * ratio
+        elif side_up == "BUY":
+            buy_sum += ep * ratio
+    return round(sell_sum - buy_sum, 2)
+
+
 def get_order_execution_details(kite, order_id: str) -> tuple[float, int]:
     """Return (average_price, filled_quantity) from Kite order history."""
     try:
@@ -2444,11 +2462,12 @@ def _attempt_new_live_entry(
                 pass
             # Insert a record so manual reconciler / operator sees it
             try:
+                orphaned_net_prem = _compute_net_premium_from_legs(placed_legs)
                 orphaned_trade = {
                     "trade_ref": 0,
                     "symbol": symbol,
                     "structure": strategy_type,
-                    "net_premium": net_premium,
+                    "net_premium": orphaned_net_prem,
                     "margin_req": combined_margin,
                     "total_pnl": 0.0,
                     "opened_at": now_iso,
@@ -2480,6 +2499,25 @@ def _attempt_new_live_entry(
             "action": "ENTRY_FAILED",
             "reason": "First leg order failed — no positions opened",
         }
+
+    # ── All legs placed — recompute net_premium & risk_profile from actual fills ──
+    if placed_legs:
+        filled_net = _compute_net_premium_from_legs(placed_legs)
+        if abs(filled_net - net_premium) > 0.001:
+            log.info(
+                "[multileg-live] %s: adjusted net_premium from pre-fill ₹%.2f to actual Kite fill ₹%.2f",
+                symbol,
+                net_premium,
+                filled_net,
+            )
+            net_premium = filled_net
+            if compute_book_risk_profile is not None:
+                try:
+                    risk_profile = compute_book_risk_profile(
+                        strategy_type, placed_legs, net_premium, underlying, stop_loss_pct=sl_pct_verdict
+                    ) or risk_profile
+                except Exception as _rp_err:
+                    log.debug("[multileg-live] %s: post-fill risk_profile recompute skipped: %s", symbol, _rp_err)
 
     # ── All legs placed — insert trade atomically ──────────────────────
     entry_reason = (
