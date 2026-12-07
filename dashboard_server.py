@@ -5656,6 +5656,17 @@ async def get_futures_overview():
     wins = [t for t in all_closed if float(t.get("pnl", 0.0) or 0.0) > 0]
     win_rate = (len(wins) / total_trades * 100.0) if total_trades > 0 else 0.0
 
+    closed_realized_pnl = round(sum(float(t.get("pnl", 0.0) or 0.0) for t in all_closed), 2)
+    partial_realized_pnl = round(
+        sum(
+            float(t.get("pnl", 0.0) or 0.0)
+            for t in open_trades
+            if str(t.get("status") or "").upper() == "PARTIAL" or float(t.get("pnl", 0.0) or 0.0) != 0.0
+        ),
+        2,
+    )
+    total_realized_pnl = round(closed_realized_pnl + partial_realized_pnl, 2)
+
     r_multiples = [
         float(t.get("pnl_r", 0.0) or 0.0)
         for t in all_closed
@@ -5690,6 +5701,9 @@ async def get_futures_overview():
         "net_directional_pct": risk_metrics["net_directional_pct"],
         "max_net_directional_pct": risk_metrics["max_net_directional_pct"],
         "today_pnl": today_realized_pnl,
+        "closed_realized_pnl": closed_realized_pnl,
+        "partial_realized_pnl": partial_realized_pnl,
+        "total_realized_pnl": total_realized_pnl,
         "active_positions_count": len(open_trades),
         "max_positions": risk_metrics["max_open_positions"],
         "total_trades_count": total_trades,
@@ -5798,7 +5812,9 @@ async def get_futures_positions():
         current_px = float(q.get("price") or t.get("entry_price", 0.0))
         entry_px = float(t.get("entry_price", 0.0))
         side = t.get("side", t.get("direction", "LONG")).upper()
-        qty = int(t.get("remaining_qty", int(t.get("lots", 0)) * int(t.get("lot_size", 0))))
+        lot_size = max(1, int(t.get("lot_size") or 1))
+        qty = int(t.get("remaining_qty") if t.get("remaining_qty") is not None else (int(t.get("lots") or 0) * lot_size))
+        rem_lots = (qty // lot_size) if qty > 0 else 0
 
         if side in ("LONG", "BUY"):
             unrealized_pnl = (current_px - entry_px) * qty
@@ -5807,12 +5823,14 @@ async def get_futures_positions():
 
         pos = dict(t)
         pos["direction"] = side
+        pos["remaining_lots"] = rem_lots
         pos["current_price"] = current_px
         pos["sl_price"] = float(t.get("sl", 0.0))
         pos["t1_price"] = float(t.get("t1", 0.0))
         pos["t2_price"] = float(t.get("t2", 0.0))
         pos["entered_at"] = t.get("entry_time", "")
         pos["unrealized_pnl"] = round(unrealized_pnl, 2)
+        pos["realized_pnl"] = round(float(t.get("pnl") or 0.0), 2)
         raw_gtts = t.get("gtt_ids")
         try:
             gids = json.loads(raw_gtts) if isinstance(raw_gtts, str) and raw_gtts.strip() else (raw_gtts if isinstance(raw_gtts, list) else [])
