@@ -44,7 +44,7 @@ from src.models.schema import (
     update_stockfut_watchlist_status,
 )
 from src.stockfut.executor import LiveExecutor, PaperExecutor
-from src.stockfut.exits import evaluate_future_exit
+from src.stockfut.exits import evaluate_future_exit, resolve_trade_atr
 from src.stockfut.features import compute_atr, compute_features, market_regime
 from src.stockfut.levels import build_zones, nearest_zone
 from src.stockfut.portfolio_risk import check_entry
@@ -73,30 +73,8 @@ _EXECUTION_LOCK = threading.RLock()
 
 
 def _resolve_trade_atr(trade: Dict[str, Any]) -> float:
-    """Resolve stored ATR for an open trade (watchlist/snapshot fallback to SL distance)."""
-    if trade.get("atr"):
-        try:
-            v = float(trade["atr"])
-            if v > 0:
-                return v
-        except (TypeError, ValueError):
-            pass
-    snap_id = trade.get("snapshot_id")
-    if snap_id:
-        try:
-            from src.models.schema import get_read_conn
-            with get_read_conn() as conn:
-                row = conn.execute(
-                    "SELECT atr FROM stockfut_watchlist WHERE snapshot_id = ? LIMIT 1",
-                    (snap_id,),
-                ).fetchone()
-                if row and row["atr"] and float(row["atr"]) > 0:
-                    return float(row["atr"])
-        except Exception:
-            pass
-    entry_px = float(trade.get("entry_price") or 0.0)
-    init_sl = float(trade.get("initial_sl") or trade.get("sl") or 0.0)
-    return abs(entry_px - init_sl) if (entry_px > 0 and init_sl > 0 and entry_px != init_sl) else 10.0
+    """Resolve stored ATR for an open trade (delegates to exits.resolve_trade_atr)."""
+    return resolve_trade_atr(trade)
 
 
 def is_weekday(dt: Optional[datetime] = None) -> bool:

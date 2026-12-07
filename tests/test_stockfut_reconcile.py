@@ -1,7 +1,14 @@
 """Tests for stock futures broker reconciliation."""
 
-from unittest.mock import MagicMock
-from src.models.schema import init_db, insert_stockfut_trade, get_stockfut_trade_by_id
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+from src.models.schema import (
+    get_conn,
+    get_stockfut_trade_by_id,
+    init_db,
+    insert_stockfut_trade,
+    insert_stockfut_watchlist,
+)
 from src.stockfut.reconcile import (
     StockfutReconciler,
     heartbeat_gap_alert,
@@ -62,3 +69,276 @@ def test_reconcile_db_open_broker_flat():
     trade_after = get_stockfut_trade_by_id(trade_id)
     assert trade_after["status"] == "CLOSED"
     assert trade_after["exit_reason"] == "RECONCILE_BROKER_FLAT"
+
+
+def _cleanup_stockfut_rows(trade_id: int, snapshot_id: str | None = None) -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM stockfut_trades WHERE id = ?", (trade_id,))
+        if snapshot_id:
+            conn.execute("DELETE FROM stockfut_watchlist WHERE snapshot_id = ?", (snapshot_id,))
+
+
+def test_reconcile_t1_gtt_fill_uses_watchlist_atr_and_places_runner_gtt():
+    init_db()
+    snap_id = "SNAP_RECON_T1_ATR_TEST"
+    insert_stockfut_watchlist({
+        "scan_date": "2026-12-06",
+        "scan_time": "19:30:00",
+        "symbol": "SBIN",
+        "tradingsymbol": "SBIN26DECFUT",
+        "expiry": "2026-12-29",
+        "side": "LONG",
+        "bias": "BULL",
+        "score": 88,
+        "planned_entry": 800.0,
+        "sl": 780.0,
+        "t1": 832.0,
+        "t2": 860.0,
+        "lots": 3,
+        "lot_size": 750,
+        "r_multiple": 1.6,
+        "status": "TRIGGERED",
+        "snapshot_id": snap_id,
+        "atr": 12.0,  # initial SL distance is 20, but true ATR is 12 -> runner_sl = 800 - 0.25*12 = 797.0
+    })
+    trade_id = insert_stockfut_trade({
+        "symbol": "SBIN",
+        "tradingsymbol": "SBIN26DECFUT",
+        "expiry": "2026-12-29",
+        "side": "LONG",
+        "lots": 3,
+        "lot_size": 750,
+        "entry_price": 800.0,
+        "entry_time": "2026-12-07T09:30:00+05:30",
+        "sl": 780.0,
+        "initial_sl": 780.0,
+        "t1": 832.0,
+        "t2": 860.0,
+        "t1_lots": 1,
+        "t2_lots": 2,
+        "remaining_qty": 2250,
+        "gtt_ids": ["GTT_T1", "GTT_T2"],
+        "snapshot_id": snap_id,
+        "status": "OPEN",
+        "mode": "LIVE",
+    })
+    try:
+        mock_kite = MagicMock()
+        mock_kite.positions.return_value = {
+            "net": [{"exchange": "NFO", "tradingsymbol": "SBIN26DECFUT", "quantity": 1500, "last_price": 835.0}]
+        }
+        mock_kite.get_gtts.return_value = [
+            {
+                "id": "GTT_T1",
+                "status": "triggered",
+                "condition": {"tradingsymbol": "SBIN26DECFUT", "trigger_values": [780.0, 832.0]},
+                "orders": [{"quantity": 750, "result": {"order_result": {"order_id": "ORD_T1"}}}],
+            },
+            {
+                "id": "GTT_T2",
+                "status": "active",
+                "condition": {"tradingsymbol": "SBIN26DECFUT", "trigger_values": [780.0, 860.0]},
+                "orders": [{"quantity": 1500}],
+            },
+        ]
+        mock_kite.order_history.return_value = [{"status": "COMPLETE", "average_price": 833.0, "filled_quantity": 750}]
+        mock_client = MagicMock()
+        mock_client.kite = mock_kite
+        allowed = SimpleNamespace(is_authorized=True, is_shadow=False, reason="OK")
+
+        with (
+            patch("src.stockfut.executor.authorize_broker_execution", return_value=allowed),
+            patch("src.engine.live_trading.cancel_kite_gtt") as mock_cancel,
+            patch("src.engine.live_trading.place_kite_gtt", return_value="GTT_RUNNER") as mock_place,
+        ):
+            reconciler = StockfutReconciler(kite_client=mock_client)
+            report = reconciler.reconcile(auto_fix_db=True)
+
+        assert len(report.quantity_mismatches) == 1
+        assert len(report.gtt_mismatches) == 0
+        trade_after = get_stockfut_trade_by_id(trade_id)
+        assert trade_after["status"] == "PARTIAL"
+        assert trade_after["remaining_qty"] == 1500
+        assert trade_after["sl"] == 797.0
+        assert "GTT_RUNNER" in trade_after["gtt_ids"]
+        assert mock_cancel.call_count == 2
+        mock_place.assert_called_once()
+        assert mock_place.call_args.kwargs["trigger_values"] == [797.0, 860.0]
+        assert mock_place.call_args.kwargs["quantity"] == 1500
+    finally:
+        _cleanup_stockfut_rows(trade_id, snap_id)
+
+
+def test_reconcile_resyncs_stale_sl_on_partial_runner_gtt():
+    init_db()
+    trade_id = insert_stockfut_trade({
+        "symbol": "INFY",
+        "tradingsymbol": "INFY26DECFUT",
+        "expiry": "2026-12-29",
+        "side": "LONG",
+        "lots": 3,
+        "lot_size": 400,
+        "entry_price": 1500.0,
+        "entry_time": "2026-12-07T09:30:00+05:30",
+        "sl": 1495.0,  # tightened runner SL in DB
+        "initial_sl": 1470.0,
+        "t1": 1545.0,
+        "t2": 1580.0,
+        "t1_lots": 1,
+        "t2_lots": 2,
+        "remaining_qty": 800,
+        "gtt_ids": ["GTT_STALE"],
+        "status": "PARTIAL",
+        "mode": "LIVE",
+    })
+    try:
+        mock_kite = MagicMock()
+        mock_kite.positions.return_value = {
+            "net": [{"exchange": "NFO", "tradingsymbol": "INFY26DECFUT", "quantity": 800, "last_price": 1550.0}]
+        }
+        # Kite still holds old SL=1470.0 instead of tightened runner SL=1495.0
+        mock_kite.get_gtts.return_value = [
+            {
+                "id": "GTT_STALE",
+                "status": "active",
+                "condition": {"tradingsymbol": "INFY26DECFUT", "trigger_values": [1470.0, 1580.0]},
+                "orders": [{"quantity": 800}],
+            }
+        ]
+        mock_client = MagicMock()
+        mock_client.kite = mock_kite
+        allowed = SimpleNamespace(is_authorized=True, is_shadow=False, reason="OK")
+
+        with (
+            patch("src.stockfut.executor.authorize_broker_execution", return_value=allowed),
+            patch("src.engine.live_trading.cancel_kite_gtt") as mock_cancel,
+            patch("src.engine.live_trading.place_kite_gtt", return_value="GTT_SYNCED") as mock_place,
+        ):
+            reconciler = StockfutReconciler(kite_client=mock_client)
+            report = reconciler.reconcile(auto_fix_db=True)
+
+        assert report.is_clean is False
+        assert len(report.gtt_mismatches) == 1
+        assert "GTT_SL_OUT_OF_SYNC" in report.gtt_mismatches[0]["reason"]
+        mock_cancel.assert_called_once()
+        mock_place.assert_called_once()
+        assert mock_place.call_args.kwargs["trigger_values"] == [1495.0, 1580.0]
+        trade_after = get_stockfut_trade_by_id(trade_id)
+        assert "GTT_SYNCED" in trade_after["gtt_ids"]
+    finally:
+        _cleanup_stockfut_rows(trade_id)
+
+
+def test_reconcile_adverse_partial_fill_does_not_mark_partial_or_tighten_sl():
+    init_db()
+    trade_id = insert_stockfut_trade({
+        "symbol": "TCS",
+        "tradingsymbol": "TCS26DECFUT",
+        "expiry": "2026-12-29",
+        "side": "LONG",
+        "lots": 2,
+        "lot_size": 175,
+        "entry_price": 4000.0,
+        "entry_time": "2026-12-07T09:30:00+05:30",
+        "sl": 3950.0,
+        "initial_sl": 3950.0,
+        "t1": 4080.0,
+        "t2": 4120.0,
+        "t1_lots": 1,
+        "t2_lots": 1,
+        "remaining_qty": 350,
+        "gtt_ids": ["GTT_1", "GTT_2"],
+        "status": "OPEN",
+        "mode": "LIVE",
+    })
+    try:
+        mock_kite = MagicMock()
+        # GTT_1 triggered on SL side (3948) and price is still at 3948 <= 3950
+        mock_kite.positions.return_value = {
+            "net": [{"exchange": "NFO", "tradingsymbol": "TCS26DECFUT", "quantity": 175, "last_price": 3948.0}]
+        }
+        mock_kite.get_gtts.return_value = [
+            {
+                "id": "GTT_1",
+                "status": "triggered",
+                "condition": {"tradingsymbol": "TCS26DECFUT", "trigger_values": [3950.0, 4080.0]},
+                "orders": [{"quantity": 175, "result": {"order_result": {"order_id": "ORD_SL1"}}}],
+            }
+        ]
+        mock_kite.order_history.return_value = [{"status": "COMPLETE", "average_price": 3948.0, "filled_quantity": 175}]
+        mock_client = MagicMock()
+        mock_client.kite = mock_kite
+
+        with patch("src.engine.live_trading.cancel_kite_gtt"):
+            reconciler = StockfutReconciler(kite_client=mock_client)
+            report = reconciler.reconcile(auto_fix_db=True)
+
+        trade_after = get_stockfut_trade_by_id(trade_id)
+        assert trade_after["status"] == "OPEN"
+        assert trade_after["sl"] == 3950.0
+        assert trade_after["remaining_qty"] == 175
+        assert trade_after["pnl"] < 0
+        # SL already breached at 3948 -> gtt_ids cleared cleanly instead of keeping dead GTTs
+        assert trade_after["gtt_ids"] == "[]"
+        assert len(report.gtt_mismatches) == 1
+    finally:
+        _cleanup_stockfut_rows(trade_id)
+
+
+def test_reconcile_flat_computes_weighted_exit_across_t1_and_t2_gtts():
+    init_db()
+    trade_id = insert_stockfut_trade({
+        "symbol": "HDFCBANK",
+        "tradingsymbol": "HDFCBANK26DECFUT",
+        "expiry": "2026-12-29",
+        "side": "LONG",
+        "lots": 3,
+        "lot_size": 550,
+        "entry_price": 1700.0,
+        "entry_time": "2026-12-07T09:30:00+05:30",
+        "sl": 1670.0,
+        "initial_sl": 1670.0,
+        "t1": 1750.0,
+        "t2": 1780.0,
+        "t1_lots": 1,
+        "t2_lots": 2,
+        "remaining_qty": 1650,
+        "gtt_ids": ["GTT_A", "GTT_B"],
+        "status": "OPEN",
+        "mode": "LIVE",
+    })
+    try:
+        mock_kite = MagicMock()
+        mock_kite.positions.return_value = {"net": []}
+        mock_kite.get_gtts.return_value = [
+            {
+                "id": "GTT_A",
+                "status": "triggered",
+                "condition": {"tradingsymbol": "HDFCBANK26DECFUT", "trigger_values": [1670.0, 1750.0]},
+                "orders": [{"quantity": 550, "result": {"order_result": {"order_id": "ORD_A"}}}],
+            },
+            {
+                "id": "GTT_B",
+                "status": "triggered",
+                "condition": {"tradingsymbol": "HDFCBANK26DECFUT", "trigger_values": [1670.0, 1780.0]},
+                "orders": [{"quantity": 1100, "result": {"order_result": {"order_id": "ORD_B"}}}],
+            },
+        ]
+        mock_kite.order_history.side_effect = lambda oid: (
+            [{"status": "COMPLETE", "average_price": 1750.0, "filled_quantity": 550}]
+            if oid == "ORD_A"
+            else [{"status": "COMPLETE", "average_price": 1780.0, "filled_quantity": 1100}]
+        )
+        mock_client = MagicMock()
+        mock_client.kite = mock_kite
+
+        with patch("src.engine.live_trading.cancel_kite_gtt"):
+            reconciler = StockfutReconciler(kite_client=mock_client)
+            reconciler.reconcile(auto_fix_db=True)
+
+        trade_after = get_stockfut_trade_by_id(trade_id)
+        assert trade_after["status"] == "CLOSED"
+        # Weighted exit: (550*1750 + 1100*1780) / 1650 = 1770.0
+        assert trade_after["exit_price"] == 1770.0
+    finally:
+        _cleanup_stockfut_rows(trade_id)

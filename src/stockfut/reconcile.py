@@ -9,12 +9,11 @@ Implements Section 6.3 & Task 14:
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from src.engine.accounting import calculate_transaction_costs
 from src.fetchers.kite_fetcher import KiteDataClient, get_kite_data_client
@@ -24,6 +23,7 @@ from src.models.schema import (
     log_stockfut_decision,
     update_stockfut_trade,
 )
+from src.stockfut.exits import resolve_trade_atr
 
 log = logging.getLogger("stockfut.reconcile")
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -117,18 +117,27 @@ class StockfutReconciler:
         # Case 1: DB says OPEN, but Broker is FLAT
         from src.stockfut.executor import LiveExecutor
 
+        # Snapshot Kite GTTs once when available to resolve fills and verify SL/target sync
+        gtt_by_id: Dict[str, Dict[str, Any]] = {}
+        has_gtt_snapshot = False
+        if hasattr(k, "get_gtts"):
+            try:
+                raw_gtts_list = k.get_gtts()
+                if isinstance(raw_gtts_list, list):
+                    has_gtt_snapshot = True
+                    for g in raw_gtts_list:
+                        if isinstance(g, dict) and g.get("id") is not None:
+                            gtt_by_id[str(g.get("id"))] = g
+            except Exception as g_list_exc:
+                log.warning("[RECONCILE] Failed fetching Kite GTT list: %s", g_list_exc)
+
         for tsym, trade in db_fut_map.items():
             if tsym not in broker_fut_map:
                 report.db_open_broker_flat.append(trade)
                 report.is_clean = False
                 log.warning("[RECONCILE] DB trade #%d (%s) open but broker is FLAT", trade["id"], tsym)
                 if auto_fix_db:
-                    raw_gtts = trade.get("gtt_ids")
-                    try:
-                        gids = json.loads(raw_gtts) if isinstance(raw_gtts, str) and raw_gtts.strip() else (raw_gtts if isinstance(raw_gtts, list) else [])
-                    except Exception:
-                        gids = []
-                    gids = [str(g) for g in gids if g]
+                    gids = LiveExecutor._parse_gtt_ids(trade.get("gtt_ids"))
                     entry_px = float(trade.get("entry_price") or 0.0)
                     fallback_px = entry_px
                     try:
@@ -138,7 +147,9 @@ class StockfutReconciler:
                             fallback_px = float(q_px)
                     except Exception:
                         pass
-                    exit_px = LiveExecutor._resolve_triggered_gtt_price(k, gids, fallback_px)
+                    exit_px = LiveExecutor._resolve_triggered_gtt_price(
+                        k, gids, fallback_px, gtt_cache=gtt_by_id
+                    )
                     if gids:
                         from src.engine.live_trading import cancel_kite_gtt
                         for gid in gids:
@@ -197,13 +208,29 @@ class StockfutReconciler:
                 report.is_clean = False
                 log.critical("[RECONCILE] Broker holds open position in %s (qty=%d) but DB is FLAT!", tsym, b_pos["quantity"])
 
-        # Case 3: Both open, check quantity mismatch
+        # Case 3: Both open — sync quantity, T1 partial fills, tightened runner SL, and GTT protection
+        lex: Optional[LiveExecutor] = None
         for tsym in set(db_fut_map.keys()).intersection(broker_fut_map.keys()):
             trade = db_fut_map[tsym]
             b_pos = broker_fut_map[tsym]
 
             db_qty = int(trade.get("remaining_qty", 0))
             b_qty = abs(int(b_pos.get("quantity", 0)))
+            lot_size = int(trade.get("lot_size") or 1)
+            total_qty = int(trade.get("lots") or 1) * lot_size
+            side = str(trade.get("side", "LONG")).upper()
+            is_long = side in ("LONG", "BUY")
+            entry_px = float(trade.get("entry_price") or 0.0)
+            initial_sl = float(trade.get("initial_sl") or trade.get("sl") or entry_px)
+            cur_sl = float(trade.get("sl") or initial_sl)
+            cur_status = str(trade.get("status") or "OPEN").upper()
+            gids = LiveExecutor._parse_gtt_ids(trade.get("gtt_ids"))
+
+            eff_status = cur_status
+            eff_sl = cur_sl
+            eff_qty = db_qty
+            eff_gids = gids
+            needs_gtt_resync = False
 
             if db_qty != b_qty:
                 report.quantity_mismatches.append({
@@ -214,87 +241,331 @@ class StockfutReconciler:
                 })
                 report.is_clean = False
                 log.warning("[RECONCILE] Quantity mismatch for %s: DB=%d, Broker=%d", tsym, db_qty, b_qty)
+
                 if auto_fix_db:
                     updates: Dict[str, Any] = {"remaining_qty": b_qty}
-                    lot_size = int(trade.get("lot_size") or 1)
-                    total_qty = int(trade.get("lots") or 1) * lot_size
-                    if b_qty < db_qty and b_qty < total_qty and str(trade.get("status", "")).upper() == "OPEN":
-                        updates["status"] = "PARTIAL"
-                        # If T1 GTT filled on Kite between polls, book partial P&L and tighten runner SL GTT
+                    eff_qty = b_qty
+
+                    if b_qty < db_qty:
                         booked_qty = db_qty - b_qty
                         booked_lots = max(1, booked_qty // max(1, lot_size))
-                        entry_px = float(trade.get("entry_price") or 0.0)
-                        initial_sl = float(trade.get("initial_sl") or trade.get("sl") or entry_px)
-                        side = str(trade.get("side", "LONG")).upper()
-                        raw_gtts = trade.get("gtt_ids")
-                        try:
-                            gids = json.loads(raw_gtts) if isinstance(raw_gtts, str) and raw_gtts.strip() else (raw_gtts if isinstance(raw_gtts, list) else [])
-                        except Exception:
-                            gids = []
-                        gids = [str(g) for g in gids if g]
-                        t1_px = LiveExecutor._resolve_triggered_gtt_price(
-                            k, gids, float(b_pos.get("last_price") or trade.get("t1") or entry_px)
+                        fallback_fill = float(
+                            b_pos.get("last_price")
+                            or (trade.get("t1") if cur_status == "OPEN" else trade.get("t2"))
+                            or entry_px
                         )
-                        if booked_qty > 0 and t1_px > 0 and entry_px > 0:
-                            t1_tx = calculate_transaction_costs(
+                        fill_px = LiveExecutor._resolve_triggered_gtt_price(
+                            k, gids, fallback_fill, gtt_cache=gtt_by_id
+                        )
+                        if booked_qty > 0 and fill_px > 0 and entry_px > 0:
+                            p_tx = calculate_transaction_costs(
                                 option_type="FUT",
                                 side=side,
                                 entry_premium=0.0,
                                 entry_underlying=entry_px,
                                 exit_premium=0.0,
-                                exit_underlying=t1_px,
+                                exit_underlying=fill_px,
                                 lot_size=lot_size,
                                 lots=booked_lots,
                                 symbol=trade["symbol"],
                             )
-                            t1_gross = (t1_px - entry_px) * booked_qty if side == "LONG" else (entry_px - t1_px) * booked_qty
-                            tot_g = float(trade.get("gross_pnl", 0.0)) + t1_gross
-                            tot_t = float(trade.get("tx_costs", 0.0)) + t1_tx
+                            p_gross = (fill_px - entry_px) * booked_qty if is_long else (entry_px - fill_px) * booked_qty
+                            tot_g = float(trade.get("gross_pnl", 0.0)) + p_gross
+                            tot_t = float(trade.get("tx_costs", 0.0)) + p_tx
                             updates["gross_pnl"] = round(tot_g, 2)
                             updates["tx_costs"] = round(tot_t, 2)
                             updates["pnl"] = round(tot_g - tot_t, 2)
 
-                        est_atr = abs(entry_px - initial_sl) or 10.0
-                        is_long = side in ("LONG", "BUY")
-                        runner_sl = round(entry_px - 0.25 * est_atr if is_long else entry_px + 0.25 * est_atr, 2)
-                        cur_sl = float(trade.get("sl") or initial_sl)
-                        if (is_long and runner_sl > cur_sl) or (not is_long and runner_sl < cur_sl):
-                            updates["sl"] = runner_sl
-                        else:
-                            runner_sl = cur_sl
-
-                        rem_lots = max(0, b_qty // max(1, lot_size))
-                        if rem_lots > 0 and gids:
-                            try:
-                                lex = LiveExecutor(kite_client=self.kite_client)
-                                lex._cancel_gtts(k, gids, shadow_mode=False)
-                                last_px = float(b_pos.get("last_price") or t1_px or entry_px)
-                                new_gtts = lex._place_protection_gtts(
-                                    kite=k,
-                                    symbol=trade["symbol"],
-                                    tradingsymbol=tsym,
-                                    exit_tx_type="SELL" if is_long else "BUY",
-                                    sl=runner_sl,
-                                    t1=0.0,
-                                    t2=float(trade.get("t2") or 0.0),
-                                    t1_lots=0,
-                                    t2_lots=rem_lots,
-                                    lot_size=lot_size,
-                                    last_price=last_px,
-                                    atr_est=est_atr,
-                                    shadow_mode=False,
+                        if b_qty < total_qty and cur_status == "OPEN":
+                            t1_target = float(trade.get("t1") or 0.0)
+                            sl_side_fill = (
+                                (fill_px <= cur_sl or (t1_target > entry_px and fill_px < entry_px))
+                                if is_long
+                                else (fill_px >= cur_sl or (0 < t1_target < entry_px and fill_px > entry_px))
+                            )
+                            if sl_side_fill:
+                                log.warning(
+                                    "[RECONCILE] #%d (%s) partial fill at %.2f was adverse/SL-side (SL=%.2f, entry=%.2f); keeping OPEN without T1 SL tightening",
+                                    trade["id"], tsym, fill_px, cur_sl, entry_px,
                                 )
-                                updates["gtt_ids"] = new_gtts
-                            except Exception as g_exc:
-                                log.warning("[RECONCILE] Runner GTT update failed for #%d (%s): %s", trade["id"], tsym, g_exc)
+                            else:
+                                updates["status"] = "PARTIAL"
+                                eff_status = "PARTIAL"
+                                est_atr = resolve_trade_atr(trade)
+                                raw_runner_sl = round(
+                                    entry_px - 0.25 * est_atr if is_long else entry_px + 0.25 * est_atr,
+                                    2,
+                                )
+                                tightened = LiveExecutor._tighten_sl_monotonically(side, cur_sl, raw_runner_sl)
+                                if tightened != cur_sl:
+                                    updates["sl"] = tightened
+                                    eff_sl = tightened
+                        needs_gtt_resync = True
+
+                    if needs_gtt_resync:
+                        if lex is None:
+                            lex = LiveExecutor(kite_client=self.kite_client)
+                        last_px = float(b_pos.get("last_price") or fill_px or entry_px)
+                        new_gtts, gtt_err = self._rearm_trade_gtts(
+                            lex=lex,
+                            k=k,
+                            trade=trade,
+                            tsym=tsym,
+                            gids=gids,
+                            gtt_by_id=gtt_by_id,
+                            eff_status=eff_status,
+                            eff_sl=eff_sl,
+                            eff_qty=eff_qty,
+                            last_px=last_px,
+                        )
+                        updates["gtt_ids"] = new_gtts
+                        eff_gids = new_gtts
+                        if gtt_err:
+                            report.gtt_mismatches.append({
+                                "symbol": trade["symbol"],
+                                "tradingsymbol": tsym,
+                                "trade_id": trade["id"],
+                                "reason": gtt_err,
+                                "db_sl": eff_sl,
+                                "db_qty": eff_qty,
+                                "gtt_ids": eff_gids,
+                            })
                     update_stockfut_trade(trade["id"], updates)
+
+            # Verify GTT protection & tightened SL alignment even when DB & broker quantities match
+            if not needs_gtt_resync:
+                if lex is None:
+                    lex = LiveExecutor(kite_client=self.kite_client)
+                tick_size = lex._resolve_tick_size(tsym)
+                mismatch = self._check_gtts_sync(
+                    k=k,
+                    gids=eff_gids,
+                    tsym=tsym,
+                    eff_status=eff_status,
+                    eff_sl=eff_sl,
+                    t2=float(trade.get("t2") or 0.0),
+                    eff_qty=eff_qty,
+                    is_long=is_long,
+                    tick_size=tick_size,
+                    gtt_by_id=gtt_by_id,
+                    has_gtt_snapshot=has_gtt_snapshot,
+                )
+                if mismatch:
+                    report.gtt_mismatches.append({
+                        "symbol": trade["symbol"],
+                        "tradingsymbol": tsym,
+                        "trade_id": trade["id"],
+                        "reason": mismatch,
+                        "db_sl": eff_sl,
+                        "db_qty": eff_qty,
+                        "gtt_ids": eff_gids,
+                    })
+                    report.is_clean = False
+                    log.warning("[RECONCILE] GTT mismatch for #%d (%s): %s", trade["id"], tsym, mismatch)
+                    if auto_fix_db:
+                        last_px = float(b_pos.get("last_price") or entry_px)
+                        new_gtts, gtt_err = self._rearm_trade_gtts(
+                            lex=lex,
+                            k=k,
+                            trade=trade,
+                            tsym=tsym,
+                            gids=eff_gids,
+                            gtt_by_id=gtt_by_id,
+                            eff_status=eff_status,
+                            eff_sl=eff_sl,
+                            eff_qty=eff_qty,
+                            last_px=last_px,
+                        )
+                        update_stockfut_trade(trade["id"], {"gtt_ids": new_gtts})
+                        if gtt_err:
+                            log.critical("[RECONCILE] Failed syncing GTTs for #%d (%s): %s", trade["id"], tsym, gtt_err)
 
         if report.is_clean:
             report.summary = "ALL_MATCHED"
         else:
-            report.summary = f"DISCREPANCIES: {len(report.db_open_broker_flat)} flat, {len(report.broker_open_db_flat)} unmanaged, {len(report.quantity_mismatches)} qty mismatches"
+            report.summary = (
+                f"DISCREPANCIES: {len(report.db_open_broker_flat)} flat, "
+                f"{len(report.broker_open_db_flat)} unmanaged, "
+                f"{len(report.quantity_mismatches)} qty mismatches"
+            )
+            if report.gtt_mismatches:
+                report.summary += f", {len(report.gtt_mismatches)} gtt mismatches"
 
         return report
+
+    @staticmethod
+    def _fetch_gtt_record(
+        k: Any, gid: str, gtt_by_id: Dict[str, Dict[str, Any]]
+    ) -> Optional[Dict[str, Any]]:
+        if gid in gtt_by_id:
+            return gtt_by_id[gid]
+        if hasattr(k, "get_gtt"):
+            try:
+                g = k.get_gtt(int(gid) if str(gid).isdigit() else gid)
+                if isinstance(g, dict):
+                    return g
+            except Exception:
+                return None
+        return None
+
+    @staticmethod
+    def _gtt_order_qty(g: Dict[str, Any]) -> int:
+        for o in g.get("orders") or []:
+            if isinstance(o, dict) and o.get("quantity") is not None:
+                try:
+                    q = int(o["quantity"])
+                    if q > 0:
+                        return q
+                except (TypeError, ValueError):
+                    pass
+        return 0
+
+    @staticmethod
+    def _extract_gtt_sl_target(g: Dict[str, Any], is_long: bool) -> Tuple[Optional[float], Optional[float]]:
+        trig_vals = (g.get("condition") or {}).get("trigger_values") or []
+        if not isinstance(trig_vals, list) or len(trig_vals) < 2:
+            return None, None
+        try:
+            v0, v1 = float(trig_vals[0]), float(trig_vals[1])
+        except (TypeError, ValueError):
+            return None, None
+        lo, hi = min(v0, v1), max(v0, v1)
+        return (lo, hi) if is_long else (hi, lo)
+
+    @classmethod
+    def _check_gtts_sync(
+        cls,
+        k: Any,
+        gids: List[str],
+        tsym: str,
+        eff_status: str,
+        eff_sl: float,
+        t2: float,
+        eff_qty: int,
+        is_long: bool,
+        tick_size: float,
+        gtt_by_id: Dict[str, Dict[str, Any]],
+        has_gtt_snapshot: bool,
+    ) -> Optional[str]:
+        """Return mismatch reason if live GTTs disagree with DB SL/qty/status, else None."""
+        records: Dict[str, Optional[Dict[str, Any]]] = {
+            gid: cls._fetch_gtt_record(k, gid, gtt_by_id) for gid in gids
+        }
+        has_visibility = has_gtt_snapshot or any(rec is not None for rec in records.values())
+        if not has_visibility:
+            return None
+
+        if not gids:
+            return "MISSING_DB_GTT_IDS"
+
+        for gid, rec in records.items():
+            if rec is None:
+                return f"GTT_NOT_FOUND:{gid}"
+            g_stat = str(rec.get("status") or "").lower()
+            if g_stat != "active":
+                return f"GTT_NOT_ACTIVE:{gid}:{g_stat or 'unknown'}"
+
+        if eff_status == "PARTIAL" and len(gids) != 1:
+            return f"PARTIAL_EXPECTED_SINGLE_GTT:{len(gids)}"
+
+        protected_qty = sum(cls._gtt_order_qty(rec) for rec in records.values() if rec)
+        if protected_qty > 0 and eff_qty > 0 and protected_qty != eff_qty:
+            return f"GTT_QTY_MISMATCH:{protected_qty}!={eff_qty}"
+
+        tol = max(0.15, 2.0 * max(0.05, tick_size))
+        for rec in records.values():
+            if not rec:
+                continue
+            g_sl, g_tgt = cls._extract_gtt_sl_target(rec, is_long=is_long)
+            if g_sl is not None and eff_sl > 0 and abs(g_sl - eff_sl) > tol:
+                return f"GTT_SL_OUT_OF_SYNC:{g_sl:.2f}!={eff_sl:.2f}"
+            if eff_status == "PARTIAL" and g_tgt is not None and t2 > 0 and abs(g_tgt - t2) > tol:
+                return f"GTT_T2_OUT_OF_SYNC:{g_tgt:.2f}!={t2:.2f}"
+
+        return None
+
+    @staticmethod
+    def _rearm_trade_gtts(
+        lex: Any,
+        k: Any,
+        trade: Dict[str, Any],
+        tsym: str,
+        gids: List[str],
+        gtt_by_id: Dict[str, Dict[str, Any]],
+        eff_status: str,
+        eff_sl: float,
+        eff_qty: int,
+        last_px: float,
+    ) -> Tuple[List[str], Optional[str]]:
+        """Cancel stale/orphaned GTTs for tsym and place fresh aligned OCO GTTs when bracket is valid."""
+        to_cancel = list(dict.fromkeys(str(g) for g in gids if g))
+        for gid, g in gtt_by_id.items():
+            if (
+                str(g.get("status") or "").lower() == "active"
+                and str((g.get("condition") or {}).get("tradingsymbol") or "").upper() == tsym.upper()
+                and gid not in to_cancel
+            ):
+                to_cancel.append(gid)
+        if to_cancel:
+            lex._cancel_gtts(k, to_cancel, shadow_mode=False)
+
+        lot_size = int(trade.get("lot_size") or 1)
+        rem_lots = max(0, eff_qty // max(1, lot_size))
+        if rem_lots <= 0:
+            return [], None
+
+        side = str(trade.get("side", "LONG")).upper()
+        is_long = side in ("LONG", "BUY")
+        exit_tx = "SELL" if is_long else "BUY"
+        t1 = float(trade.get("t1") or 0.0)
+        t2 = float(trade.get("t2") or 0.0)
+        atr_est = resolve_trade_atr(trade)
+
+        def _brackets(tgt: float) -> bool:
+            if eff_sl <= 0 or tgt <= 0 or last_px <= 0:
+                return False
+            return (eff_sl < last_px < tgt) if is_long else (tgt < last_px < eff_sl)
+
+        if eff_status == "PARTIAL":
+            if not _brackets(t2):
+                log.critical(
+                    "[RECONCILE] Skipping runner GTT for #%d (%s): last_px=%.2f outside [sl=%.2f, t2=%.2f]",
+                    trade["id"], tsym, last_px, eff_sl, t2,
+                )
+                return [], "PRICE_OUTSIDE_RUNNER_GTT_BRACKET"
+            t1_arg, t2_arg, t1_l, t2_l = 0.0, t2, 0, rem_lots
+        else:
+            raw_t1_l = int(trade.get("t1_lots") or (rem_lots // 2))
+            t1_l = min(raw_t1_l, rem_lots) if _brackets(t1) else 0
+            t2_l = max(0, rem_lots - t1_l) if _brackets(t2) else 0
+            if t1_l == 0 and t2_l == 0:
+                log.critical(
+                    "[RECONCILE] Skipping OPEN GTT for #%d (%s): last_px=%.2f outside SL/target bracket (sl=%.2f, t1=%.2f, t2=%.2f)",
+                    trade["id"], tsym, last_px, eff_sl, t1, t2,
+                )
+                return [], "PRICE_OUTSIDE_GTT_BRACKET"
+            t1_arg, t2_arg = t1, t2
+
+        try:
+            new_gtts = lex._place_protection_gtts(
+                kite=k,
+                symbol=trade["symbol"],
+                tradingsymbol=tsym,
+                exit_tx_type=exit_tx,
+                sl=eff_sl,
+                t1=t1_arg,
+                t2=t2_arg,
+                t1_lots=t1_l,
+                t2_lots=t2_l,
+                lot_size=lot_size,
+                last_price=last_px,
+                atr_est=atr_est,
+                shadow_mode=False,
+            )
+            return new_gtts, None
+        except Exception as g_exc:
+            log.warning("[RECONCILE] Runner GTT update failed for #%d (%s): %s", trade["id"], tsym, g_exc)
+            return [], f"GTT_PLACE_FAILED:{g_exc}"
 
 
 def reconcile_startup() -> ReconcileReport:

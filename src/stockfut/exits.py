@@ -35,6 +35,40 @@ class ExitDecision:
     reason: str = ""
 
 
+def resolve_trade_atr(trade: Dict[str, Any]) -> float:
+    """Resolve stored ATR for an open trade (watchlist/snapshot fallback to SL distance)."""
+    if trade.get("atr"):
+        try:
+            v = float(trade["atr"])
+            if v > 0:
+                return v
+        except (TypeError, ValueError):
+            pass
+    snap_id = trade.get("snapshot_id")
+    if snap_id:
+        try:
+            from src.models.schema import get_read_conn
+            with get_read_conn() as conn:
+                sym = str(trade.get("symbol") or "").upper()
+                if sym:
+                    row = conn.execute(
+                        "SELECT atr FROM stockfut_watchlist WHERE snapshot_id = ? AND UPPER(symbol) = ? LIMIT 1",
+                        (snap_id, sym),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        "SELECT atr FROM stockfut_watchlist WHERE snapshot_id = ? LIMIT 1",
+                        (snap_id,),
+                    ).fetchone()
+                if row and row["atr"] and float(row["atr"]) > 0:
+                    return float(row["atr"])
+        except Exception:
+            pass
+    entry_px = float(trade.get("entry_price") or 0.0)
+    init_sl = float(trade.get("initial_sl") or trade.get("sl") or 0.0)
+    return abs(entry_px - init_sl) if (entry_px > 0 and init_sl > 0 and entry_px != init_sl) else 10.0
+
+
 def evaluate_future_exit(
     trade: Dict[str, Any],
     market: Dict[str, Any],
@@ -162,9 +196,14 @@ def evaluate_future_exit(
     if status == "OPEN" and t1_price > 0:
         t1_touched = (ltp >= t1_price or high >= t1_price) if is_long else (ltp <= t1_price or low <= t1_price)
         if t1_touched:
-            # Move runner stop to entry - 0.25 * atr (for long) or entry + 0.25 * atr (for short)
+            # Move runner stop to entry - 0.25 * atr (for long) or entry + 0.25 * atr (for short),
+            # never loosening an already tighter SL.
             noise_buffer = 0.25 * atr
-            runner_sl = round(entry_price - noise_buffer if is_long else entry_price + noise_buffer, 2)
+            raw_runner_sl = round(entry_price - noise_buffer if is_long else entry_price + noise_buffer, 2)
+            if current_sl > 0:
+                runner_sl = max(current_sl, raw_runner_sl) if is_long else min(current_sl, raw_runner_sl)
+            else:
+                runner_sl = raw_runner_sl
             return ExitDecision(
                 rule="T1_HIT",
                 action="PARTIAL_T1",

@@ -427,13 +427,33 @@ class LiveExecutor:
             return "PENDING", str(e)
 
     @staticmethod
-    def _resolve_triggered_gtt_price(kite: Any, gtt_ids: List[str], fallback: float) -> float:
-        """Inspect GTTs for a triggered & filled order average_price; else return fallback."""
-        if not kite or not gtt_ids or not hasattr(kite, "get_gtt"):
+    def _tighten_sl_monotonically(side: str, current_sl: float, candidate_sl: Optional[float]) -> float:
+        """Ensure runner SL updates never loosen an existing stop."""
+        if not candidate_sl or candidate_sl <= 0:
+            return current_sl
+        if current_sl <= 0:
+            return round(float(candidate_sl), 2)
+        is_long = str(side).upper() in ("LONG", "BUY")
+        tightened = max(current_sl, float(candidate_sl)) if is_long else min(current_sl, float(candidate_sl))
+        return round(tightened, 2)
+
+    @staticmethod
+    def _resolve_triggered_gtt_price(
+        kite: Any,
+        gtt_ids: List[str],
+        fallback: float,
+        gtt_cache: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> float:
+        """Inspect GTTs for triggered & filled order average_price (qty-weighted if >1); else fallback."""
+        if not kite or not gtt_ids or (not gtt_cache and not hasattr(kite, "get_gtt")):
             return round(fallback, 2)
+        total_val = 0.0
+        total_wt = 0.0
         for gid in gtt_ids:
             try:
-                g = kite.get_gtt(int(gid) if str(gid).isdigit() else gid)
+                g = gtt_cache.get(str(gid)) if gtt_cache else None
+                if g is None and hasattr(kite, "get_gtt"):
+                    g = kite.get_gtt(int(gid) if str(gid).isdigit() else gid)
                 if not isinstance(g, dict):
                     continue
                 if str(g.get("status", "")).lower() != "triggered":
@@ -445,9 +465,14 @@ class LiveExecutor:
                         if hist and isinstance(hist[-1], dict):
                             avg = hist[-1].get("average_price")
                             if isinstance(avg, (int, float)) and float(avg) > 0:
-                                return round(float(avg), 2)
+                                raw_qty = hist[-1].get("filled_quantity") or (o or {}).get("quantity") or 1
+                                wt = float(raw_qty) if isinstance(raw_qty, (int, float)) and float(raw_qty) > 0 else 1.0
+                                total_val += float(avg) * wt
+                                total_wt += wt
             except Exception:
                 continue
+        if total_wt > 0:
+            return round(total_val / total_wt, 2)
         return round(fallback, 2)
 
     def _cancel_gtts(self, kite: Any, gtt_ids: List[str], shadow_mode: bool) -> None:
@@ -776,23 +801,27 @@ class LiveExecutor:
                             else (entry_price - t1_px) * booked_qty
                         ) if booked_qty > 0 else 0.0
 
-                        new_sl = decision.new_sl or float(trade["sl"])
+                        new_sl = self._tighten_sl_monotonically(side, float(trade["sl"]), decision.new_sl)
                         rem_lots = max(0, abs_b_qty // lot_size)
-                        new_gtts = self._place_protection_gtts(
-                            kite=kite,
-                            symbol=symbol,
-                            tradingsymbol=trade["tradingsymbol"],
-                            exit_tx_type=exit_tx,
-                            sl=new_sl,
-                            t1=0.0,
-                            t2=float(trade["t2"]),
-                            t1_lots=0,
-                            t2_lots=rem_lots,
-                            lot_size=lot_size,
-                            last_price=ltp or entry_price,
-                            atr_est=initial_risk_per_share or 1.0,
-                            shadow_mode=False,
-                        ) if rem_lots > 0 else []
+                        try:
+                            new_gtts = self._place_protection_gtts(
+                                kite=kite,
+                                symbol=symbol,
+                                tradingsymbol=trade["tradingsymbol"],
+                                exit_tx_type=exit_tx,
+                                sl=new_sl,
+                                t1=0.0,
+                                t2=float(trade["t2"]),
+                                t1_lots=0,
+                                t2_lots=rem_lots,
+                                lot_size=lot_size,
+                                last_price=ltp or entry_price,
+                                atr_est=initial_risk_per_share or 1.0,
+                                shadow_mode=False,
+                            ) if rem_lots > 0 else []
+                        except Exception as g_exc:
+                            log.critical("[%s] Runner GTT placement failed after broker T1 partial for #%d: %s", symbol, trade_id, g_exc)
+                            new_gtts = []
                         total_gross = float(trade.get("gross_pnl", 0.0)) + t1_gross
                         total_tx = float(trade.get("tx_costs", 0.0)) + t1_tx
                         update_stockfut_trade(trade_id, {
@@ -903,7 +932,7 @@ class LiveExecutor:
                 )
                 return True
 
-            new_sl = decision.new_sl or float(trade["sl"])
+            new_sl = self._tighten_sl_monotonically(side, float(trade["sl"]), decision.new_sl)
             rem_lots = max(0, new_rem_qty // lot_size)
             try:
                 new_gtts = self._place_protection_gtts(

@@ -132,3 +132,27 @@ def test_short_mirrors_long():
     assert dec.lots == 2
     # new_sl on short = entry + 0.25 * atr = 1000 + 8 = 1008.0
     assert dec.new_sl == 1008.0
+
+
+def test_t1_hit_never_loosens_tighter_sl():
+    # Suppose REGIME_TURN already tightened SL to 1298.0 (above entry - 0.25*atr = 1292.0)
+    trade = {
+        "symbol": "RELIANCE",
+        "side": "LONG",
+        "lots": 3,
+        "lot_size": 250,
+        "t1_lots": 1,
+        "t2_lots": 2,
+        "remaining_qty": 750,
+        "entry_price": 1300.0,
+        "sl": 1298.0,
+        "t1": 1364.0,
+        "t2": 1400.0,
+        "atr": 32.0,
+        "status": "OPEN",
+    }
+    market = {"price": 1365.0, "high": 1368.0, "low": 1340.0, "open": 1345.0}
+    dec = evaluate_future_exit(trade, market)
+    assert dec is not None
+    assert dec.rule == "T1_HIT"
+    assert dec.new_sl == 1298.0
