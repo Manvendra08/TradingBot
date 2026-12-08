@@ -124,3 +124,57 @@ def test_live_executor_apply_exit_cancels_gtts_and_closes():
     assert closed["status"] == "CLOSED"
     assert closed["exit_price"] == 1185.0
     assert closed["exit_reason"] == "RECONCILE_FLAT_T2_HIT"
+
+
+def test_execute_candidate_entry_skips_paper_when_live_succeeds_and_falls_back_on_failure():
+    from src.stockfut.jobs import _execute_candidate_entry
+
+    row = _sample_row()
+    quote = {"price": 1125.0, "bid": 1124.8, "ask": 1125.2}
+    cfg = {"max_positions": 5, "max_positions_per_sector": 2, "margin_headroom_min_pct": 5.0}
+    sector_map = {"TATACONSUM": "FMCG"}
+    paper_exec = MagicMock()
+    live_exec = MagicMock()
+
+    # 1. Live succeeds -> Paper must NOT be called
+    live_exec.enter.return_value = 101
+    paper_exec.enter.return_value = 201
+    ctx_ok = {
+        "paper_open": [],
+        "live_risk_positions": [],
+        "open_paper_symbols": set(),
+        "open_live_symbols": set(),
+        "broker_sync_ok": True,
+        "free_margin_pct": 0.50,
+    }
+    with patch("src.stockfut.jobs.check_entry", return_value=(True, "")):
+        p_tid, l_tid, _, l_rsn = _execute_candidate_entry(
+            row=row, quote=quote, cfg=cfg, equity=10_000_000.0, sector_map=sector_map,
+            paper_on=True, live_on=True, paper_exec=paper_exec, live_exec=live_exec,
+            ctx=ctx_ok, window_tag="0930",
+        )
+    assert l_tid == 101
+    assert p_tid is None
+    assert l_rsn == ""
+    paper_exec.enter.assert_not_called()
+
+    # 2. Live fails -> Paper fallback executes
+    live_exec.enter.return_value = None
+    ctx_fail = {
+        "paper_open": [],
+        "live_risk_positions": [],
+        "open_paper_symbols": set(),
+        "open_live_symbols": set(),
+        "broker_sync_ok": True,
+        "free_margin_pct": 0.50,
+    }
+    with patch("src.stockfut.jobs.check_entry", return_value=(True, "")):
+        p_tid2, l_tid2, _, l_rsn2 = _execute_candidate_entry(
+            row=row, quote=quote, cfg=cfg, equity=10_000_000.0, sector_map=sector_map,
+            paper_on=True, live_on=True, paper_exec=paper_exec, live_exec=live_exec,
+            ctx=ctx_fail, window_tag="0930",
+        )
+    assert l_tid2 is None
+    assert p_tid2 == 201
+    assert l_rsn2 == "LIVE_ORDER_OR_GATE_BLOCKED"
+    paper_exec.enter.assert_called_once()

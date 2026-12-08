@@ -215,7 +215,7 @@ def _execute_candidate_entry(
     ctx: Dict[str, Any],
     window_tag: str,
 ) -> Tuple[Optional[int], Optional[int], str, str]:
-    """Evaluate per-mode risk checks and execute PAPER/LIVE entries independently."""
+    """Evaluate per-mode risk checks and execute LIVE first; trigger PAPER only if LIVE is off or fails."""
     sym_upper = row.symbol.upper()
     c_cand = {
         "symbol": row.symbol,
@@ -224,30 +224,6 @@ def _execute_candidate_entry(
         "lot_size": row.lot_size,
         "entry_price": float(quote["price"]),
     }
-
-    paper_tid: Optional[int] = None
-    paper_reason = ""
-    if paper_on:
-        if sym_upper in ctx["open_paper_symbols"]:
-            paper_reason = "ALREADY_OPEN"
-        else:
-            ok_p, rsn_p = check_entry(c_cand, ctx["paper_open"], equity=equity, cfg=cfg, sector_map=sector_map)
-            if ok_p:
-                paper_tid = paper_exec.enter(row, quote=quote, order_tag=f"SF_PAPER_{window_tag}_{row.symbol}")
-                if paper_tid:
-                    ctx["open_paper_symbols"].add(sym_upper)
-                    ctx["paper_open"].append({
-                        "symbol": row.symbol,
-                        "side": row.side,
-                        "lots": row.lots,
-                        "lot_size": row.lot_size,
-                        "remaining_qty": row.lots * row.lot_size,
-                        "entry_price": float(quote["price"]),
-                    })
-                else:
-                    paper_reason = "PAPER_ENTRY_FAILED"
-            else:
-                paper_reason = rsn_p
 
     live_tid: Optional[int] = None
     live_reason = ""
@@ -291,6 +267,30 @@ def _execute_candidate_entry(
                 payload={"window": window_tag, "reason": live_reason},
                 snapshot_id=row.snapshot_id,
             )
+
+    paper_tid: Optional[int] = None
+    paper_reason = ""
+    if paper_on and not live_tid:
+        if sym_upper in ctx["open_paper_symbols"]:
+            paper_reason = "ALREADY_OPEN"
+        else:
+            ok_p, rsn_p = check_entry(c_cand, ctx["paper_open"], equity=equity, cfg=cfg, sector_map=sector_map)
+            if ok_p:
+                paper_tid = paper_exec.enter(row, quote=quote, order_tag=f"SF_PAPER_{window_tag}_{row.symbol}")
+                if paper_tid:
+                    ctx["open_paper_symbols"].add(sym_upper)
+                    ctx["paper_open"].append({
+                        "symbol": row.symbol,
+                        "side": row.side,
+                        "lots": row.lots,
+                        "lot_size": row.lot_size,
+                        "remaining_qty": row.lots * row.lot_size,
+                        "entry_price": float(quote["price"]),
+                    })
+                else:
+                    paper_reason = "PAPER_ENTRY_FAILED"
+            else:
+                paper_reason = rsn_p
 
     return paper_tid, live_tid, paper_reason, live_reason
 
