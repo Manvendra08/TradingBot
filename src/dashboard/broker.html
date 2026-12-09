@@ -3855,7 +3855,9 @@
                 let cardsHtml = "";
                 const mlSymbols = window._brokerMultilegSymbols;
                 const cardBases = Object.keys(groups).filter(
-                    (base) => !mlSymbols || mlSymbols.has(base)
+                    (base) =>
+                        groups[base].positions.length >= 2 ||
+                        (mlSymbols && mlSymbols.has(base))
                 );
                 if (cardBases.length === 0) {
                     container.innerHTML = `<div style="color:var(--text-dim); font-size:13px; grid-column: 1/-1; text-align:center; padding:16px;">💡 No multileg positions to aggregate</div>`;
