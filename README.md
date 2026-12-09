@@ -30,6 +30,7 @@ Autonomous options trading system, real-time option-chain monitor, signal engine
   - Token expiry alerts in [live_trading.py](file:///c:/Users/manve/VibeProjects/NSEBOT/src/engine/live_trading.py) and fast exit checks bypass execution on weekends (`now_ist.weekday() >= 5`) and when markets are closed. Paper trades (`trade_mode = 'PAPER'`) and shadow positions are strictly decoupled from live broker alert counts.
   - Nightly Telegram database backup at 23:56 PM IST is restricted to Monday–Friday (`is_weekday = now_ist.weekday() < 5`) with a defensive function bypass in [gdrive_backup.py](file:///c:/Users/manve/VibeProjects/NSEBOT/src/utils/gdrive_backup.py) on Saturdays and Sundays.
 - **Fail-Closed Broker Authorization Gate:** All live Kite executions (entry, exit, adjustment, reconciliation) are strictly gated through [broker_gate.py](file:///c:/Users/manve/VibeProjects/NSEBOT/src/engine/broker_gate.py) (`authorize_broker_execution`), verifying shadow mode, broker disabled switches, pause flags, enabled symbol lists, and market hours. Paper trading remains fully operational even when broker mode is disabled.
+- **Pre-Flight Kite Basket Margin Check:** Before placing the first leg of any multi-leg live trade, [multileg_live_trading.py](file:///c:/Users/manve/VibeProjects/NSEBOT/src/engine/multileg_live_trading.py) resolves instruments and calls `kite.basket_order_margins()` with `consider_positions=True` to verify sufficient free margin; aborts with `BLOCKED_MARGIN` if required margin exceeds available.
 - **Fail-Closed Runtime Configuration:** Persisted in `data/runtime_config.json` via [runtime_config.py](file:///c:/Users/manve/VibeProjects/NSEBOT/config/runtime_config.py) with atomic file writes and fail-closed fallback defaults (`get_fail_closed_defaults`).
 - **Immutable Scan Snapshots:** Context frozen at scan time in [scan_snapshot.py](file:///c:/Users/manve/VibeProjects/NSEBOT/src/models/scan_snapshot.py) with SHA-256 data hashing and `MappingProxyType` immutability. Provenance tracked via `snapshot_id` across `paper_trades`, `live_trades`, and `multi_leg_trades`.
 - **Sequential Leg Execution & Atomic Rollback:** Multi-leg live orders verify fills sequentially via `confirm_order_fill()`. Upon partial rejection or broker failure, `_rollback_placed_legs()` instantly flattens all open positions.
@@ -184,7 +185,7 @@ sudo journalctl -u nsebot-dashboard.service -f
 ## Scan Frequencies
 
 Active scan intervals can be configured via the dashboard Cockpit or `runtime_config.json`:
-`5m`, `10m`, `15m` (default), `30m`, `1H`, `3H`, `1D`.
+`5m`, `15m`, `30m`, `1H`, `3H`, `1D`.
 
 ---
 

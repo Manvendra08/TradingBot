@@ -131,6 +131,7 @@ alerts/digest.py + alerts/heavyweight_digest.py -> telegram_dispatcher.py
 - **Atomic Multi-Leg Execution (`src/engine/multileg_live_trading.py`):**
   - Places live legs sequentially, confirming order fills via `confirm_order_fill()`.
   - If any leg fails or rejects, `_rollback_placed_legs()` immediately flattens open legs with opposite market orders.
+  - **Pre-flight Kite Basket Margin Check:** Before placing Leg 1, resolves instruments and calls `kite.basket_order_margins()` with `consider_positions=True` to verify sufficient free margin; aborts with `BLOCKED_MARGIN` if required margin exceeds available.
 - **Unified Trade Plan (`src/engine/trade_plan.py`):**
   - Single source of truth for ATR-based SL/Target calculations across both paper and live trading. Never duplicate SL/Target logic in individual strategies.
 
@@ -155,6 +156,9 @@ alerts/digest.py + alerts/heavyweight_digest.py -> telegram_dispatcher.py
 ### 9. Weekend & Market Session Guardrails
 - **Kite Token Expiry Alerts (`src/engine/live_trading.py`):** Token expiry alerts (`check_token_expiry_with_open_positions()`) and 15-minute exit checks (`check_all_live_exits_every_2_min()`) bypass execution on weekends (`now_ist.weekday() >= 5`) and when markets for held symbols are closed. Paper trades (`trade_mode = 'PAPER'`) and shadow positions are strictly decoupled from live broker alert counts.
 - **Nightly Telegram Database Backup (`src/scheduler/job_runner.py` & `src/utils/gdrive_backup.py`):** Daily 23:56 PM IST database backup is strictly guarded to Monday–Friday (`is_weekday = now_ist.weekday() < 5`). Defensive guard inside `backup_db_to_telegram()` automatically skips on Saturday and Sunday unless explicitly forced.
+
+### 10. Broker Console — Underlying Exposure & Greeks
+- **Multileg-Aware Aggregation (`src/dashboard/broker.html`):** Cards now render for any underlying with ≥2 open legs (from `/api/live_trades`) **or** present in `window._brokerMultilegSymbols` (from `/api/multi_leg_trades` with `trade_mode != PAPER`). Single-leg stock futures and single-leg commodity positions are excluded.
 
 ---
 
