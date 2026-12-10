@@ -1099,17 +1099,44 @@ def get_topbar_cmps():
 def get_oi(symbol: str):
     symbols = _matching_symbols(symbol)
     placeholders, params = _in_clause(symbols)
+    snapshots = _q(
+        f"""
+        SELECT DISTINCT fetched_at
+        FROM option_chain_snapshots
+        WHERE symbol IN ({placeholders})
+        ORDER BY fetched_at DESC
+        LIMIT 2
+        """,
+        tuple(params),
+    )
+    if not snapshots:
+        return []
+    latest_ts = snapshots[0]["fetched_at"]
     rows = _q(
         f"""
         SELECT strike, option_type, oi, oi_change, ltp, iv
         FROM option_chain_snapshots
-        WHERE symbol IN ({placeholders}) AND fetched_at=(
-            SELECT MAX(fetched_at) FROM option_chain_snapshots WHERE symbol IN ({placeholders})
-        )
+        WHERE symbol IN ({placeholders}) AND fetched_at=?
         ORDER BY strike
         """,
-        (*params, *params),
+        (*params, latest_ts),
     )
+    # Kite/Shoonya/MCX snapshots often store raw oi_change=0; compute vs previous snapshot
+    if rows and all((r.get("oi_change") or 0) == 0 for r in rows) and len(snapshots) > 1:
+        prev_ts = snapshots[1]["fetched_at"]
+        prev_rows = _q(
+            f"""
+            SELECT strike, option_type, oi
+            FROM option_chain_snapshots
+            WHERE symbol IN ({placeholders}) AND fetched_at=?
+            """,
+            (*params, prev_ts),
+        )
+        prev_oi_map = {(r["strike"], r["option_type"]): (r.get("oi") or 0) for r in prev_rows}
+        for r in rows:
+            prev_val = prev_oi_map.get((r["strike"], r["option_type"]))
+            if prev_val is not None:
+                r["oi_change"] = (r.get("oi") or 0) - prev_val
     return rows
 
 
