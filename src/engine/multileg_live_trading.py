@@ -2179,6 +2179,75 @@ def _attempt_new_live_entry(
     sorted_legs = sorted(legs, key=lambda l: 0 if str(l.get("side") or "").upper() == "BUY" else 1)
     cur_dte = _dte_from_expiry(expiry) if expiry else int((scan_context or {}).get("dte") or 99)
 
+    # Pre-flight instrument resolution + Kite basket margin check BEFORE placing Leg 1
+    # Prevents buying hedge legs only to get rejected on short legs due to insufficient margin.
+    resolved_map: dict[int, dict] = {}
+    for i, leg in enumerate(sorted_legs):
+        strike = float(leg.get("strike") or 0.0)
+        option_type = leg.get("option_type", "")
+        resolved = resolve_instrument(
+            symbol=symbol, expiry=expiry, strike=strike, option_type=option_type
+        )
+        if not resolved or not resolved.get("tradingsymbol"):
+            log.error(
+                "[multileg-live] %s: pre-flight instrument resolution failed for leg %d — %s %s",
+                symbol,
+                i + 1,
+                strike,
+                option_type,
+            )
+            return {
+                "action": "ENTRY_FAILED",
+                "reason": f"Pre-flight instrument resolution failed for leg {i + 1} ({strike} {option_type})",
+            }
+        resolved_map[i] = resolved
+
+    if not shadow_mode and kite and hasattr(kite, "margins") and hasattr(kite, "basket_order_margins"):
+        try:
+            seg = "commodity" if exchange == "MCX" else "equity"
+            m_info = kite.margins(seg) or {}
+            net_avail = float(m_info.get("net") or 0.0)
+            margin_orders = [
+                {
+                    "exchange": exchange,
+                    "tradingsymbol": resolved_map[i]["tradingsymbol"],
+                    "transaction_type": str(leg.get("side") or "SELL").upper(),
+                    "variety": getattr(kite, "VARIETY_REGULAR", "regular"),
+                    "product": getattr(kite, "PRODUCT_NRML", "NRML"),
+                    "order_type": getattr(kite, "ORDER_TYPE_LIMIT", "LIMIT"),
+                    "quantity": int(leg.get("lots") or 1) * lot_size,
+                    "price": float(leg.get("premium") or 0.0),
+                    "trigger_price": 0,
+                }
+                for i, leg in enumerate(sorted_legs)
+            ]
+            bm = kite.basket_order_margins(margin_orders, consider_positions=True) or {}
+            req_margin = float(
+                ((bm.get("initial") or {}).get("total"))
+                or ((bm.get("final") or {}).get("total"))
+                or 0.0
+            )
+            if net_avail > 0 and req_margin > net_avail:
+                shortfall = req_margin - net_avail
+                log.warning(
+                    "[multileg-live] %s: pre-flight Kite margin insufficient — required ₹%.2f > available ₹%.2f (shortfall ₹%.2f); aborting before Leg 1",
+                    symbol,
+                    req_margin,
+                    net_avail,
+                    shortfall,
+                )
+                _alert(
+                    f"margin-blocked:{symbol}",
+                    f"⚠️ **[MULTILEG LIVE]** `{symbol}` {strategy_type} blocked before Leg 1: "
+                    f"Kite margin shortfall ₹{shortfall:,.0f} (required ₹{req_margin:,.0f}, available ₹{net_avail:,.0f}).",
+                )
+                return {
+                    "action": "BLOCKED_MARGIN",
+                    "reason": f"Insufficient Kite margin for basket (required ₹{req_margin:,.0f}, available ₹{net_avail:,.0f})",
+                }
+        except Exception as m_err:
+            log.debug("[multileg-live] %s: pre-flight Kite basket margin check skipped: %s", symbol, m_err)
+
     for i, leg in enumerate(sorted_legs):
         strike = float(leg.get("strike") or 0.0)
         option_type = leg.get("option_type", "")
@@ -2189,19 +2258,7 @@ def _attempt_new_live_entry(
         is_buy_hedge = (str(side).upper() == "BUY")
 
         try:
-            resolved = resolve_instrument(
-                symbol=symbol, expiry=expiry, strike=strike, option_type=option_type
-            )
-            if not resolved or not resolved.get("tradingsymbol"):
-                log.error(
-                    "[multileg-live] %s: could not resolve instrument for leg %d — %s %s",
-                    symbol,
-                    i + 1,
-                    strike,
-                    option_type,
-                )
-                failed = True
-                break
+            resolved = resolved_map[i]
 
             order_id = place_kite_order(
                 kite,
