@@ -543,49 +543,10 @@ class ShoonyaFetcher(BaseFetcher):
             emsg = str(res.get("emsg") or "")
             if "INVALID_IP" in emsg:
                 log.warning(
-                    "[shoonya] GenAcsTok failed with INVALID_IP: %s. Portal IP binding is out of sync.",
+                    "[shoonya] GenAcsTok failed with INVALID_IP: %s. Headless portal IP auto-update is disabled.",
                     res,
                 )
-                try:
-                    from src.fetchers.shoonya_ip_updater import update_shoonya_portal_ip
-                    from src.fetchers.shoonya_ip_guard import reset_shoonya_ip_skip
-
-                    # Cooldown check: if portal IP update was attempted within the last 15 minutes,
-                    # avoid spamming trade.shoonya.com which terminates user app sessions.
-                    now_ts = time.time()
-                    last_attempt = getattr(self, "_last_portal_update_attempt", 0.0)
-                    if now_ts - last_attempt < 900.0:
-                        log.warning(
-                            "[shoonya] Portal IP update in cooldown (attempted %.0fs ago, cooldown 900s). "
-                            "Skipping reactive update to protect user active sessions.",
-                            now_ts - last_attempt,
-                        )
-                        return None
-
-                    self._last_portal_update_attempt = now_ts
-                    log.info("[shoonya] Triggering reactive headless portal IP update...")
-                    upd_ok, upd_msg = update_shoonya_portal_ip(headless=True)
-                    if upd_ok:
-                        log.info("[shoonya] Reactive portal IP update succeeded: %s", upd_msg)
-                        self._just_updated_ip = True
-                        reset_shoonya_ip_skip()
-                        # Retry GenAcsTok once with current payload in case auth_code is still accepted
-                        retry_res = _post_jdata(_TOKEN_URL, payload)
-                        if retry_res and retry_res.get("stat") == "Ok":
-                            res = retry_res
-                            self._just_updated_ip = False
-                        else:
-                            log.info(
-                                "[shoonya] Auth code expired after portal update; requesting fresh login flow: %s",
-                                retry_res,
-                            )
-                            return None
-                    else:
-                        log.error("[shoonya] Reactive portal IP update failed: %s", upd_msg)
-                        return None
-                except Exception as exc:
-                    log.exception("[shoonya] Error during reactive portal IP update: %s", exc)
-                    return None
+                return None
             else:
                 log.error("[shoonya] GenAcsTok failed: %s", res)
                 return None
@@ -614,6 +575,13 @@ class ShoonyaFetcher(BaseFetcher):
         return token
 
     def login(self) -> bool:
+        today_str = datetime.now(_IST).strftime("%Y-%m-%d")
+        if getattr(self, "_session_invalidated_date", None) == today_str:
+            log.info(
+                "[shoonya] Skipping login() for %s: session was invalidated externally today.",
+                today_str,
+            )
+            return False
         # ISP IP-change guard: Shoonya rejects GenAcsTok with INVALID_IP when
         # the source IP rotated (common with a dynamic ISP IP). If today's
         # once-per-day check flagged a change, skip the ~60s Playwright OAuth —
@@ -817,42 +785,14 @@ class ShoonyaFetcher(BaseFetcher):
                     is_expired = False
 
             if is_expired:
+                today_str = datetime.now(_IST).strftime("%Y-%m-%d")
+                self._session_invalidated_date = today_str
                 log.warning(
-                    "[shoonya] Token still expired. Clearing and performing login..."
+                    "[shoonya] Session expired (likely external login); clearing token and skipping auto re-login for %s to preserve user session.",
+                    today_str,
                 )
                 self._clear_cached_token()
-                if retry_on_expiry:
-                    log.info(
-                        "[shoonya] Calling login() for re-authentication..."
-                    )
-                    if self.login():
-                        log.info("[shoonya] Login successful, retrying API call...")
-                        # ═════════════════════════════════════════════════════════════════════════════
-                        # FIX: Extract rotated token from retry response too.
-                        # Without this, the new token from the retry call would be
-                        # consumed but not saved, making the very next call fail
-                        # with "Session Expired".
-                        # ════════════════════════════════════════════════════════════════════════════
-                        res = _post_jdata(
-                            f"{_API_BASE}/{endpoint}", payload, self.access_token
-                        )
-                        self._increment_and_save_call_count()
-                        if res and isinstance(res, dict) and res.get("stat") == "Ok":
-                            fresh_token = res.get("susertoken") or res.get("access_token")
-                        if fresh_token and fresh_token != self.access_token:
-                            self.access_token = fresh_token
-                            self._token_created_at = time.time()
-                            self._save_token()
-                        return res
-                    is_expired = res.get(
-                        "stat"
-                    ) == "Not_Ok" and "Session Expired" in res.get("emsg", "")
-
-            if is_expired:
-                log.warning(
-                    "[shoonya] Token still expired. Clearing and performing login..."
-                )
-                self._clear_cached_token()
+                return None
                 if retry_on_expiry:
                     log.info(
                         "[shoonya] Retrying API call to %s after re-authentication...",

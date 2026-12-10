@@ -183,41 +183,13 @@ def run_daily_ip_check(known_new_ip: str | None = None, force_rerun: bool = Fals
         # IP rotated — attempt headless Shoonya portal update before giving up
         old_ip = baseline
         log.warning(
-            "[shoonya-ip] public IP changed %s → %s — attempting automated headless portal update",
+            "[shoonya-ip] public IP changed %s → %s — headless portal IP auto-update is disabled; skipping Shoonya today",
             old_ip,
             current_ip,
         )
-
-        update_ok = False
-        update_msg = ""
-        try:
-            from src.fetchers.shoonya_ip_updater import update_shoonya_portal_ip
-
-            update_ok, update_msg = update_shoonya_portal_ip(new_ip=current_ip, headless=True)
-        except Exception as upd_exc:
-            update_msg = str(upd_exc)
-            log.exception("[shoonya-ip] error executing shoonya_ip_updater: %s", upd_exc)
-
-        if update_ok:
-            # Successfully updated Shoonya portal binding
-            state.update(baseline_ip=current_ip, checked_date=today, skip_date=None)
-            _save_state(state)
-            log.info(
-                "[shoonya-ip] Shoonya portal IP updated successfully to %s. Resuming fetches.",
-                current_ip,
-            )
-            _send_alert(old_ip, current_ip, success=True)
-            return {"skip": False, "old_ip": old_ip, "new_ip": current_ip, "reason": "ip_auto_updated"}
-
-        # Auto-update failed — alert once and skip Shoonya for today
         state.update(baseline_ip=current_ip, checked_date=today, skip_date=today)
         _save_state(state)
-        log.warning(
-            "[shoonya-ip] Shoonya portal IP auto-update failed (%s) — skipping Shoonya today",
-            update_msg,
-        )
-        _send_alert(old_ip, current_ip, success=False, err_msg=update_msg)
-        return {"skip": True, "old_ip": old_ip, "new_ip": current_ip, "reason": f"ip_auto_update_failed: {update_msg}"}
+        return {"skip": True, "old_ip": old_ip, "new_ip": current_ip, "reason": "ip_changed_headless_update_disabled"}
 
 
 def shoonya_should_skip() -> bool:
