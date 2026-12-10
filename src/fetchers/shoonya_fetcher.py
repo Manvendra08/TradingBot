@@ -575,7 +575,7 @@ class ShoonyaFetcher(BaseFetcher):
         return token
 
     def login(self) -> bool:
-        today_str = datetime.now(_IST).strftime("%Y-%m-%d")
+        today_str = datetime.now(IST).strftime("%Y-%m-%d")
         if getattr(self, "_session_invalidated_date", None) == today_str:
             log.info(
                 "[shoonya] Skipping login() for %s: session was invalidated externally today.",
@@ -785,7 +785,7 @@ class ShoonyaFetcher(BaseFetcher):
                     is_expired = False
 
             if is_expired:
-                today_str = datetime.now(_IST).strftime("%Y-%m-%d")
+                today_str = datetime.now(IST).strftime("%Y-%m-%d")
                 self._session_invalidated_date = today_str
                 log.warning(
                     "[shoonya] Session expired (likely external login); clearing token and skipping auto re-login for %s to preserve user session.",
