@@ -109,3 +109,45 @@ def test_fetch_error_excludes_everything_and_logs(monkeypatch):
     res = builder.build_universe(asof=date(2026, 11, 10), capital=10000000.0)
     assert len(res) == 1
     assert res[0].symbol == "INFY"
+
+
+def test_spread_gate_skipped_after_hours_and_drop_reasons_recorded():
+    mock_client = MagicMock()
+    mock_client.list_stock_futures.return_value = [
+        {"symbol": "INFY", "tradingsymbol": "INFY26NOVFUT", "expiry": "2026-11-26", "lot_size": 400},
+    ]
+    quotes = {
+        "INFY26NOVFUT": {"price": 1500.0, "oi": 1000000, "bid": 1495.0, "ask": 1505.0}  # ~0.67% wide spread
+    }
+    builder = UniverseBuilder(kite_client=mock_client)
+
+    # During market hours (check_spread=True): wide spread drops INFY and records reason
+    drops_live: dict[str, str] = {}
+    res_live = builder.build_universe(
+        asof=date(2026, 11, 10),
+        capital=10000000.0,
+        ban_list=set(),
+        mwpl_dict={},
+        events_dict={},
+        futures_quotes_map=quotes,
+        check_spread=True,
+        drop_reasons=drops_live,
+    )
+    assert res_live == []
+    assert drops_live["INFY"].startswith("WIDE_SPREAD(")
+
+    # After hours (check_spread=False, e.g. 19:30 EOD): stale bid/ask spread does not drop INFY
+    drops_eod: dict[str, str] = {}
+    res_eod = builder.build_universe(
+        asof=date(2026, 11, 10),
+        capital=10000000.0,
+        ban_list=set(),
+        mwpl_dict={},
+        events_dict={},
+        futures_quotes_map=quotes,
+        check_spread=False,
+        drop_reasons=drops_eod,
+    )
+    assert len(res_eod) == 1
+    assert res_eod[0].symbol == "INFY"
+    assert "INFY" not in drops_eod

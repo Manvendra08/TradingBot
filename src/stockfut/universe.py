@@ -70,6 +70,8 @@ class UniverseBuilder:
         events_dict: Optional[Dict[str, List[str]]] = None,
         atr_map: Optional[Dict[str, float]] = None,
         futures_quotes_map: Optional[Dict[str, Dict[str, Any]]] = None,
+        check_spread: bool = True,
+        drop_reasons: Optional[Dict[str, str]] = None,
     ) -> List[Contract]:
         """
         Build the list of eligible stock futures contracts for the trade date.
@@ -124,17 +126,23 @@ class UniverseBuilder:
             # Gate A: Ban List
             if sym_upper in ban_list:
                 log.debug("[%s] Excluded: IN_BAN_LIST", sym_upper)
+                if drop_reasons is not None:
+                    drop_reasons[sym_upper] = "IN_BAN_LIST"
                 continue
 
             # Gate B: MWPL > 80%
             mwpl = mwpl_dict.get(sym_upper, 0.0)
             if mwpl > mwpl_max:
                 log.debug("[%s] Excluded: MWPL_BREACH (%.1f%% > %.1f%%)", sym_upper, mwpl, mwpl_max)
+                if drop_reasons is not None:
+                    drop_reasons[sym_upper] = f"MWPL_BREACH({mwpl:.1f}%)"
                 continue
 
             # Gate C: Corporate action / Results / Split within blackout sessions
             if sym_upper in events_dict and events_dict[sym_upper]:
                 log.debug("[%s] Excluded: EVENT_BLACKOUT (%s)", sym_upper, events_dict[sym_upper])
+                if drop_reasons is not None:
+                    drop_reasons[sym_upper] = "EVENT_BLACKOUT"
                 continue
 
             # Sort unexpired contracts by expiry
@@ -149,6 +157,8 @@ class UniverseBuilder:
 
             if not active_contracts:
                 log.debug("[%s] Excluded: NO_UNEXPIRED_CONTRACT", sym_upper)
+                if drop_reasons is not None:
+                    drop_reasons[sym_upper] = "NO_UNEXPIRED_CONTRACT"
                 continue
 
             active_contracts.sort(key=lambda x: x[0])
@@ -174,6 +184,8 @@ class UniverseBuilder:
 
             if not chosen_contract:
                 log.debug("[%s] Excluded: NO_ELIGIBLE_EXPIRY", sym_upper)
+                if drop_reasons is not None:
+                    drop_reasons[sym_upper] = "NO_ELIGIBLE_EXPIRY"
                 continue
 
             # Gate D: Sizing Check (2 lots at 2.0x ATR must not exceed hard cap)
@@ -188,9 +200,11 @@ class UniverseBuilder:
                             "[%s] Excluded: UNSIZABLE_2_LOTS (Risk: ₹%.0f > Hard Cap: ₹%.0f)",
                             sym_upper, risk_2_lots, hard_risk_cap,
                         )
+                        if drop_reasons is not None:
+                            drop_reasons[sym_upper] = "UNSIZABLE_2_LOTS"
                         continue
 
-            # Gate E: Liquidity Checks (OI value >= 50 Cr, spread <= 0.05%)
+            # Gate E: Liquidity Checks (OI value >= 50 Cr, spread <= max_spread_pct during market hours)
             if futures_quotes_map and chosen_contract["tradingsymbol"] in futures_quotes_map:
                 q = futures_quotes_map[chosen_contract["tradingsymbol"]]
                 ltp = float(q.get("price") or 0.0)
@@ -202,12 +216,16 @@ class UniverseBuilder:
                     oi_value_cr = (oi * ltp) / 10000000.0  # 1 Cr = 10^7
                     if oi_value_cr < min_oi_value_cr:
                         log.debug("[%s] Excluded: LOW_OI_VALUE (₹%.1f Cr < ₹%.1f Cr)", sym_upper, oi_value_cr, min_oi_value_cr)
+                        if drop_reasons is not None:
+                            drop_reasons[sym_upper] = f"LOW_OI_VALUE({oi_value_cr:.1f}Cr)"
                         continue
 
-                    if bid > 0 and ask >= bid:
+                    if check_spread and bid > 0 and ask >= bid:
                         spread_pct = ((ask - bid) / ltp) * 100.0
                         if spread_pct > max_spread_pct:
                             log.debug("[%s] Excluded: WIDE_SPREAD (%.3f%% > %.3f%%)", sym_upper, spread_pct, max_spread_pct)
+                            if drop_reasons is not None:
+                                drop_reasons[sym_upper] = f"WIDE_SPREAD({spread_pct:.3f}%)"
                             continue
 
             universe.append(

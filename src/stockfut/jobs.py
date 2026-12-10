@@ -777,7 +777,11 @@ def _run_midday_retry_locked() -> None:
         log.warning("[STOCKFUT 12:20] Midday retry alert failed: %s", e)
 
 
-def _run_eod_scan_pipeline(persist: bool = True, asof_time: str = "19:30:00") -> Tuple[List[WatchRow], str, str]:
+def _run_eod_scan_pipeline(
+    persist: bool = True,
+    asof_time: str = "19:30:00",
+    drop_reasons: Optional[Dict[str, str]] = None,
+) -> Tuple[List[WatchRow], str, str]:
     """Shared universe scan pipeline used by both 15:10 provisional logger and 19:30 EOD scan."""
     cfg = load_stockfut_config()
     client = get_kite_data_client()
@@ -803,6 +807,8 @@ def _run_eod_scan_pipeline(persist: bool = True, asof_time: str = "19:30:00") ->
         asof=asof,
         capital=equity,
         futures_quotes_map=futures_quotes_map or None,
+        check_spread=(asof_time < "15:30:00"),
+        drop_reasons=drop_reasons,
     )
     if not universe:
         return [], "NEUTRAL", asof_str
@@ -889,6 +895,7 @@ def _run_eod_scan_pipeline(persist: bool = True, asof_time: str = "19:30:00") ->
         daily_candles_map=candles_map,
         exclude_symbols=open_symbols,
         persist=persist,
+        drop_reasons=drop_reasons,
     )
     return top_watchlist, regime, asof_str
 
@@ -932,7 +939,10 @@ def job_stockfut_eod_scan() -> None:
         return
     log.info("[STOCKFUT 19:30] Running EOD Stock Futures Scan...")
     try:
-        top_watchlist, regime, asof_str = _run_eod_scan_pipeline(persist=True, asof_time="19:30:00")
+        eod_drops: Dict[str, str] = {}
+        top_watchlist, regime, asof_str = _run_eod_scan_pipeline(
+            persist=True, asof_time="19:30:00", drop_reasons=eod_drops
+        )
         log.info(
             "[STOCKFUT 19:30] Scan complete: %d ARMED setups armed for tomorrow (regime=%s)",
             len(top_watchlist), regime,
@@ -947,6 +957,7 @@ def job_stockfut_eod_scan() -> None:
                 eod_map = {w.symbol: w.side for w in top_watchlist}
                 confirmed = sorted(s for s, sd in prov_map.items() if eod_map.get(s) == sd)
                 invalidated = sorted(s for s in prov_map if s not in confirmed)
+                invalidated_reasons = {s: eod_drops.get(s.upper(), "UNKNOWN") for s in invalidated}
                 new_at_eod = sorted(s for s in eod_map if s not in prov_map)
                 fail_pct = round((len(invalidated) / len(prov_map)) * 100.0, 1) if prov_map else 0.0
                 log_stockfut_decision(
@@ -962,12 +973,14 @@ def job_stockfut_eod_scan() -> None:
                         "invalidated_pct": fail_pct,
                         "confirmed_symbols": confirmed,
                         "invalidated_symbols": invalidated,
+                        "invalidated_reasons": invalidated_reasons,
                         "new_at_eod_symbols": new_at_eod,
                     },
                 )
                 log.info(
-                    "[STOCKFUT 19:30] Provisional 15:10 vs 19:30 diff: %d/%d confirmed, %d invalidated (%.1f%%)",
+                    "[STOCKFUT 19:30] Provisional 15:10 vs 19:30 diff: %d/%d confirmed, %d invalidated (%.1f%%) %s",
                     len(confirmed), len(prov_map), len(invalidated), fail_pct,
+                    invalidated_reasons if invalidated_reasons else "",
                 )
         except Exception as e:
             log.debug("[STOCKFUT 19:30] Provisional diff logging error: %s", e)

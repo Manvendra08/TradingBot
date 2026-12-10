@@ -408,6 +408,7 @@ def build_watchlist(
     live_basis_map: Optional[Dict[str, float]] = None,
     exclude_symbols: Optional[Set[str]] = None,
     persist: bool = True,
+    drop_reasons: Optional[Dict[str, str]] = None,
 ) -> List[WatchRow]:
     """
     Build the EOD ARMED watchlist (max 20 names, sorted by score descending).
@@ -426,14 +427,21 @@ def build_watchlist(
 
     for contract in universe:
         sym = contract.symbol
-        if sym.upper() in excluded:
+        sym_u = sym.upper()
+        if sym_u in excluded:
+            if drop_reasons is not None:
+                drop_reasons[sym_u] = "EXCLUDED_OPEN_TRADE"
             continue
         feat = features_map.get(sym)
         if not feat:
+            if drop_reasons is not None:
+                drop_reasons[sym_u] = "MISSING_FEATURES"
             continue
 
         raw_zones = zones_map.get(sym, [])
         if not raw_zones:
+            if drop_reasons is not None:
+                drop_reasons[sym_u] = "MISSING_ZONES"
             continue
 
         # Shift zones by basis to match futures contract
@@ -444,17 +452,23 @@ def build_watchlist(
         b_score = stock_bias(feat)
         b_label = bias_label(b_score)
         if b_label == "NEUTRAL":
+            if drop_reasons is not None:
+                drop_reasons[sym_u] = f"BIAS_NEUTRAL({b_score})"
             continue
 
         # 2. Permission and minimum score
         perm = matrix_permission(b_label, regime, cfg=config)
         if not perm:
+            if drop_reasons is not None:
+                drop_reasons[sym_u] = f"MATRIX_DENIED({b_label}x{regime})"
             continue
         side, min_score = perm
 
         # 3. Composite score
         score = calculate_setup_score(feat, b_label, regime)
         if score < min_score:
+            if drop_reasons is not None:
+                drop_reasons[sym_u] = f"SCORE_BELOW_MIN({score}<{min_score})"
             continue
 
         # 4. Daily reversal check
@@ -464,6 +478,8 @@ def build_watchlist(
 
         rev_kind = is_daily_reversal(side=side, daily=daily_bars, zones=fut_zones, atr=atr, oi_flow_20d=oi_20d)
         if not rev_kind:
+            if drop_reasons is not None:
+                drop_reasons[sym_u] = "NO_DAILY_REVERSAL"
             continue
 
         # 5. SL and Target geometry
@@ -479,6 +495,8 @@ def build_watchlist(
             opposing_zone_atr_buffer=opp_buf,
         )
         if not plan:
+            if drop_reasons is not None:
+                drop_reasons[sym_u] = "GEOMETRY_FAILED"
             log_stockfut_decision(
                 kind="SKIP",
                 symbol=sym,
@@ -500,6 +518,8 @@ def build_watchlist(
             max_risk_mult=max_risk_mult,
         )
         if skip_reason:
+            if drop_reasons is not None:
+                drop_reasons[sym_u] = skip_reason
             log_stockfut_decision(
                 kind="SKIP",
                 symbol=sym,
@@ -508,6 +528,8 @@ def build_watchlist(
             continue
         
         if lots > risk_safe_lots:
+            if drop_reasons is not None:
+                drop_reasons[sym_u] = "FIXED_LOTS_EXCEED_RISK_CAP"
             log_stockfut_decision(
                 kind="SKIP",
                 symbol=sym,
