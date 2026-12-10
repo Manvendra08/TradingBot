@@ -1643,6 +1643,8 @@ def _enrich_open_trades_with_live_pnl(rows: list[dict]) -> None:
             )
 
             row["pnl_rupees"] = round(pnl, 2)
+            denom = (lots * lot_size) if (lots and lot_size) else 1
+            row["pnl_points"] = round(pnl / denom, 2)
             row["cmp"] = cmp
 
 

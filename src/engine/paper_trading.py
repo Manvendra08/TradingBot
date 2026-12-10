@@ -1430,7 +1430,7 @@ def run_paper_trading(
     return report
 
 
-def _is_3h_bar_fresh(pay_3h: dict, max_age_minutes: int = 65) -> bool:
+def _is_3h_bar_fresh(pay_3h: dict, max_age_minutes: int = 30) -> bool:
     """Return True if pay_3h's completed 3H bar closed today within max_age_minutes (or has no timestamp)."""
     bar_end_raw = pay_3h.get("bar_end_utc") if isinstance(pay_3h, dict) else None
     if not bar_end_raw:
@@ -1750,19 +1750,7 @@ def run_timeframe_strategy(
                     "reason": f"Timeframe exit: {closed.get('exit_reason') or 'SL/Target hit'} (P&L: ₹{closed.get('pnl_rupees', 0.0):,.2f})",
                 }
 
-    # If it is not a 1-hour boundary, skip checking for new entries
-    if not is_hourly_boundary:
-        log.info(
-            "%s: Timeframe strategy skipped — scan %d is not a 1-hour boundary",
-            symbol,
-            current_scan_idx,
-        )
-        return {
-            "action": "SKIPPED_TIMEFRAME_BOUNDARY",
-            "reason": f"Skipped scan {current_scan_idx}",
-        }
-
-    # Pre-fetch entry indicators (we are on a 1-hour boundary here)
+    # Pre-fetch chart indicators so fresh 3H bar closes are evaluated immediately (without waiting for scan % 4)
     chart_indicators = ctx.get("chart_indicators") or {}
     if isinstance(chart_indicators, dict) and symbol in chart_indicators:
         tf_data = chart_indicators[symbol]
@@ -1773,6 +1761,24 @@ def run_timeframe_strategy(
 
     pay_3h = tf_data.get("3h")
     pay_1h = tf_data.get("1h")
+    has_fresh_3h_close = bool(
+        isinstance(pay_3h, dict)
+        and pay_3h.get("bar_end_utc")
+        and _is_3h_bar_fresh(pay_3h, max_age_minutes=30)
+    )
+
+    # Allow entries on 1-hour boundaries OR immediately upon a fresh 3H bar close (signal_key deduplicates repeats)
+    if not is_hourly_boundary and not has_fresh_3h_close:
+        log.info(
+            "%s: Timeframe strategy skipped — scan %d is not a 1-hour boundary",
+            symbol,
+            current_scan_idx,
+        )
+        return {
+            "action": "SKIPPED_TIMEFRAME_BOUNDARY",
+            "reason": f"Skipped scan {current_scan_idx}",
+        }
+
     if not pay_3h or not pay_1h:
         log.warning("%s: Timeframe strategy skipped — missing 3h/1h chart data", symbol)
         return None

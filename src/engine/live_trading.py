@@ -891,13 +891,21 @@ def place_kite_gtt(
         sorted_triggers = [p[0] for p in pairs]
         sorted_limits = [p[1] for p in pairs]
 
-        res = kite.place_gtt(
-            trigger_type=kite.GTT_TYPE_OCO,
-            tradingsymbol=tradingsymbol,
-            exchange=exchange,
-            trigger_values=sorted_triggers,
-            last_price=last_price_rounded,
-            orders=[
+        # Support both single-leg SL GTT (e.g. Timeframe without target_premium) and OCO 2-leg GTT
+        if len(sorted_triggers) == 1:
+            gtt_type = getattr(kite, "GTT_TYPE_SINGLE", "single")
+            gtt_orders = [
+                {
+                    "transaction_type": transaction_type,
+                    "quantity": quantity,
+                    "product": kite.PRODUCT_NRML,
+                    "order_type": kite.ORDER_TYPE_LIMIT,
+                    "price": sorted_limits[0],
+                }
+            ]
+        else:
+            gtt_type = getattr(kite, "GTT_TYPE_OCO", "two-leg")
+            gtt_orders = [
                 {
                     "transaction_type": transaction_type,
                     "quantity": quantity,
@@ -912,7 +920,15 @@ def place_kite_gtt(
                     "order_type": kite.ORDER_TYPE_LIMIT,
                     "price": sorted_limits[1],
                 },
-            ],
+            ]
+
+        res = kite.place_gtt(
+            trigger_type=gtt_type,
+            tradingsymbol=tradingsymbol,
+            exchange=exchange,
+            trigger_values=sorted_triggers,
+            last_price=last_price_rounded,
+            orders=gtt_orders,
         )
         if isinstance(res, dict):
             gtt_id = str(res.get("trigger_id") or res.get("id") or res)
@@ -1877,7 +1893,7 @@ def run_live_timeframe_strategy(
         }
 
     from src.engine.paper_trading import _is_3h_bar_fresh
-    if not _is_3h_bar_fresh(pay_3h):
+    if not _is_3h_bar_fresh(pay_3h, max_age_minutes=30):
         return {
             "action": "SKIPPED_STALE_3H",
             "reason": f"Stale 3H bar (bar_end_utc={pay_3h.get('bar_end_utc')})",
@@ -2321,6 +2337,17 @@ def run_live_timeframe_strategy(
     elif broker_status == "PENDING":
         exit_mode = "POLL"
 
+    entry_mode = pipeline_ctx.scan_context.get("_entry_mode", "CONTINUATION_BREAKOUT")
+    if entry_mode == "REVERSAL":
+        p_3h_close = float(prev_3h.get("close", 0.0)) if prev_3h else 0.0
+        tf_reason = (
+            f"timeframe reversal entry | 3H close {c_3h_close:.2f} > p3H_close {p_3h_close:.2f} after downtrend | level 1"
+            if direction == "LONG"
+            else f"timeframe reversal entry | 3H close {c_3h_close:.2f} < p3H_close {p_3h_close:.2f} after uptrend | level 1"
+        )
+    else:
+        tf_reason = f"timeframe entry | 3H {'close > high' if direction == 'LONG' else 'close < low'} | level 1"
+
     trade_data = {
         "opened_at": now_iso,
         "symbol": symbol,
@@ -2337,11 +2364,11 @@ def run_live_timeframe_strategy(
         "target_premium": target_premium,
         "lots": lots,
         "status": "OPEN",
-        "reason": f"timeframe entry | 3H {'close > high' if direction == 'LONG' else 'close < low'} | level 1",
+        "reason": tf_reason,
         "digest_id": digest_id,
         "trade_status": "LIVE" if not shadow_mode else "SHADOW",
         "setup_type": "TIMEFRAME",
-        "decision_reason": f"3H breakout + OI confirmation ({direction})",
+        "decision_reason": f"3H {entry_mode.lower()} + OI confirmation ({direction})",
         "signal_key": signal_key,
         "broker_order_id": order_id,
         "gtt_order_id": gtt_order_id,

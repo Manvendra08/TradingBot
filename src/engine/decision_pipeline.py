@@ -938,6 +938,26 @@ def step_signal_timeframe(ctx: PipelineContext) -> StepResult:
             }
         )
 
+    # Guard against stale 3H close triggers after spot has already reversed significantly
+    if ctx.underlying > 0:
+        max_pullback = max(atr_val or 0.0, ctx.underlying * 0.002)
+        if is_long_trigger and ctx.underlying < (c_3h_close - max_pullback):
+            return StepResult(
+                name="signal",
+                passed=False,
+                score=0,
+                reason=f"3H LONG signal invalidated: spot ({ctx.underlying:.2f}) pulled back below 3H close ({c_3h_close:.2f})",
+                data={"c_3h_close": c_3h_close, "underlying": ctx.underlying, "max_pullback": max_pullback, "entry_mode": entry_mode},
+            )
+        if is_short_trigger and ctx.underlying > (c_3h_close + max_pullback):
+            return StepResult(
+                name="signal",
+                passed=False,
+                score=0,
+                reason=f"3H SHORT signal invalidated: spot ({ctx.underlying:.2f}) bounced above 3H close ({c_3h_close:.2f})",
+                data={"c_3h_close": c_3h_close, "underlying": ctx.underlying, "max_pullback": max_pullback, "entry_mode": entry_mode},
+            )
+
     ctx.direction = "LONG" if is_long_trigger else "SHORT"
 
     # Cache breakout & reversal info
@@ -1243,32 +1263,7 @@ def step_trend_alignment_tf(ctx: PipelineContext) -> StepResult:
     long_oi_support = (pe_diff - ce_diff) > (prev_pe * min_diff_pct)
     short_oi_support = (ce_diff - pe_diff) > (prev_ce * min_diff_pct)
 
-    # 1H Confirm Price Sentiments
-    chart_indicators = ctx.scan_context.get("chart_indicators") or {}
-    tf_data = chart_indicators
-    if not any(k in chart_indicators for k in ("1h", "3h")):
-        tf_data = next(iter(chart_indicators.values()), {}) if chart_indicators else {}
-    pay_1h = tf_data.get("1h") or {}
-    # Confirm against the last CLOSED 1H candle, never the forming one:
-    # chart_fetcher's live "ohlc" mutates intra-bar, so conditioning an entry
-    # on it would let a mid-bar repaint drive entry timing (1H is exit/timing
-    # role only per timeframe separation rules).
-    ohlc_1h = (
-        pay_1h.get("last_closed_ohlc")
-        or pay_1h.get("prev_ohlc")
-        or pay_1h.get("ohlc")
-        or {}
-    )
-
-    one_h_confirm = False
-    c_1h_open = float(ohlc_1h.get("open") or 0)
-    c_1h_close = float(ohlc_1h.get("close") or 0)
-    if c_1h_open > 0 and c_1h_close > 0:
-        if direction == "LONG":
-            one_h_confirm = c_1h_close > c_1h_open
-        elif direction == "SHORT":
-            one_h_confirm = c_1h_close < c_1h_open
-
+    # Timeframe Role Separation: 1H candles are exit timing ONLY — score TF entries via OI flow only
     oi_ratio = 0.0
     passed_oi = False
     if direction == "LONG":
@@ -1278,13 +1273,12 @@ def step_trend_alignment_tf(ctx: PipelineContext) -> StepResult:
         passed_oi = short_oi_support
         oi_ratio = (ce_diff - pe_diff) / (prev_ce * min_diff_pct) if prev_ce > 0 else 0
 
-    oi_score = min(70.0, oi_ratio * 70.0) if passed_oi else 0.0
-    confirm_score = 30.0 if one_h_confirm else 0.0
-    score = int(oi_score + confirm_score)
+    oi_score = min(100.0, 40.0 + oi_ratio * 60.0) if passed_oi else 0.0
+    score = int(oi_score)
 
     passed = passed_oi and (score >= TREND_ALIGNMENT_MIN_SCORE_TF)
 
-    reason = f"TF Trend Alignment score {score}/100: OI support={passed_oi} (OI score={int(oi_score)}), 1H confirm={one_h_confirm} (confirm score={int(confirm_score)})"
+    reason = f"TF Trend Alignment score {score}/100: OI support={passed_oi} (OI ratio={oi_ratio:.2f}x)"
 
     return StepResult(
         name="trend",
@@ -1297,9 +1291,7 @@ def step_trend_alignment_tf(ctx: PipelineContext) -> StepResult:
             "min_diff_pct": min_diff_pct,
             "long_oi_support": long_oi_support,
             "short_oi_support": short_oi_support,
-            "one_h_confirm": one_h_confirm,
-            "c_1h_open": c_1h_open,
-            "c_1h_close": c_1h_close
+            "oi_ratio": round(oi_ratio, 3),
         }
     )
 
@@ -1355,10 +1347,19 @@ def step_heavyweight_alignment(ctx: PipelineContext) -> StepResult:
     banking_drag = float(ws.get("banking_drag", 0.0))
     hw_conflict = bool(ws.get("heavyweight_conflict", False))
     passed = True
-    reason = f"Heavyweight momentum {weighted_momentum:+.3f}% is aligned with trade direction {direction}"
 
     from config.settings import HEAVYWEIGHT_THRESHOLDS
     threshold = HEAVYWEIGHT_THRESHOLDS.get(symbol, 0.50)
+
+    is_mildly_opposing = (direction == "LONG" and weighted_momentum < 0) or (
+        direction == "SHORT" and weighted_momentum > 0
+    )
+    if is_mildly_opposing and threshold > 0:
+        hw_score = max(40, int(round(100 - (abs(weighted_momentum) / threshold) * 60)))
+        reason = f"Heavyweight momentum {weighted_momentum:+.3f}% is mildly opposing {direction} (within ±{threshold:.2f}% tolerance)"
+    else:
+        hw_score = 100
+        reason = f"Heavyweight momentum {weighted_momentum:+.3f}% is aligned with trade direction {direction}"
 
     if direction == "LONG":
         if weighted_momentum <= -threshold:
@@ -1384,7 +1385,7 @@ def step_heavyweight_alignment(ctx: PipelineContext) -> StepResult:
     return StepResult(
         name="heavyweight_alignment",
         passed=passed,
-        score=100 if passed else 0,
+        score=hw_score if passed else 0,
         reason=reason,
         data={
             "weighted_momentum": weighted_momentum,

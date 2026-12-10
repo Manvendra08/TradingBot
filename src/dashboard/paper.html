@@ -3723,7 +3723,11 @@
                 return t.entry_premium != null ? fp(t.entry_premium) : "—";
             }
             function exitPrice(t) {
-                if (t.status === "OPEN") return "—";
+                if (t.status === "OPEN") {
+                    return t.cmp != null
+                        ? `<span style="color:var(--text-dim)" title="Live CMP">${fp(t.cmp)}</span>`
+                        : "—";
+                }
                 if (t.option_type === "FUT") return t.exit_underlying != null ? fp(t.exit_underlying) : "—";
                 return t.exit_premium != null ? fp(t.exit_premium) : "—";
             }
