@@ -1885,6 +1885,7 @@ def run_timeframe_strategy(
             and any(
                 phrase in signal_step.reason
                 for phrase in (
+                    "No 3H reversal detected",
                     "No 3H breakout detected",
                     "No 3H reversal or breakout detected",
                     "Missing or incomplete 3H candle data",
@@ -1983,7 +1984,7 @@ def run_timeframe_strategy(
         sl_premium = sl_underlying
         target_premium = None
 
-    entry_mode = pipeline_ctx.scan_context.get("_entry_mode", "CONTINUATION_BREAKOUT")
+    entry_mode = pipeline_ctx.scan_context.get("_entry_mode", "REVERSAL")
     from src.engine.capital_allocator import calculate_trade_lots
 
     lots = calculate_trade_lots(

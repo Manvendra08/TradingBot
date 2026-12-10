@@ -1858,15 +1858,14 @@ def run_live_timeframe_strategy(
     else:
         scan_freq = get_scan_frequency_nse()
     fetched_at = ctx.get("fetched_at") or datetime.now(timezone.utc).isoformat()
+    is_hourly_boundary = True
+    current_scan_idx = 0
     if scan_freq in (15, 30):
         scans_needed = 60 // scan_freq
         today_scans = get_today_scan_count(symbol, fetched_at)
         current_scan_idx = today_scans + 1
         if current_scan_idx % scans_needed != 0:
-            return {
-                "action": "SKIPPED_TIMEFRAME_BOUNDARY",
-                "reason": f"Skipped scan {current_scan_idx}",
-            }
+            is_hourly_boundary = False
 
     chart_indicators = ctx.get("chart_indicators") or {}
     tf_data = chart_indicators
@@ -1875,76 +1874,55 @@ def run_live_timeframe_strategy(
 
     pay_3h = tf_data.get("3h")
     pay_1h = tf_data.get("1h")
-    if not pay_3h or not pay_1h:
-        return {
-            "action": "SKIPPED",
-            "reason": "Missing 3h/1h chart data",
-        }
-
-    ohlc_3h = pay_3h.get("ohlc")
-    prev_3h = pay_3h.get("prev_ohlc") or pay_3h.get("last_closed_ohlc")
-    ohlc_1h = pay_1h.get("ohlc")
-    prev_1h = pay_1h.get("prev_ohlc") or pay_1h.get("last_closed_ohlc")
-
-    if not ohlc_3h or not prev_3h or not ohlc_1h or not prev_1h:
-        return {
-            "action": "SKIPPED",
-            "reason": "Incomplete 3h/1h candle data",
-        }
-
-    from src.engine.paper_trading import _is_3h_bar_fresh
-    if not _is_3h_bar_fresh(pay_3h, max_age_minutes=30):
-        return {
-            "action": "SKIPPED_STALE_3H",
-            "reason": f"Stale 3H bar (bar_end_utc={pay_3h.get('bar_end_utc')})",
-        }
-
-    c_3h_close = float(ohlc_3h["close"])
-    p_3h_high = float(prev_3h["high"])
-    p_3h_low = float(prev_3h["low"])
-    c_1h_close = float(ohlc_1h["close"])
-    p_1h_high = float(prev_1h["high"])
-    p_1h_low = float(prev_1h["low"])
+    ohlc_3h = pay_3h.get("ohlc") if isinstance(pay_3h, dict) else None
+    prev_3h = (pay_3h.get("prev_ohlc") or pay_3h.get("last_closed_ohlc")) if isinstance(pay_3h, dict) else None
+    ohlc_1h = pay_1h.get("ohlc") if isinstance(pay_1h, dict) else None
+    prev_1h = (pay_1h.get("prev_ohlc") or pay_1h.get("last_closed_ohlc")) if isinstance(pay_1h, dict) else None
 
     current_ce = ctx.get("total_ce_oi")
     current_pe = ctx.get("total_pe_oi")
-    if current_ce is None or current_pe is None:
-        return {"action": "SKIPPED", "reason": "Missing total OI data"}
 
     from config.settings import TIMEFRAME_OI_MIN_DIFF_PCT
+    from src.engine.trade_plan import get_atr as _get_atr_live
 
     min_diff_pct = TIMEFRAME_OI_MIN_DIFF_PCT
-
+    older = None
     if scan_freq in (15, 30):
         scans_needed = 60 // scan_freq
         older = get_scan_summary_n_scans_ago(symbol, scans_needed - 1)
     else:
         older = get_scan_summary_at_least_1h_old(symbol, fetched_at)
-    if not older:
-        return {
-            "action": "SKIPPED",
-            "reason": "Insufficient scan history for OI comparison",
-        }
 
-    prev_ce = older["total_ce_oi"]
-    prev_pe = older["total_pe_oi"]
-    ce_diff = current_ce - prev_ce
-    pe_diff = current_pe - prev_pe
-    long_oi_support = (pe_diff - ce_diff) > (prev_pe * min_diff_pct)
-    short_oi_support = (ce_diff - pe_diff) > (prev_ce * min_diff_pct)
+    long_oi_support = False
+    short_oi_support = False
+    has_oi_comparison = False
+    if current_ce is not None and current_pe is not None and older:
+        prev_ce = older["total_ce_oi"]
+        prev_pe = older["total_pe_oi"]
+        ce_diff = current_ce - prev_ce
+        pe_diff = current_pe - prev_pe
+        long_oi_support = (pe_diff - ce_diff) > (prev_pe * min_diff_pct)
+        short_oi_support = (ce_diff - pe_diff) > (prev_ce * min_diff_pct)
+        has_oi_comparison = True
+
+    c_1h_close = 0.0
+    p_1h_high = 0.0
+    p_1h_low = 0.0
+    bar_end_1h = pay_1h.get("bar_end_utc") if isinstance(pay_1h, dict) else None
+    has_1h_bars = bool(ohlc_1h and prev_1h)
+    if has_1h_bars:
+        c_1h_close = float(ohlc_1h["close"])
+        p_1h_high = float(prev_1h["high"])
+        p_1h_low = float(prev_1h["low"])
 
     # M1 fix: ATR-based breakout buffer (0.5x ATR) with 0.3% minimum floor.
-    # Old 0.1% floor (e.g. 24pts on NIFTY, 0.3pts on NATURALGAS) was noise-level.
-    from src.engine.trade_plan import get_atr as _get_atr_live
-
     atr_val = _get_atr_live(ctx)
     breakout_buffer = max((atr_val or 0) * 0.5, underlying * 0.003)
     now_iso = datetime.now(timezone.utc).isoformat()
-    bar_end_1h = pay_1h.get("bar_end_utc")
     expiry = ctx.get("expiry", "")
     option_rows = ctx.get("option_rows") or []
 
-    # ── 1. EXIT LOGIC for open live timeframe trades ──
+    # ── 1. EXIT LOGIC (SL / Target / LLM Reversal / 1H Cross checked regardless of 3H staleness) ──
     open_tf_trades = get_open_live_timeframe_trades(symbol)
     closed_trade = None
 
@@ -2049,8 +2027,8 @@ def run_live_timeframe_strategy(
                     log.error("Failed timeframe exit square-off: %s", e)
                     continue
 
-        # 1H crossover exit
-        if bar_end_1h and trade["opened_at"] < bar_end_1h:
+        # 1H crossover exit (checked on hourly boundary using 1H candles + OI flow)
+        if is_hourly_boundary and has_1h_bars and has_oi_comparison and bar_end_1h and trade["opened_at"] < bar_end_1h:
             should_exit = False
             exit_reason = ""
             if (trade["verdict_label"] == "LONG" or is_bullish(trade["verdict_label"])) and c_1h_close < p_1h_low:
@@ -2087,6 +2065,37 @@ def run_live_timeframe_strategy(
         return {"action": "CLOSED", "trade": closed_trade, "reason": "timeframe exit"}
 
     # ── 2. ENTRY LOGIC ──
+    from src.engine.paper_trading import _is_3h_bar_fresh
+
+    has_fresh_3h_close = bool(
+        isinstance(pay_3h, dict)
+        and pay_3h.get("bar_end_utc")
+        and _is_3h_bar_fresh(pay_3h, max_age_minutes=30)
+    )
+    if not is_hourly_boundary and not has_fresh_3h_close:
+        return {
+            "action": "SKIPPED_TIMEFRAME_BOUNDARY",
+            "reason": f"Skipped scan {current_scan_idx}",
+        }
+
+    if not pay_3h or not pay_1h:
+        return {"action": "SKIPPED", "reason": "Missing 3h/1h chart data"}
+    if not ohlc_3h or not prev_3h or not ohlc_1h or not prev_1h:
+        return {"action": "SKIPPED", "reason": "Incomplete 3h/1h candle data"}
+    if not _is_3h_bar_fresh(pay_3h, max_age_minutes=30):
+        return {
+            "action": "SKIPPED_STALE_3H",
+            "reason": f"Stale 3H bar (bar_end_utc={pay_3h.get('bar_end_utc')})",
+        }
+    if current_ce is None or current_pe is None:
+        return {"action": "SKIPPED", "reason": "Missing total OI data"}
+    if not has_oi_comparison:
+        return {
+            "action": "SKIPPED",
+            "reason": "Insufficient scan history for OI comparison",
+        }
+
+    c_3h_close = float(ohlc_3h["close"])
     bar_end_3h = pay_3h.get("bar_end_utc")
     if not bar_end_3h:
         return {"action": "SKIPPED", "reason": "Missing 3H bar end timestamp"}
@@ -2127,6 +2136,7 @@ def run_live_timeframe_strategy(
             and any(
                 phrase in signal_step.reason
                 for phrase in (
+                    "No 3H reversal detected",
                     "No 3H breakout detected",
                     "No 3H reversal or breakout detected",
                 )
@@ -2337,7 +2347,7 @@ def run_live_timeframe_strategy(
     elif broker_status == "PENDING":
         exit_mode = "POLL"
 
-    entry_mode = pipeline_ctx.scan_context.get("_entry_mode", "CONTINUATION_BREAKOUT")
+    entry_mode = pipeline_ctx.scan_context.get("_entry_mode", "REVERSAL")
     if entry_mode == "REVERSAL":
         p_3h_close = float(prev_3h.get("close", 0.0)) if prev_3h else 0.0
         tf_reason = (

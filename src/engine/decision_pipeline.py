@@ -29,7 +29,6 @@ from config.settings import (
     TIERED_GATES_ENABLED,
     CONTRA_ENABLED,
     get_tiered_gates_profile,
-    TF_CONTINUATION_OI_MULTIPLIER,
 )
 from src.engine.time_guards import is_trading_allowed_now
 from src.engine.entry_quality import calculate_entry_quality
@@ -501,7 +500,8 @@ def step_entry_quality_core(ctx: PipelineContext) -> StepResult:
 def step_regime(ctx: PipelineContext) -> StepResult:
     regime = detect_market_regime(ctx.symbol)
     confidence = int(ctx.scan_context.get("intel", {}).get("confidence") or 0)
-    is_mcx = ctx.symbol.upper().strip().split()[0] in MCX_SYMBOLS
+    sym_base = ctx.symbol.upper().strip().split()[0]
+    is_mcx = sym_base in MCX_SYMBOLS
 
     if regime == REGIME_NO_TRADE:
         # REGIME_NO_TRADE now only fires on degenerate price data (see
@@ -891,15 +891,10 @@ def step_signal_timeframe(ctx: PipelineContext) -> StepResult:
     atr_val = _get_atr(ctx.scan_context)
     breakout_buffer = max((atr_val or 0) * 0.5, ctx.underlying * 0.003)
 
-    # 1. Dedicated Reversal Entry Path
+    # Dedicated Reversal Entry Only: LONG strictly after DOWNTREND, SHORT strictly after UPTREND
     trend = detect_underlying_trend(ctx.symbol, ctx.scan_context, pay_3h)
     rev_sentiment, is_reversal, rev_reason = evaluate_3h_candle_reversal(ohlc_3h, prev_3h, trend)
 
-    # 2. High-Conviction Continuation Breakout Path
-    is_long_breakout = c_3h_close > p_3h_high + breakout_buffer
-    is_short_breakout = c_3h_close < p_3h_low - breakout_buffer
-
-    # Decision arbitration: Dedicated Reversal takes precedence when qualified
     is_long_trigger = False
     is_short_trigger = False
     entry_mode = None
@@ -913,21 +908,13 @@ def step_signal_timeframe(ctx: PipelineContext) -> StepResult:
         is_short_trigger = True
         entry_mode = "REVERSAL"
         trigger_reason = rev_reason
-    elif is_long_breakout:
-        is_long_trigger = True
-        entry_mode = "CONTINUATION_BREAKOUT"
-        trigger_reason = f"3H Breakout LONG detected (close={c_3h_close:.2f}, high={p_3h_high:.2f}, low={p_3h_low:.2f}, buffer={breakout_buffer:.2f})"
-    elif is_short_breakout:
-        is_short_trigger = True
-        entry_mode = "CONTINUATION_BREAKOUT"
-        trigger_reason = f"3H Breakout SHORT detected (close={c_3h_close:.2f}, high={p_3h_high:.2f}, low={p_3h_low:.2f}, buffer={breakout_buffer:.2f})"
 
     if not is_long_trigger and not is_short_trigger:
         return StepResult(
             name="signal",
             passed=False,
             score=0,
-            reason="No 3H breakout detected",
+            reason="No 3H reversal detected",
             data={
                 "c_3h_close": c_3h_close,
                 "p_3h_high": p_3h_high,
@@ -1256,9 +1243,7 @@ def step_trend_alignment_tf(ctx: PipelineContext) -> StepResult:
     ce_diff = current_ce - prev_ce
     pe_diff = current_pe - prev_pe
 
-    # Reversal setups use standard OI threshold; continuation breakouts require high-conviction 2x OI
-    is_reversal = ctx.scan_context.get("_is_reversal", False)
-    min_diff_pct = TIMEFRAME_OI_MIN_DIFF_PCT if is_reversal else (TIMEFRAME_OI_MIN_DIFF_PCT * TF_CONTINUATION_OI_MULTIPLIER)
+    min_diff_pct = TIMEFRAME_OI_MIN_DIFF_PCT
 
     long_oi_support = (pe_diff - ce_diff) > (prev_pe * min_diff_pct)
     short_oi_support = (ce_diff - pe_diff) > (prev_ce * min_diff_pct)

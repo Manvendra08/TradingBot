@@ -445,29 +445,27 @@ def _payload_from_closed_bars(
     except Exception:
         return None
 
-    prev_ohlc = None
-    if len(closed) >= 2 * aggregate_count:
-        prev_selected = closed[-2 * aggregate_count : -aggregate_count]
-        try:
-            p_o = float(prev_selected[0][1]["Open"])
-            p_h = max(float(item[1]["High"]) for item in prev_selected)
-            p_l = min(float(item[1]["Low"]) for item in prev_selected)
-            p_c = float(prev_selected[-1][1]["Close"])
-            prev_ohlc = {"open": p_o, "high": p_h, "low": p_l, "close": p_c}
-        except Exception:
-            pass
+    prior_bars: list[dict] = []
+    max_prior = min(6, (len(closed) // aggregate_count) - 1)
+    for k in range(max_prior, 0, -1):
+        start_idx = -(k + 1) * aggregate_count
+        end_idx = -k * aggregate_count
+        chunk = closed[start_idx:end_idx]
+        if len(chunk) == aggregate_count:
+            try:
+                prior_bars.append(
+                    {
+                        "open": float(chunk[0][1]["Open"]),
+                        "high": max(float(item[1]["High"]) for item in chunk),
+                        "low": min(float(item[1]["Low"]) for item in chunk),
+                        "close": float(chunk[-1][1]["Close"]),
+                    }
+                )
+            except Exception:
+                pass
 
-    prev_prev_ohlc = None
-    if len(closed) >= 3 * aggregate_count:
-        pp_selected = closed[-3 * aggregate_count : -2 * aggregate_count]
-        try:
-            pp_o = float(pp_selected[0][1]["Open"])
-            pp_h = max(float(item[1]["High"]) for item in pp_selected)
-            pp_l = min(float(item[1]["Low"]) for item in pp_selected)
-            pp_c = float(pp_selected[-1][1]["Close"])
-            prev_prev_ohlc = {"open": pp_o, "high": pp_h, "low": pp_l, "close": pp_c}
-        except Exception:
-            pass
+    prev_ohlc = prior_bars[-1] if prior_bars else None
+    prev_prev_ohlc = prior_bars[-2] if len(prior_bars) >= 2 else None
 
     start_dt = selected[0][0]
     end_dt = selected[-1][0] + timedelta(minutes=bar_minutes)
@@ -476,6 +474,7 @@ def _payload_from_closed_bars(
         "ohlc": {"open": o, "high": h, "low": l, "close": c},
         "prev_ohlc": prev_ohlc,
         "prev_prev_ohlc": prev_prev_ohlc,
+        "recent_ohlc": prior_bars,
         "bar_start_utc": start_dt.isoformat(),
         "bar_end_utc": end_dt.isoformat(),
     }
@@ -608,25 +607,17 @@ def _payload_from_grid_bars(agg_bars: list[dict]) -> dict | None:
     l = last_bar["Low"]
     c = last_bar["Close"]
 
-    prev_ohlc = None
-    if len(agg_bars) >= 2:
-        prev_bar = agg_bars[-2]
-        prev_ohlc = {
-            "open": prev_bar["Open"],
-            "high": prev_bar["High"],
-            "low": prev_bar["Low"],
-            "close": prev_bar["Close"],
+    recent_ohlc = [
+        {
+            "open": b["Open"],
+            "high": b["High"],
+            "low": b["Low"],
+            "close": b["Close"],
         }
-
-    prev_prev_ohlc = None
-    if len(agg_bars) >= 3:
-        pp_bar = agg_bars[-3]
-        prev_prev_ohlc = {
-            "open": pp_bar["Open"],
-            "high": pp_bar["High"],
-            "low": pp_bar["Low"],
-            "close": pp_bar["Close"],
-        }
+        for b in agg_bars[-7:-1]
+    ]
+    prev_ohlc = recent_ohlc[-1] if recent_ohlc else None
+    prev_prev_ohlc = recent_ohlc[-2] if len(recent_ohlc) >= 2 else None
 
     start_dt = last_bar["_slot_start"].astimezone(timezone.utc)
     end_dt = last_bar["_slot_end"].astimezone(timezone.utc)
@@ -636,6 +627,7 @@ def _payload_from_grid_bars(agg_bars: list[dict]) -> dict | None:
         "ohlc": {"open": o, "high": h, "low": l, "close": c},
         "prev_ohlc": prev_ohlc,
         "prev_prev_ohlc": prev_prev_ohlc,
+        "recent_ohlc": recent_ohlc,
         "bar_start_utc": start_dt.isoformat(),
         "bar_end_utc": end_dt.isoformat(),
     }

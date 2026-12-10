@@ -466,56 +466,91 @@ def detect_underlying_trend(
     pay_3h: dict | None = None,
 ) -> str:
     """
-    Detect whether the underlying is in an established continuous downtrend or uptrend.
+    Detect whether the underlying was in an established continuous downtrend or
+    uptrend strictly *prior* to the entry 3H candle.
     Returns: 'DOWNTREND', 'UPTREND', or 'NEUTRAL'.
 
     Evaluation hierarchy:
-    1. Multi-bar 3H candle progression (if prev_prev_ohlc and prev_ohlc are available)
-    2. Market regime from scan_context ('TRENDING_DOWN' / 'TRENDING_UP')
-    3. Historical underlying prices across recent non-fallback scans
-    4. Single-bar + price change fallback
+    1. Multi-bar 3H progression prior to ohlc (requires >= 2 prior 3H candles
+       confirming the trend; a single candle cannot establish a trend).
+    2. Fallback when multi-bar 3H history is unavailable:
+       a. Market regime from scan_context ('TRENDING_DOWN' / 'TRENDING_UP')
+       b. Historical scan_summaries slope strictly before bar_start_utc.
     """
     ctx = ctx or {}
     pay_3h = pay_3h or {}
 
-    # 1. Multi-bar 3H progression if prev_prev_ohlc exists
-    prev_3h = pay_3h.get("prev_ohlc") or pay_3h.get("last_closed_ohlc") or {}
-    prev_prev_3h = pay_3h.get("prev_prev_ohlc") or {}
-    if prev_3h and prev_prev_3h:
+    # 1. Multi-bar 3H progression strictly prior to the entry 3H candle
+    prior_bars: list[dict] = []
+    recent = pay_3h.get("recent_ohlc")
+    if isinstance(recent, list) and recent:
+        prior_bars = [b for b in recent if isinstance(b, dict)]
+    else:
+        prev_prev_3h = pay_3h.get("prev_prev_ohlc")
+        prev_3h = pay_3h.get("prev_ohlc") or pay_3h.get("last_closed_ohlc")
+        if isinstance(prev_prev_3h, dict):
+            prior_bars.append(prev_prev_3h)
+        if isinstance(prev_3h, dict):
+            prior_bars.append(prev_3h)
+
+    if len(prior_bars) >= 2:
         try:
-            pp_close = float(prev_prev_3h["close"])
-            p_close = float(prev_3h["close"])
-            p_open = float(prev_3h.get("open", p_close))
-            if p_close < pp_close and p_close <= p_open:
+            b1 = prior_bars[-1]  # immediately preceding 3H candle
+            b2 = prior_bars[-2]  # 2nd prior 3H candle
+            c1, o1 = float(b1["close"]), float(b1.get("open", b1["close"]))
+            c2, o2 = float(b2["close"]), float(b2.get("open", b2["close"]))
+            c3 = float(prior_bars[-3]["close"]) if len(prior_bars) >= 3 else None
+
+            down_bar2 = (c2 < o2) or (c3 is not None and c2 < c3)
+            up_bar2 = (c2 > o2) or (c3 is not None and c2 > c3)
+
+            if c1 < c2 and c1 <= o1 and down_bar2:
                 return "DOWNTREND"
-            if p_close > pp_close and p_close >= p_open:
+            if c1 > c2 and c1 >= o1 and up_bar2:
                 return "UPTREND"
+            return "NEUTRAL"
         except (KeyError, ValueError, TypeError):
             pass
 
-    # 2. Market regime from scan context
+    # 2. Fallback when multi-bar 3H history is absent: market regime from scan context
     regime = str(ctx.get("market_regime") or "").upper()
     if regime == "TRENDING_DOWN":
         return "DOWNTREND"
     if regime == "TRENDING_UP":
         return "UPTREND"
 
-    # 3. Check historical scan summaries for directional slope
+    # 3. Fallback: historical scan summaries strictly prior to the current 3H bar
+    cutoff_ts = pay_3h.get("bar_start_utc") or ctx.get("fetched_at")
     try:
         with get_conn() as conn:
-            rows = conn.execute(
-                """
-                SELECT underlying, fetched_at
-                FROM scan_summaries
-                WHERE symbol = ?
-                  AND (is_fallback IS NULL OR is_fallback = 0)
-                  AND underlying IS NOT NULL AND underlying > 0
-                ORDER BY fetched_at DESC
-                LIMIT 8
-                """,
-                (symbol,),
-            ).fetchall()
-        if len(rows) >= 3:
+            if cutoff_ts:
+                rows = conn.execute(
+                    """
+                    SELECT underlying, fetched_at
+                    FROM scan_summaries
+                    WHERE symbol = ?
+                      AND (is_fallback IS NULL OR is_fallback = 0)
+                      AND underlying IS NOT NULL AND underlying > 0
+                      AND fetched_at < ?
+                    ORDER BY fetched_at DESC
+                    LIMIT 8
+                    """,
+                    (symbol, cutoff_ts),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT underlying, fetched_at
+                    FROM scan_summaries
+                    WHERE symbol = ?
+                      AND (is_fallback IS NULL OR is_fallback = 0)
+                      AND underlying IS NOT NULL AND underlying > 0
+                    ORDER BY fetched_at DESC
+                    LIMIT 8
+                    """,
+                    (symbol,),
+                ).fetchall()
+        if len(rows) >= 4:
             prices = [float(r["underlying"]) for r in rows if r["underlying"]]
             prices = list(reversed(prices))
             mid = len(prices) // 2
@@ -523,26 +558,12 @@ def detect_underlying_trend(
             new_avg = sum(prices[mid:]) / len(prices[mid:])
             if old_avg > 0:
                 chg_pct = (new_avg - old_avg) / old_avg * 100
-                if chg_pct <= -0.25:
+                if chg_pct <= -0.25 and prices[-1] < prices[0]:
                     return "DOWNTREND"
-                if chg_pct >= 0.25:
+                if chg_pct >= 0.25 and prices[-1] > prices[0]:
                     return "UPTREND"
     except Exception as e:
         log.debug("%s: DB trend query error in detect_underlying_trend: %s", symbol, e)
-
-    # 4. Fallback: single candle + price change inspection
-    if prev_3h:
-        try:
-            p_open = float(prev_3h.get("open", 0.0))
-            p_close = float(prev_3h.get("close", 0.0))
-            price_chg = float(ctx.get("price_change_pct") or 0.0)
-            if p_open > 0 and p_close > 0:
-                if p_close < p_open and price_chg < -0.20:
-                    return "DOWNTREND"
-                if p_close > p_open and price_chg > 0.20:
-                    return "UPTREND"
-        except Exception:
-            pass
 
     return "NEUTRAL"
 
