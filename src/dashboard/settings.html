@@ -3,8 +3,12 @@
 
 <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
     <title>NSEBOT — Settings</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Mono:wght@400;700&family=DM+Sans:wght@400;500;600&display=swap" />
     <script>
         (function () {
             const KEY = "nsebot-theme";
@@ -12,6 +16,7 @@
             document.documentElement.setAttribute("data-theme", saved);
         })();
     </script>
+    <script src="/static/theme.js" defer></script>
     <link rel="stylesheet" href="/static/theme.css" />
     <style>
         /* Cockpit Settings Page Custom Styling */
@@ -133,8 +138,12 @@
 
         @media (max-width: 950px) {
             .settings-grid {
-                grid-template-columns: 1fr;
+                grid-template-columns: minmax(0, 1fr);
                 gap: 24px;
+            }
+            .settings-grid > *, .card {
+                min-width: 0;
+                max-width: 100%;
             }
         }
 
@@ -1126,10 +1135,21 @@
         @media (max-width: 768px) {
             .main-container {
                 padding: 14px 10px !important;
+                max-width: 100% !important;
+                overflow-x: hidden;
             }
             .settings-grid {
-                grid-template-columns: 1fr !important;
+                grid-template-columns: minmax(0, 1fr) !important;
                 gap: 16px !important;
+            }
+            .settings-grid > *, .settings-grid .card, .form-group, .integrated-threshold-row {
+                min-width: 0 !important;
+                max-width: 100% !important;
+                box-sizing: border-box !important;
+            }
+            .integrated-threshold-row {
+                flex-wrap: wrap !important;
+                gap: 8px !important;
             }
             .cockpit-control-bar {
                 flex-direction: column !important;
@@ -1140,16 +1160,15 @@
             .cockpit-control-bar-left, .cockpit-control-bar-right {
                 width: 100% !important;
                 justify-content: space-between !important;
+                flex-wrap: wrap !important;
+                gap: 8px !important;
             }
             .settings-subtabs {
                 display: flex !important;
-                overflow-x: auto !important;
-                white-space: nowrap !important;
-                -webkit-overflow-scrolling: touch !important;
-                scrollbar-width: none !important;
+                flex-wrap: wrap !important;
                 width: 100% !important;
                 padding-bottom: 6px !important;
-                gap: 10px !important;
+                gap: 8px !important;
             }
             .settings-subtabs::-webkit-scrollbar {
                 display: none !important;

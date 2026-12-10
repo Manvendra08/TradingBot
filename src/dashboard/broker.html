@@ -2,10 +2,15 @@
 <html lang="en">
     <head>
         <meta charset="UTF-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+        <meta name="color-scheme" content="light dark" />
+        <link rel="preconnect" href="https://fonts.googleapis.com" />
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Mono:wght@400;700&family=Outfit:wght@300;400;500;600;700&display=swap" />
         <link rel="stylesheet" href="/static/theme.css" />
         <title>NSEBOT — Broker Console</title>
-        <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+        <script src="/static/theme.js" defer></script>
+        <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js" integrity="sha384-bs/nf9FbdNouRbMiFcrcZfLXYPKiPaGVGplVbv7dLGECccEXDW+S3zjqSKR5ZEaD" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
         <script>
             (function () {
                 const KEY = "nsebot-theme";
@@ -14,7 +19,6 @@
             })();
         </script>
         <style>
-            @import url("https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=Outfit:wght@300;400;500;600;700&display=swap");
 
             :root {
                 --bg: #07080a;
@@ -1370,19 +1374,22 @@
             }
             .symbol-metrics .metric-item {
                 display: flex;
-                justify-content: space-between;
-                align-items: center;
-                gap: 6px;
+                flex-direction: column;
+                align-items: flex-start;
+                gap: 2px;
+                min-width: 0;
             }
             .symbol-metrics .metric-label {
                 color: var(--text-dim);
                 font-size: 9px;
                 text-transform: uppercase;
                 letter-spacing: 0.5px;
+                white-space: nowrap;
             }
             .symbol-metrics .metric-val {
                 font-weight: 600;
                 color: var(--text);
+                white-space: nowrap;
             }
             .symbol-metrics .metric-val.val-green {
                 color: var(--profit);
@@ -2326,6 +2333,7 @@
                                 display: flex;
                                 align-items: center;
                                 justify-content: space-between;
+                                gap: 8px;
                                 cursor: help;
                             "
                             title="Max Drawdown = Peak Equity Today - Current Equity (where Equity = Available Cash + Open P&L)"
@@ -2334,7 +2342,7 @@
                                 style="
                                     color: var(--text-dim);
                                     font-size: 12.5px;
-                                    width: 135px;
+                                    min-width: 110px;
                                     flex-shrink: 0;
                                 "
                                 >Max Drawdown</span
@@ -2342,8 +2350,8 @@
                             <span
                                 id="risk-drawdown-emoji"
                                 style="
-                                    font-size: 16px;
-                                    width: 30px;
+                                    font-size: 14px;
+                                    min-width: 48px;
                                     text-align: center;
                                     flex-shrink: 0;
                                     cursor: help;
@@ -2368,6 +2376,7 @@
                                 display: flex;
                                 align-items: center;
                                 justify-content: space-between;
+                                gap: 8px;
                                 cursor: help;
                             "
                             title="Profit Factor = Gross Profits / Gross Losses (closed trades in database)"
@@ -2376,7 +2385,7 @@
                                 style="
                                     color: var(--text-dim);
                                     font-size: 12.5px;
-                                    width: 135px;
+                                    min-width: 110px;
                                     flex-shrink: 0;
                                 "
                                 >Profit Factor</span
@@ -2384,8 +2393,8 @@
                             <span
                                 id="risk-pf-emoji"
                                 style="
-                                    font-size: 16px;
-                                    width: 30px;
+                                    font-size: 14px;
+                                    min-width: 48px;
                                     text-align: center;
                                     flex-shrink: 0;
                                     cursor: help;
@@ -2418,13 +2427,14 @@
                                     display: flex;
                                     align-items: center;
                                     justify-content: space-between;
+                                    gap: 8px;
                                 "
                             >
                                 <span
                                     style="
                                         color: var(--text-dim);
                                         font-size: 12.5px;
-                                        width: 135px;
+                                        min-width: 110px;
                                         flex-shrink: 0;
                                     "
                                     >Daily Loss Limit</span
@@ -2432,8 +2442,8 @@
                                 <span
                                     id="risk-daily-loss-emoji"
                                     style="
-                                        font-size: 16px;
-                                        width: 30px;
+                                        font-size: 14px;
+                                        min-width: 48px;
                                         text-align: center;
                                         flex-shrink: 0;
                                         cursor: help;
@@ -2478,6 +2488,7 @@
                                 display: flex;
                                 align-items: center;
                                 justify-content: space-between;
+                                gap: 8px;
                                 cursor: help;
                             "
                             title="Active Avg R:R = Average of (Target Distance / SL Distance) for all active positions"
@@ -2486,7 +2497,7 @@
                                 style="
                                     color: var(--text-dim);
                                     font-size: 12.5px;
-                                    width: 135px;
+                                    min-width: 110px;
                                     flex-shrink: 0;
                                 "
                                 >Active Avg R:R</span
@@ -2494,8 +2505,8 @@
                             <span
                                 id="risk-rr-emoji"
                                 style="
-                                    font-size: 16px;
-                                    width: 30px;
+                                    font-size: 14px;
+                                    min-width: 48px;
                                     text-align: center;
                                     flex-shrink: 0;
                                     cursor: help;
@@ -2519,6 +2530,7 @@
                                 display: flex;
                                 align-items: center;
                                 justify-content: space-between;
+                                gap: 8px;
                                 cursor: help;
                             "
                             title="Notional Exposure = Sum of (Position Size * Spot or Strike Price) for all active positions"
@@ -2527,7 +2539,7 @@
                                 style="
                                     color: var(--text-dim);
                                     font-size: 12.5px;
-                                    width: 135px;
+                                    min-width: 110px;
                                     flex-shrink: 0;
                                 "
                                 >Notional Exposure</span
@@ -2535,8 +2547,8 @@
                             <span
                                 id="risk-exposure-emoji"
                                 style="
-                                    font-size: 16px;
-                                    width: 30px;
+                                    font-size: 14px;
+                                    min-width: 48px;
                                     text-align: center;
                                     flex-shrink: 0;
                                     cursor: help;
@@ -3942,7 +3954,7 @@
                             : "Bot Automated";
                     const modeHtml =
                         p.exit_mode === "KITE"
-                            ? `<img src="/static/kite-logo.png" style="width:14px; height:14px; object-fit:contain; vertical-align:middle;" title="${modeTitle}" />`
+                            ? `<img src="/static/kite-logo.png" alt="" style="width:14px; height:14px; object-fit:contain; vertical-align:middle;" title="${modeTitle}" />`
                             : `<span style="font-size:14px; cursor:help;" title="${modeTitle}">🤖</span>`;
 
                     const tradeModeHtml = `<div style="display:flex; align-items:center; gap:6px;">${dotHtml} ${modeHtml}</div>`;
@@ -4037,7 +4049,7 @@
                     if (kiteTrades.length > 0) {
                         tableHtml += `
         <tr class="group-header kite-trades-header">
-          <td colspan="9" style="background:var(--surface-2); font-weight:700; text-align:left; padding:8px 12px; color:var(--accent); border-bottom:1.5px solid var(--border);"><img src="/static/kite-logo.png" style="width:14px; height:14px; object-fit:contain; vertical-align:middle; margin-right:6px;" /> KITE TRADES (DIRECT)</td>
+          <td colspan="9" style="background:var(--surface-2); font-weight:700; text-align:left; padding:8px 12px; color:var(--accent); border-bottom:1.5px solid var(--border);"><img src="/static/kite-logo.png" alt="" style="width:14px; height:14px; object-fit:contain; vertical-align:middle; margin-right:6px;" /> KITE TRADES (DIRECT)</td>
         </tr>
       `;
                         kiteTrades.forEach((p) => {
@@ -4234,7 +4246,7 @@
                                     : "Bot Automated";
                             const modeHtml =
                                 p.exit_mode === "KITE"
-                                    ? `<img src="/static/kite-logo.png" style="width:14px; height:14px; object-fit:contain; vertical-align:middle;" title="${modeTitle}" />`
+                                    ? `<img src="/static/kite-logo.png" alt="" style="width:14px; height:14px; object-fit:contain; vertical-align:middle;" title="${modeTitle}" />`
                                     : `<span style="font-size:14px; cursor:help;" title="${modeTitle}">🤖</span>`;
 
                             const tradeModeHtml = `<div style="display:flex; align-items:center; gap:6px;">${dotHtml} ${modeHtml}</div>`;
@@ -4647,6 +4659,7 @@
                         <input
                             type="password"
                             id="password"
+                            autocomplete="current-password"
                             placeholder="••••••••••••••••"
                             style="
                                 width: 100%;

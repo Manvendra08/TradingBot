@@ -2,11 +2,15 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Mono:wght@400;700&family=DM+Sans:wght@300;400;500;600;800&display=swap" />
     <link rel="stylesheet" href="/static/theme.css" />
     <title>NSEBOT — Ops Monitor</title>
+    <script src="/static/theme.js" defer></script>
     <style>
-        @import url("https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=DM+Sans:wght@300;400;500;600;800&display=swap");
 
         :root {
             --bg: #0a0c0f;
@@ -537,16 +541,8 @@
 </div>
 
 <script>
-// ── Theme ──────────────────────────────────────────────────────────────────
-const KEY = "nsebot-theme";
-document.getElementById("theme-toggle-btn").addEventListener("click", () => {
-    const cur = document.documentElement.getAttribute("data-theme");
-    const next = cur === "dark" ? "light" : "dark";
-    document.documentElement.setAttribute("data-theme", next);
-    localStorage.setItem(KEY, next);
-    document.getElementById("theme-toggle-btn").textContent = next === "dark" ? "🌙" : "☀️";
-});
-if (localStorage.getItem(KEY) === "light") document.getElementById("theme-toggle-btn").textContent = "☀️";
+// ── Theme handled by /static/theme.js ──────────────────────────────────────
+if (localStorage.getItem("nsebot-theme") === "light") document.getElementById("theme-toggle-btn").textContent = "☀️";
 
 // ── Architecture Modal Handlers ───────────────────────────────────────────
 const archModal = document.getElementById("arch-modal");

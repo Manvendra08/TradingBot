@@ -1,10 +1,9 @@
 /* ── Global Theme System — Swiss Modern Flat Architecture ── */
 /* Apply to all pages: index.html, paper.html, ai.html, contributors.html, etc. */
 
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Mono:wght@400;700&family=DM+Sans:wght@400;500;600&display=swap');
-
 /* ── Dark Theme (Default — Institutional Terminal) ── */
 :root {
+  color-scheme: dark;
   --bg: #090b0e;
   --surface: #10141a;
   --surface-2: #161c24;
@@ -64,6 +63,7 @@
 
 /* ── Light Theme (High-Contrast Clean Paper Terminal) ── */
 [data-theme="light"] {
+  color-scheme: light;
   --bg: #f8fafc;
   --surface: #ffffff;
   --surface-2: #f1f5f9;
@@ -993,13 +993,123 @@ button.primary:hover:not(:disabled) {
     -webkit-overflow-scrolling: touch !important;
   }
 
+  /* Compact Mobile Header + Native Popover Menu */
+  html.has-mobile-menu .header-nav,
+  html.has-mobile-menu .nav-links,
+  html.has-mobile-menu .nav-tabs {
+    display: none !important;
+  }
+
   /* Modals */
   .modal, .modal-content, .dialog {
     max-width: 95vw !important;
     width: 95vw !important;
     margin: 10px auto !important;
-    max-height: 90vh !important;
+    max-height: 90dvh !important;
     overflow-y: auto !important;
+  }
+}
+
+/* ── Mobile Navigation Popover & Touch Target Standards ── */
+html {
+  scroll-padding-top: calc(4.5rem + env(safe-area-inset-top, 0px));
+}
+
+.mobile-menu-trigger {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  min-block-size: 38px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-btn, 6px);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.mobile-menu-trigger .mobile-menu-active {
+  color: var(--accent);
+  font-weight: 700;
+}
+
+@media (max-width: 768px) {
+  .mobile-menu-trigger {
+    display: inline-flex;
+  }
+  header, .header-bar, .nav-bar {
+    padding-inline: max(10px, env(safe-area-inset-left, 0px)) max(10px, env(safe-area-inset-right, 0px));
+  }
+}
+
+.mobile-nav-popover[popover] {
+  position: fixed;
+  inset: auto;
+  inset-block-start: calc(3.75rem + env(safe-area-inset-top, 0px));
+  inset-inline: 12px;
+  margin: 0 auto;
+  inline-size: min(94dvw, 24rem);
+  max-block-size: calc(100dvh - 5rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 8px;
+  padding: 8px;
+  box-shadow: var(--shadow-elevation-high, 0 12px 32px rgba(0, 0, 0, 0.45));
+}
+
+.mobile-nav-popover::backdrop {
+  background: rgba(0, 0, 0, 0.45);
+}
+
+.mobile-nav-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+}
+
+.mobile-nav-list a {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-block-size: 44px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  color: var(--text);
+  text-decoration: none;
+  font-family: var(--sans);
+  font-size: 14px;
+  font-weight: 500;
+  border: 1px solid transparent;
+}
+
+.mobile-nav-list a:hover {
+  background: var(--surface-2);
+}
+
+.mobile-nav-list a[aria-current="page"] {
+  background: var(--surface-2);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 700;
+}
+
+@media (pointer: coarse), (max-width: 768px) {
+  :where(button, select, input:not([type="checkbox"], [type="radio"], [type="range"]), .btn, .segmented-btn, .subtab-btn, .hw-day-pill, .eq-tf-btn, label:has(input[type="checkbox"], input[type="radio"])) {
+    min-block-size: 44px;
+  }
+  :where(.segmented-btn, .hw-day-pill, .eq-tf-btn) {
+    min-inline-size: 44px;
+    padding-inline: 10px;
   }
 }
 
