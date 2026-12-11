@@ -937,11 +937,14 @@ def calculate_future_sl_target(
         if t1_dist < target_r_ratio * sl_dist:
             return None
 
+        min_t2_dist = max(2.5 * sl_dist, t1_dist + sl_dist)
         if len(opp_zones) > 1:
             next_edge = float(_zone_val(opp_zones[1], opp_edge_key, 0.0))
             t2 = next_edge - dir_sign * 0.05 * atr
+            if dir_sign * (t2 - t1) < max(0.5 * sl_dist, 0.25 * atr):
+                t2 = entry + dir_sign * min_t2_dist
         else:
-            t2 = entry + dir_sign * 2.5 * sl_dist
+            t2 = entry + dir_sign * min_t2_dist
 
         r_t1 = round(t1_dist / sl_dist, 2)
 

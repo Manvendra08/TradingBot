@@ -99,6 +99,25 @@ def test_short_is_mirror_of_long():
     assert plan["r_t1"] >= 1.4
 
 
+def test_t2_always_beyond_t1_when_single_opposing_zone_exceeds_2_5r():
+    # Single resistance far enough that T1 > 2.5R (mirrors ITC 10-Dec: entry=300.95, sl=296.45, t1=312.47)
+    zones = [
+        Zone(low=297.5, high=299.0, kind="SUPPORT", strength=3),
+        Zone(low=312.67, high=314.0, kind="RESISTANCE", strength=3),
+    ]
+    plan_long = calculate_future_sl_target(entry=300.95, side="LONG", zones=zones, atr=4.0)
+    assert plan_long is not None
+    assert plan_long["t2"] > plan_long["t1"] > 300.95
+
+    zones_short = [
+        Zone(low=301.0, high=302.5, kind="RESISTANCE", strength=3),
+        Zone(low=286.0, high=287.5, kind="SUPPORT", strength=3),
+    ]
+    plan_short = calculate_future_sl_target(entry=299.0, side="SHORT", zones=zones_short, atr=4.0)
+    assert plan_short is not None
+    assert plan_short["t2"] < plan_short["t1"] < 299.0
+
+
 def test_tight_support_sl_and_bluesky_fallback():
     # Entry tight to support (0.55x ATR) with no overhead resistance (breakout)
     zones = [Zone(low=994.0, high=998.0, kind="SUPPORT", strength=3)]
