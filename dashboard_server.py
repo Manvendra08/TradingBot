@@ -6140,11 +6140,20 @@ async def get_eod_live_data():
       - FII/DII and sector breadth
     """
     import pytz
-    from src.engine.eod_report_generator import _render_oi_chart_svg, _render_pcr_gauges_svg
+    from src.engine.eod_report_generator import (
+        _render_oi_chart_svg,
+        _render_pcr_gauges_svg,
+        compute_index_close_metrics,
+        compute_options_positioning,
+        format_close_delta,
+        get_eod_session_calendar,
+        get_verified_fii_dii_flows,
+    )
 
     IST = pytz.timezone("Asia/Kolkata")
     now_ist = datetime.now(timezone.utc).astimezone(IST)
-    date_display = now_ist.strftime("%d %b %Y")
+    cal = get_eod_session_calendar(now_ist)
+    date_display = cal["session_date_str"]
     now_display = now_ist.strftime("%H:%M:%S IST")
 
     # 1. Fetch latest scan record per symbol
@@ -6218,42 +6227,75 @@ async def get_eod_live_data():
 
     def _fmt_change(curr, prev):
         if curr is None or prev is None or prev == 0:
-            return {"pts": 0.0, "pct": 0.0, "str": "0.00 (0.00%)", "dir": "NEUTRAL"}
+            return {"pts": None, "pct": None, "str": "N/A", "dir": "MISSING"}
         pts = curr - prev
-        pct = (pts / prev) * 100
-        sign = "+" if pts > 0 else ""
-        direction = "BULLISH" if pts > 0 else ("BEARISH" if pts < 0 else "NEUTRAL")
-        return {"pts": pts, "pct": pct, "str": f"{sign}{pts:,.2f} ({sign}{pct:.2f}%)", "dir": direction}
+        pct = (pts / prev) * 100.0
+        pts_s, pct_s, direction = format_close_delta(pts, pct)
+        dir_map = {"UP": "BULLISH", "DOWN": "BEARISH", "FLAT": "NEUTRAL", "MISSING": "MISSING"}
+        return {"pts": pts, "pct": pct, "str": f"{pts_s} ({pct_s})", "dir": dir_map.get(direction, "NEUTRAL")}
+
+    from config.symbol_classes import is_market_open
+    is_equity_open = any(is_market_open(idx, now_ist) for idx in ("NIFTY", "BANKNIFTY", "SENSEX"))
 
     def _format_symbol_metrics(sym_data, sym_key):
         underlying = _sf(sym_data.get("underlying"))
         atm = _sf(sym_data.get("atm_strike"))
         mp = _sf(sym_data.get("max_pain"))
-        pcr = _sf(sym_data.get("pcr"), 1.0)
-        ce_delta = _sf(sym_data.get("ce_oi_change"))
-        pe_delta = _sf(sym_data.get("pe_oi_change"))
+        pcr = sym_data.get("pcr")
+        ce_delta = sym_data.get("ce_oi_change")
+        pe_delta = sym_data.get("pe_oi_change")
         tot_ce = int(sym_data.get("total_ce_oi") or 0)
         tot_pe = int(sym_data.get("total_pe_oi") or 0)
-
-        # Baseline previous close from DB
         prev_close_val = prev_close_map.get(sym_key)
+        session_low = None
+        session_high = None
+        close_source = "Scan DB"
+        missing_final_close = False
 
-        # Check real-time quote feed
-        lq = live_quotes.get(sym_key)
-        if lq and lq.get("price"):
-            # Use real-time live price if fresher/available
-            underlying = lq["price"]
-            if lq.get("prev_close"):
-                prev_close_val = lq["prev_close"]
-            # Recalculate ATM strike if needed
-            if atm == 0.0:
-                step = 100.0 if sym_key in ("BANKNIFTY", "SENSEX") else 50.0
-                atm = round(underlying / step) * step
+        if not is_equity_open and sym_key in ("NIFTY", "BANKNIFTY", "SENSEX"):
+            cls_m = compute_index_close_metrics(sym_key, cal["session_date"], cal["prev_session_date"])
+            if not cls_m["missing_final_close"]:
+                underlying = cls_m["close"]
+                prev_close_val = cls_m["prior_close"]
+                session_low = cls_m.get("low")
+                session_high = cls_m.get("high")
+                close_source = cls_m.get("source", "Exchange Daily Close")
+                day_chg = {
+                    "pts": cls_m["delta_pts"],
+                    "pct": cls_m["delta_pct"],
+                    "str": f"{cls_m['delta_pts_str']} ({cls_m['delta_pct_str']})",
+                    "dir": {"UP": "BULLISH", "DOWN": "BEARISH", "FLAT": "NEUTRAL"}.get(cls_m["direction"], "NEUTRAL"),
+                }
+            else:
+                missing_final_close = True
+                close_source = cls_m.get("flag_reason") or "MISSING FINAL CLOSE"
+                day_chg = {"pts": None, "pct": None, "str": "FLAGGED: MISSING FINAL CLOSE", "dir": "MISSING"}
+        else:
+            lq = live_quotes.get(sym_key)
+            if lq and lq.get("price"):
+                underlying = lq["price"]
+                if lq.get("prev_close"):
+                    prev_close_val = lq["prev_close"]
+                session_low = lq.get("low")
+                session_high = lq.get("high")
+                if atm == 0.0:
+                    step = 100.0 if sym_key in ("BANKNIFTY", "SENSEX") else 50.0
+                    atm = round(underlying / step) * step
+            day_chg = _fmt_change(underlying, prev_close_val)
 
-        # Calculate Day Change vs. Previous Close
-        day_chg = _fmt_change(underlying, prev_close_val)
+        # Authoritative options positioning (separate ATM, largest OI strikes, max pain scope)
+        pos_m = None
+        if sym_key in ("NIFTY", "BANKNIFTY", "SENSEX"):
+            pos_m = compute_options_positioning(sym_key, cal["session_date"], cal["prev_session_date"], spot_close=underlying)
+            if pos_m.get("expiry") != "N/A":
+                pcr = pos_m["pcr"]
+                ce_delta = pos_m["ce_oi_delta"]
+                pe_delta = pos_m["pe_oi_delta"]
+                if pos_m.get("atm_strike") is not None:
+                    atm = pos_m["atm_strike"]
+                if pos_m.get("max_pain") is not None:
+                    mp = pos_m["max_pain"]
 
-        # Calculate Intra-Scan Delta
         prev_scan_val = prev_scan_map.get(sym_key)
         intra_chg = _fmt_change(underlying, prev_scan_val)
 
@@ -6269,37 +6311,53 @@ async def get_eod_live_data():
             except Exception:
                 pass
 
-        if pcr < 0.75:
-            pcr_zone = "Oversold / Panic"
+        if pcr is None:
+            pcr_zone = "N/A"
+            pcr_badge = "neutral"
+        elif pcr < 0.75:
+            pcr_zone = "Low PCR"
             pcr_badge = "bearish"
         elif pcr < 0.95:
-            pcr_zone = "Bearish Skew"
+            pcr_zone = "Moderate Low"
             pcr_badge = "bearish"
         elif pcr <= 1.20:
-            pcr_zone = "Neutral Balance"
+            pcr_zone = "Balanced"
             pcr_badge = "neutral"
         else:
-            pcr_zone = "Bullish / Put Heavy"
+            pcr_zone = "Put Heavy"
             pcr_badge = "bullish"
 
         return {
             "symbol": sym_data.get("symbol", sym_key),
             "underlying": underlying,
-            "underlying_str": f"{underlying:,.2f}",
+            "underlying_str": f"{underlying:,.2f}" if (underlying and not missing_final_close) else "FLAGGED: MISSING",
+            "session_low": session_low,
+            "session_high": session_high,
+            "close_source": close_source,
+            "missing_final_close": missing_final_close,
             "atm_strike": atm,
             "atm_strike_str": f"{atm:,.0f}" if atm else "N/A",
             "max_pain": mp,
-            "max_pain_str": f"{mp:,.0f}" if mp else "N/A",
+            "max_pain_str": pos_m["max_pain_str"] if pos_m and pos_m.get("max_pain") is not None else (f"{mp:,.0f}" if mp else "N/A"),
             "pcr": pcr,
-            "pcr_str": f"{pcr:.4f}",
+            "pcr_str": f"{pcr:.2f}" if pcr is not None else "N/A",
             "pcr_zone": pcr_zone,
             "pcr_badge": pcr_badge,
             "ce_oi_change": ce_delta,
             "pe_oi_change": pe_delta,
+            "ce_oi_delta_str": pos_m["ce_oi_delta_str"] if pos_m else ("N/A" if ce_delta is None else f"{ce_delta:+,.0f}"),
+            "pe_oi_delta_str": pos_m["pe_oi_delta_str"] if pos_m else ("N/A" if pe_delta is None else f"{pe_delta:+,.0f}"),
+            "largest_call_oi_strike": pos_m["largest_call_oi_strike"] if pos_m else None,
+            "largest_put_oi_strike": pos_m["largest_put_oi_strike"] if pos_m else None,
+            "largest_oi_strikes_str": pos_m["largest_oi_strikes_str"] if pos_m else "N/A",
+            "strike_scope": pos_m["strike_scope"] if pos_m else "N/A",
+            "oi_unit": pos_m["oi_unit"] if pos_m else "shares (contract qty)",
+            "oi_delta_comparison": pos_m["oi_delta_comparison"] if pos_m else "N/A",
+            "expiry": pos_m["expiry"] if pos_m else (sym_data.get("expiry") or "N/A"),
             "total_ce_oi": tot_ce,
             "total_pe_oi": tot_pe,
-            "support": _sf(sym_data.get("support")),
-            "resistance": _sf(sym_data.get("resistance")),
+            "support": pos_m["largest_put_oi_strike"] if (pos_m and pos_m.get("largest_put_oi_strike")) else _sf(sym_data.get("support")),
+            "resistance": pos_m["largest_call_oi_strike"] if (pos_m and pos_m.get("largest_call_oi_strike")) else _sf(sym_data.get("resistance")),
             "verdict_label": sym_data.get("verdict_label") or "Neutral",
             "confidence": sym_data.get("confidence") or 50,
             "candle_1h": sym_data.get("candle_1h") or "NEUTRAL",
@@ -6319,10 +6377,6 @@ async def get_eod_live_data():
     bn_m = _format_symbol_metrics(bn, "BANKNIFTY")
     sensex_m = _format_symbol_metrics(sensex, "SENSEX")
     natgas_m = _format_symbol_metrics(natgas, "NATURALGAS")
-
-    # Check market open state
-    from config.symbol_classes import is_market_open
-    is_equity_open = any(is_market_open(idx, now_ist) for idx in ("NIFTY", "BANKNIFTY", "SENSEX"))
 
     # Process India VIX
     vix_quote = live_quotes.get("INDIAVIX")
@@ -6371,23 +6425,26 @@ async def get_eod_live_data():
     s_res_str = f"{sensex_m['resistance']:,.0f}" if sensex_m['resistance'] > 0 else f"{round((sensex_m['underlying'] or 82000)/1000)*1000:,.0f}"
 
     takeaways = [
-        f"<b>Index Stability:</b> NIFTY 50 trades at {nifty_m['underlying_str']} ({nifty_m['change']['str']}) with PCR at {nifty_m['pcr_str']} ({nifty_m['pcr_zone']}), indicating disciplined consolidation {n_supp_text}.",
-        f"<b>Derivatives Flow Dynamics:</b> Net CE flow of {nifty_m['ce_oi_change']:+,.0f} vs PE flow of {nifty_m['pe_oi_change']:+,.0f} reinforces ATM strike anchoring, while SENSEX shows heavy Call concentration defending {s_res_str}.",
-        f"<b>Max Pain Gravitational Axis:</b> NIFTY max pain rests at {nifty_m['max_pain_str']}, BANKNIFTY at {bn_m['max_pain_str']}, and SENSEX at {sensex_m['max_pain_str']}, keeping expiry settlement magnet tight within defined boundaries.",
-        f"<b>Tactical Desk Mandate:</b> Derivatives structure favors non-directional option selling (Iron Condor / Short Strangles) with defined wings, respecting 3H confirmation before initiating directional exposure.",
+        f"<b>Index Close:</b> NIFTY 50 closed at {nifty_m['underlying_str']} ({nifty_m['change']['str']}) with OI PCR at {nifty_m['pcr_str']} ({nifty_m['pcr_zone']}).",
+        f"<b>Options Positioning:</b> NIFTY Net CE Δ {nifty_m['ce_oi_delta_str']} vs PE Δ {nifty_m['pe_oi_delta_str']} ({nifty_m['strike_scope']}); largest Call/Put OI at {nifty_m['largest_oi_strikes_str']}.",
+        f"<b>Max Pain (Separate from S/R):</b> NIFTY {nifty_m['max_pain_str']}, BANKNIFTY {bn_m['max_pain_str']}, SENSEX {sensex_m['max_pain_str']}.",
+        f"<b>Institutional Flows:</b> {fii_dii['status']}.",
     ]
 
     # 5. Dynamic SCIR Context
     pcr_val = nifty_m["pcr"]
-    if pcr_val < 0.75:
-        scir_imp = "Elevated Call writing creates overhead resistance; Put unwinding reflects cautious sentiment. Realized volatility skew is tilted downward, requiring wider Put wing buffers."
-        scir_res = "Prioritize Bear Call Spreads or Delta-Neutral Iron Condors with asymmetric wing clearance. Enforce mechanical 0.50 delta-stop exits."
+    if pcr_val is None:
+        scir_imp = "Option chain positioning incomplete; skipping PCR-based volatility skew classification."
+        scir_res = "Wait for verified full-side chain coverage before sizing directional or delta-neutral structures."
+    elif pcr_val < 0.75:
+        scir_imp = "Low put/call OI ratio indicates heavier call OI than put OI across the reported strike scope."
+        scir_res = "Prioritize Bear Call Spreads or defined-risk Iron Condors anchored away from the largest call OI strike."
     elif pcr_val > 1.25:
-        scir_imp = f"Heavy Put accumulation provides solid floor support; Call short-covering risk could trigger rapid upside squeeze if spot breaches {nifty_m['resistance']:,.0f}."
-        scir_res = "Favor Bull Put Spreads or Jade Lizards with sold put tranches. Maintain dynamic trailing stops as spot challenges upper resistance boundaries."
+        scir_imp = f"Put-heavy OI concentration provides downside cushion below spot; watch {nifty_m['largest_oi_strikes_str']} for upside test."
+        scir_res = "Favor Bull Put Spreads or Jade Lizards with defined-risk wings."
     else:
-        scir_imp = f"Volatility skew remains balanced around ATM strikes ({nifty_m['atm_strike_str']}). Premiums are experiencing steady theta decay with gamma risk concentrated within ±50 points of spot."
-        scir_res = "Deploy delta-neutral multi-tranche structures (Iron Condor / Short Strangles). Enforce mechanical delta-stop (0.50 delta) exits and harvest optimal theta decay."
+        scir_imp = f"OI distribution remains balanced around ATM {nifty_m['atm_strike_str']} ({nifty_m['strike_scope']})."
+        scir_res = "Deploy defined-risk multi-tranche structures (Iron Condor / Short Strangles) and enforce mechanical delta-stop exits."
 
     scir = {
         "situation": f"Indices maintain disciplined range-bound containment following the latest scan. NIFTY spot ({nifty_m['underlying_str']}) anchors adjacent to ATM {nifty_m['atm_strike_str']}, while BANKNIFTY ({bn_m['underlying_str']}) displays {bn_m['verdict_label']} with PCR at {bn_m['pcr_str']}.",
@@ -6444,41 +6501,32 @@ async def get_eod_live_data():
         },
     ]
 
-    # 7. Institutional Flows & Sector Data
-    fii_dii = {
-        "fii_cash": "—",
-        "dii_cash": "—",
-        "net_combined": "—",
-        "fii_index_futures": "—",
-        "status": "Awaiting NSE EOD Release (Published ~19:30 IST)"
-    }
-    fii_row = _q("SELECT * FROM fii_positioning ORDER BY report_date DESC LIMIT 1")
-    if fii_row:
-        fr = fii_row[0]
-        f_cash = fr.get("fii_cash_net") or 0.0
-        d_cash = fr.get("dii_cash_net") or 0.0
+    # 7. Institutional Flows & Sector Data (strictly session-verified)
+    fii_info = get_verified_fii_dii_flows(cal["session_date"])
+    if fii_info["verified_for_session"]:
+        f_cash = fii_info["fii_cash_net"] or 0.0
+        d_cash = fii_info["dii_cash_net"] or 0.0
         net_comb = f_cash + d_cash
-        f_long = fr.get("fii_index_long") or 0
-        f_short = fr.get("fii_index_short") or 0
-        fut_net = f_long - f_short
-        r_date = fr.get("report_date") or ""
         fii_dii = {
-            "fii_cash": f"{'+' if f_cash >= 0 else ''}₹{f_cash:,.1f} Cr",
-            "dii_cash": f"{'+' if d_cash >= 0 else ''}₹{d_cash:,.1f} Cr",
-            "net_combined": f"{'+' if net_comb >= 0 else ''}₹{net_comb:,.1f} Cr",
-            "fii_index_futures": f"{'+' if fut_net >= 0 else ''}{fut_net:,} Contracts",
-            "status": f"Latest Released ({r_date}) • {'DII Absorption' if d_cash > abs(f_cash) else 'FII Selling Prevalent'}"
+            "verified_for_session": True,
+            "fii_cash": f"{f_cash:+,.1f} Cr",
+            "dii_cash": f"{d_cash:+,.1f} Cr",
+            "net_combined": f"{net_comb:+,.1f} Cr",
+            "fii_index_futures": "Provisional (NSE)",
+            "status": f"Verified {fii_info['session_date']} (Provisional, NSE)",
+        }
+    else:
+        fii_dii = {
+            "verified_for_session": False,
+            "fii_cash": f"Not verified ({cal['session_date_iso']})",
+            "dii_cash": f"Not verified ({cal['session_date_iso']})",
+            "net_combined": "Not verified",
+            "fii_index_futures": "—",
+            "status": fii_info["display"],
         }
 
-    # Live Sectoral Breadth
-    sectors = [
-        {"name": "NIFTY BANK", "change": "-1.43%", "status": "Profit Taking"},
-        {"name": "NIFTY IT", "change": "+2.19%", "status": "Accumulation"},
-        {"name": "NIFTY AUTO", "change": "-2.01%", "status": "Profit Taking"},
-        {"name": "NIFTY ENERGY", "change": "-2.08%", "status": "Profit Taking"},
-        {"name": "NIFTY METAL", "change": "-2.54%", "status": "Profit Taking"},
-        {"name": "NIFTY FMCG", "change": "-0.50%", "status": "Consolidating"},
-    ]
+    # Live / EOD Sectoral Breadth (strictly session_date vs prev_session_date when closed; never hardcoded stale numbers)
+    sectors = []
     try:
         sec_tickers = [
             ("NIFTY BANK", "%5ENSEBANK"),
@@ -6488,39 +6536,38 @@ async def get_eod_live_data():
             ("NIFTY METAL", "%5ECNXMETAL"),
             ("NIFTY FMCG", "%5ECNXFMCG"),
         ]
-        live_sectors = []
+        s_iso = cal["session_date_iso"]
+        p_iso = cal["prev_session_date_iso"]
         for s_name, s_ticker in sec_tickers:
             try:
-                s_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{s_ticker}?range=5d&interval=1d"
+                s_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{s_ticker}?range=10d&interval=1d"
                 s_req = urllib.request.Request(s_url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
-                with urllib.request.urlopen(s_req, timeout=2.0) as s_resp:
+                with urllib.request.urlopen(s_req, timeout=2.5) as s_resp:
                     s_d = json.loads(s_resp.read().decode("utf-8"))
                     s_res = s_d["chart"]["result"][0]
                     s_meta = s_res.get("meta", {})
-                    s_p = s_meta.get("regularMarketPrice")
                     s_quotes = s_res.get("indicators", {}).get("quote", [{}])[0]
                     s_closes = s_quotes.get("close", [])
                     s_ts = s_res.get("timestamp", [])
-                    s_prev = None
+                    by_dt = {}
                     for ts, c in zip(s_ts, s_closes):
                         if c is not None:
                             c_dt = datetime.fromtimestamp(ts, timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d")
-                            if c_dt < today_ist_str:
-                                s_prev = float(c)
-                    if s_prev is None:
-                        s_prev = s_meta.get("chartPreviousClose") or s_meta.get("previousClose")
-                    if s_p is None and s_closes:
-                        valid_c = [c for c in s_closes if c is not None]
-                        if valid_c:
-                            s_p = valid_c[-1]
-                    if s_p is not None and s_prev:
-                        s_pct = ((s_p - s_prev) / s_prev) * 100
+                            by_dt[c_dt] = float(c)
+                    if not is_equity_open:
+                        s_curr = by_dt.get(s_iso)
+                        s_prev = by_dt.get(p_iso)
+                    else:
+                        s_curr = s_meta.get("regularMarketPrice") or by_dt.get(s_iso)
+                        s_prev = by_dt.get(p_iso)
+                    if s_curr is not None and s_prev and s_prev > 0:
+                        s_pct = ((s_curr - s_prev) / s_prev) * 100.0
                         s_status = "Accumulation" if s_pct > 0.5 else ("Profit Taking" if s_pct < -1.0 else ("Steady" if s_pct > 0 else "Consolidating"))
-                        live_sectors.append({"name": s_name, "change": f"{s_pct:+.2f}%", "status": s_status})
+                        sectors.append({"name": s_name, "change": f"{s_pct:+.2f}%", "status": s_status})
+                    else:
+                        sectors.append({"name": s_name, "change": "N/A", "status": "Missing close"})
             except Exception:
-                pass
-        if len(live_sectors) >= 4:
-            sectors = live_sectors
+                sectors.append({"name": s_name, "change": "N/A", "status": "Unavailable"})
     except Exception:
         pass
 
@@ -6580,6 +6627,7 @@ async def get_eod_live_data():
     return JSONResponse({
         "status": "ok",
         "date_display": date_display,
+        "next_session_date": cal["next_session_date_str"],
         "now_display": now_display,
         "is_market_open": is_equity_open,
         "session_status": "LIVE INTRADAY" if is_equity_open else "EOD CLOSE",

@@ -1680,7 +1680,7 @@
         }
 
         function fmtOI(val) {
-            if (val === null || val === undefined || isNaN(val)) return '0';
+            if (val === null || val === undefined || isNaN(val)) return 'N/A';
             const num = Number(val);
             const sign = num > 0 ? '+' : '';
             if (Math.abs(num) >= 1000000) {
@@ -1705,7 +1705,10 @@
 
         function renderDeltaChips(ceDelta, peDelta) {
             function buildChip(type, delta) {
-                const d = Number(delta) || 0;
+                if (delta === null || delta === undefined || isNaN(delta)) {
+                    return `<span class="oi-chip neutral"><span class="chip-lbl">${type}</span> N/A</span>`;
+                }
+                const d = Number(delta);
                 let chipClass = 'neutral';
                 let arrow = '—';
 
@@ -1732,7 +1735,18 @@
         }
 
         function renderDivergenceCell(deltaVal, type, maxDelta) {
-            const val = Number(deltaVal) || 0;
+            if (deltaVal === null || deltaVal === undefined || isNaN(deltaVal)) {
+                return `
+                    <div class="divergence-cell">
+                        <div class="divergence-text">
+                            <span style="color: var(--text-dim); font-weight: 700;">N/A</span>
+                            <span style="color: var(--text-dim); font-size: 9.5px;">Skipped</span>
+                        </div>
+                        <div class="divergence-bar-track"></div>
+                    </div>
+                `;
+            }
+            const val = Number(deltaVal);
             const absVal = Math.abs(val);
             const pct = Math.min(100, Math.max(8, Math.round((absVal / (maxDelta || 1)) * 100)));
             let valColor = 'var(--text-dim)';
@@ -1803,7 +1817,7 @@
 
                 // Update Timestamps & Header
                 document.getElementById('header-scan-time').textContent = data.last_scan_time_str;
-                document.getElementById('memo-date').textContent = data.date_display;
+                document.getElementById('memo-date').textContent = data.next_session_date ? `${data.date_display} · Next: ${data.next_session_date}` : data.date_display;
                 document.getElementById('footer-sync-time').textContent = `Last Scan: ${data.last_scan_display}`;
 
                 // Dynamic Masthead Market Status
@@ -2043,15 +2057,15 @@
                     fiiContainer.innerHTML = `
                         <div class="fii-card">
                             <span class="sector-name">FII Net Cash</span>
-                            <span class="sector-val" style="color: var(--red);">${data.fii_dii.fii_cash}</span>
+                            <span class="sector-val">${data.fii_dii.fii_cash}</span>
                         </div>
                         <div class="fii-card">
                             <span class="sector-name">DII Net Cash</span>
-                            <span class="sector-val" style="color: var(--green);">${data.fii_dii.dii_cash}</span>
+                            <span class="sector-val">${data.fii_dii.dii_cash}</span>
                         </div>
                         <div class="fii-card">
-                            <span class="sector-name">Combined Cash</span>
-                            <span class="sector-val" style="color: var(--green);">${data.fii_dii.net_combined}</span>
+                            <span class="sector-name">Status</span>
+                            <span class="sector-val" style="font-size: 11px;">${data.fii_dii.status || data.fii_dii.net_combined}</span>
                         </div>
                     `;
                 }

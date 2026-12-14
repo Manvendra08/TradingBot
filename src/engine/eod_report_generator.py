@@ -7,22 +7,36 @@ and dispatches both the summary and document to Telegram.
 """
 
 import asyncio
-import re
 import logging
-from datetime import datetime, timezone
+import re
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytz
 from pydantic import BaseModel, Field
 
+from config.holidays import get_nse_holidays
+from config.settings import LOT_SIZES
 from src.fetchers.firecrawl_eod import fetch_firecrawl_eod_data
 from src.models.schema import get_conn
-from config.settings import LOT_SIZES
 
 log = logging.getLogger(__name__)
 
+IST_ZONE = ZoneInfo("Asia/Kolkata")
 IST = pytz.timezone("Asia/Kolkata")
 REPORTS_DIR = Path("docs/reports")
+EOD_INDICES = ("NIFTY", "BANKNIFTY", "SENSEX")
+INDEX_DISPLAY_NAMES = {
+    "NIFTY": "NIFTY 50",
+    "BANKNIFTY": "BANKNIFTY",
+    "SENSEX": "SENSEX",
+}
+_YAHOO_INDEX_TICKERS = {
+    "NIFTY": "%5ENSEI",
+    "BANKNIFTY": "%5ENSEBANK",
+    "SENSEX": "%5EBSESN",
+}
 
 
 # ── Pydantic schema for structured LLM output (Compact Mobile Summary) ───────
@@ -63,47 +77,810 @@ class EODMarketReport(BaseModel):
     )
 
 
-# ── Data collection helpers ─────────────────────────────────────────────────
+# ── Verified EOD Calendar, Final Closes & Options Positioning Helpers ──────────
+
+def is_exchange_trading_day(d: date) -> bool:
+    """Return True if `d` is a regular NSE/BSE trading day (Mon-Fri, non-holiday)."""
+    return d.weekday() < 5 and d not in get_nse_holidays(d.year)
+
+
+def get_eod_session_calendar(
+    reference_dt: datetime | None = None,
+    session_date_override: date | None = None,
+) -> dict:
+    """Resolve `session_date`, `prev_session_date`, `next_session_date`, and IST timestamp."""
+    if reference_dt is None:
+        now_ist = datetime.now(IST_ZONE)
+    elif reference_dt.tzinfo is None:
+        now_ist = reference_dt.replace(tzinfo=IST_ZONE)
+    else:
+        now_ist = reference_dt.astimezone(IST_ZONE)
+
+    if session_date_override is not None:
+        session_d = session_date_override
+    else:
+        session_d = now_ist.date()
+        while not is_exchange_trading_day(session_d):
+            session_d -= timedelta(days=1)
+
+    prev_d = session_d - timedelta(days=1)
+    while not is_exchange_trading_day(prev_d):
+        prev_d -= timedelta(days=1)
+
+    next_d = session_d + timedelta(days=1)
+    while not is_exchange_trading_day(next_d):
+        next_d += timedelta(days=1)
+
+    return {
+        "session_date": session_d,
+        "prev_session_date": prev_d,
+        "next_session_date": next_d,
+        "session_date_str": session_d.strftime("%d %b %Y"),
+        "session_date_iso": session_d.isoformat(),
+        "prev_session_date_str": prev_d.strftime("%d %b %Y"),
+        "prev_session_date_iso": prev_d.isoformat(),
+        "next_session_date_str": next_d.strftime("%d %b %Y"),
+        "next_session_date_iso": next_d.isoformat(),
+        "generated_at_ist": now_ist.strftime("%d %b %Y, %H:%M:%S"),
+        "generated_at_iso": now_ist.isoformat(),
+    }
+
+
+def fetch_final_index_bars(symbol: str, session_date: date, prev_session_date: date) -> list[dict]:
+    """Fetch daily cash-index OHLC bars keyed by Asia/Kolkata trading date.
+
+    Primary: Zerodha Kite daily historical candles.
+    Fallback: Yahoo Finance 1d chart series (matching IST dates only).
+    Never uses intraday/live quotes as final daily bars unless date/close is final.
+    """
+    sym = symbol.strip().upper()
+    bars: list[dict] = []
+    from_dt = datetime.combine(prev_session_date - timedelta(days=3), datetime.min.time(), tzinfo=IST_ZONE)
+    to_dt = datetime.combine(session_date, datetime.max.time(), tzinfo=IST_ZONE)
+
+    try:
+        from src.fetchers.kite_fetcher import get_kite_data_client
+        kc = get_kite_data_client()
+        if kc.is_authenticated():
+            token = kc._STATIC_INDEX_TOKENS.get(sym)
+            if token:
+                df = kc.get_historical_candles(
+                    instrument_token=token,
+                    interval="day",
+                    from_date=from_dt,
+                    to_date=to_dt,
+                )
+                if df is not None and not df.empty:
+                    for idx_ts, row in df.iterrows():
+                        dt_val = row.get("date") if "date" in row else idx_ts
+                        if hasattr(dt_val, "to_pydatetime"):
+                            dt_val = dt_val.to_pydatetime()
+                        if isinstance(dt_val, datetime):
+                            bar_date = (
+                                dt_val.astimezone(IST_ZONE).date()
+                                if dt_val.tzinfo
+                                else dt_val.date()
+                            )
+                        elif isinstance(dt_val, date):
+                            bar_date = dt_val
+                        else:
+                            bar_date = date.fromisoformat(str(dt_val)[:10])
+                        bars.append({
+                            "date": bar_date,
+                            "open": float(row["open"]),
+                            "high": float(row["high"]),
+                            "low": float(row["low"]),
+                            "close": float(row["close"]),
+                            "source": "Kite historical daily",
+                        })
+                    if bars:
+                        return bars
+    except Exception as exc:
+        log.debug("[eod_report] Kite daily bar fetch failed for %s: %s", sym, exc)
+
+    ticker = _YAHOO_INDEX_TICKERS.get(sym)
+    if ticker:
+        try:
+            import json
+            import urllib.request
+            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?range=15d&interval=1d"
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=4.0) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            res = payload["chart"]["result"][0]
+            ts_list = res.get("timestamp") or []
+            q = (res.get("indicators") or {}).get("quote", [{}])[0]
+            opens = q.get("open") or []
+            highs = q.get("high") or []
+            lows = q.get("low") or []
+            closes = q.get("close") or []
+            for ts, o, h, l, c in zip(ts_list, opens, highs, lows, closes):
+                if c is None:
+                    continue
+                bar_date = datetime.fromtimestamp(ts, IST_ZONE).date()
+                bars.append({
+                    "date": bar_date,
+                    "open": float(o if o is not None else c),
+                    "high": float(h if h is not None else c),
+                    "low": float(l if l is not None else c),
+                    "close": float(c),
+                    "source": "Yahoo Finance 1d",
+                })
+        except Exception as exc:
+            log.debug("[eod_report] Yahoo daily bar fetch failed for %s: %s", sym, exc)
+    return bars
+
+
+def format_close_delta(delta_pts: float | None, delta_pct: float | None) -> tuple[str, str, str]:
+    """Format signed point and percentage change per Rules 1 & 2.
+
+    Returns (pts_str, pct_str, direction) where direction is UP | DOWN | FLAT | MISSING.
+    When delta_pct rounds to 0.00%, distinguishes small gains/losses via signed points
+    and labels as 'effectively flat' with signed percentage.
+    """
+    if delta_pts is None or delta_pct is None:
+        return "MISSING", "N/A", "MISSING"
+
+    pts_str = f"{delta_pts:+.2f}" if delta_pts != 0 else "0.00"
+    rounded_pct = round(delta_pct, 2)
+    if rounded_pct == 0.0:
+        if delta_pts == 0.0:
+            return "0.00", "0.00% (no change)", "FLAT"
+        pct_sign = "+" if delta_pts > 0 else "-"
+        return pts_str, f"effectively flat ({pct_sign}0.00%)", "FLAT"
+
+    return pts_str, f"{delta_pct:+.2f}%", ("UP" if delta_pts > 0 else "DOWN")
+
+
+def compute_index_close_metrics(
+    symbol: str,
+    session_date: date,
+    prev_session_date: date,
+    daily_bars: list[dict] | None = None,
+) -> dict:
+    """Compute final cash-index close, Δ pts, Δ%, and session low-high strictly from session & prior bars."""
+    sym = symbol.strip().upper()
+    bars = daily_bars if daily_bars is not None else fetch_final_index_bars(sym, session_date, prev_session_date)
+
+    by_date: dict[date, dict] = {}
+    for b in bars:
+        b_date = b.get("date")
+        if isinstance(b_date, str):
+            b_date = date.fromisoformat(b_date[:10])
+        elif isinstance(b_date, datetime):
+            b_date = b_date.astimezone(IST_ZONE).date() if b_date.tzinfo else b_date.date()
+        if isinstance(b_date, date):
+            by_date[b_date] = b
+
+    curr_bar = by_date.get(session_date)
+    prev_bar = by_date.get(prev_session_date)
+
+    curr_close = float(curr_bar["close"]) if curr_bar and curr_bar.get("close") is not None else None
+    prev_close = float(prev_bar["close"]) if prev_bar and prev_bar.get("close") is not None else None
+
+    if curr_close is None or prev_close is None or curr_close <= 0 or prev_close <= 0:
+        missing_parts = []
+        if curr_close is None or curr_close <= 0:
+            missing_parts.append(f"final close missing for {session_date.isoformat()}")
+        if prev_close is None or prev_close <= 0:
+            missing_parts.append(f"prior close missing for {prev_session_date.isoformat()}")
+        return {
+            "symbol": sym,
+            "display_name": INDEX_DISPLAY_NAMES.get(sym, sym),
+            "session_date": session_date.isoformat(),
+            "prev_session_date": prev_session_date.isoformat(),
+            "close": curr_close,
+            "prior_close": prev_close,
+            "low": float(curr_bar["low"]) if curr_bar and curr_bar.get("low") is not None else None,
+            "high": float(curr_bar["high"]) if curr_bar and curr_bar.get("high") is not None else None,
+            "delta_pts": None,
+            "delta_pct": None,
+            "close_str": f"{curr_close:,.2f}" if curr_close else "FLAGGED: MISSING FINAL CLOSE",
+            "delta_pts_str": "FLAGGED",
+            "delta_pct_str": "N/A",
+            "range_str": "N/A",
+            "direction": "MISSING",
+            "missing_final_close": True,
+            "flag_reason": "; ".join(missing_parts),
+            "source": (curr_bar or prev_bar or {}).get("source", "Unavailable"),
+        }
+
+    low_val = float(curr_bar["low"]) if curr_bar.get("low") is not None else None
+    high_val = float(curr_bar["high"]) if curr_bar.get("high") is not None else None
+    delta_pts = curr_close - prev_close
+    delta_pct = (100.0 * delta_pts) / prev_close
+    pts_str, pct_str, direction = format_close_delta(delta_pts, delta_pct)
+    range_str = f"{low_val:,.2f}–{high_val:,.2f}" if (low_val is not None and high_val is not None) else "N/A"
+
+    return {
+        "symbol": sym,
+        "display_name": INDEX_DISPLAY_NAMES.get(sym, sym),
+        "session_date": session_date.isoformat(),
+        "prev_session_date": prev_session_date.isoformat(),
+        "close": curr_close,
+        "prior_close": prev_close,
+        "low": low_val,
+        "high": high_val,
+        "delta_pts": delta_pts,
+        "delta_pct": delta_pct,
+        "close_str": f"{curr_close:,.2f}",
+        "delta_pts_str": pts_str,
+        "delta_pct_str": pct_str,
+        "range_str": range_str,
+        "direction": direction,
+        "missing_final_close": False,
+        "flag_reason": None,
+        "source": curr_bar.get("source", "Exchange Daily Close"),
+    }
+
+
+def _compute_max_pain_from_rows(rows: list[dict]) -> float | None:
+    """Calculate max pain across the exact strike set present in `rows`."""
+    strikes = sorted({float(r["strike"]) for r in rows if r.get("strike") is not None})
+    if not strikes:
+        return None
+    ce_oi: dict[float, float] = {}
+    pe_oi: dict[float, float] = {}
+    for r in rows:
+        k = float(r["strike"])
+        oi_val = r.get("oi")
+        if oi_val is None:
+            continue
+        if str(r.get("option_type")).upper() == "CE":
+            ce_oi[k] = ce_oi.get(k, 0.0) + float(oi_val)
+        elif str(r.get("option_type")).upper() == "PE":
+            pe_oi[k] = pe_oi.get(k, 0.0) + float(oi_val)
+    if not ce_oi and not pe_oi:
+        return None
+
+    best_strike = None
+    min_pain = float("inf")
+    for s_test in strikes:
+        pain = 0.0
+        for k, oi_v in ce_oi.items():
+            if s_test > k:
+                pain += (s_test - k) * oi_v
+        for k, oi_v in pe_oi.items():
+            if s_test < k:
+                pain += (k - s_test) * oi_v
+        if pain < min_pain:
+            min_pain = pain
+            best_strike = s_test
+    return best_strike
+
+
+def _fetch_session_chain_rows(symbol: str, target_date: date, expiry_filter: str | None = None) -> list[dict]:
+    """Load the final option_chain_snapshots timestamp on `target_date` (IST) for `symbol`."""
+    target_iso = target_date.isoformat()
+    with get_conn(read_only=True) as conn:
+        try:
+            if expiry_filter:
+                ts_row = conn.execute(
+                    """
+                    SELECT MAX(fetched_at) AS max_fa
+                    FROM option_chain_snapshots
+                    WHERE symbol = ? AND date(fetched_at, '+05:30') = ? AND expiry = ?
+                    """,
+                    (symbol.upper(), target_iso, expiry_filter),
+                ).fetchone()
+                max_fa = ts_row["max_fa"] if ts_row else None
+                if not max_fa:
+                    return []
+                rows = conn.execute(
+                    """
+                    SELECT * FROM option_chain_snapshots
+                    WHERE symbol = ? AND fetched_at = ? AND expiry = ?
+                    ORDER BY strike, option_type
+                    """,
+                    (symbol.upper(), max_fa, expiry_filter),
+                ).fetchall()
+                return [dict(r) for r in rows]
+
+            ts_row = conn.execute(
+                """
+                SELECT fetched_at, expiry
+                FROM option_chain_snapshots
+                WHERE symbol = ? AND date(fetched_at, '+05:30') = ?
+                ORDER BY fetched_at DESC, expiry ASC
+                LIMIT 1
+                """,
+                (symbol.upper(), target_iso),
+            ).fetchone()
+            if not ts_row:
+                return []
+            rows = conn.execute(
+                """
+                SELECT * FROM option_chain_snapshots
+                WHERE symbol = ? AND fetched_at = ? AND expiry = ?
+                ORDER BY strike, option_type
+                """,
+                (symbol.upper(), ts_row["fetched_at"], ts_row["expiry"]),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        except Exception as exc:
+            log.debug("[eod_report] Chain fetch failed for %s (%s): %s", symbol, target_iso, exc)
+            return []
+
+
+def compute_options_positioning(
+    symbol: str,
+    session_date: date,
+    prev_session_date: date,
+    current_rows: list[dict] | None = None,
+    prev_rows: list[dict] | None = None,
+    spot_close: float | None = None,
+    is_full_chain: bool = False,
+) -> dict:
+    """Compute Rules 3 & 4 compliant options positioning.
+
+    - Same expiry, timestamp, units, and strike scope for both sides.
+    - 'N/A' for missing or zero PCR denominator; never converts missing data to 0.
+    - Compares OI snapshots only on matching expiry and identical strike scope; skips OI deltas otherwise.
+    - Keeps ATM, largest total OI strike, largest OI addition strike, and max pain strictly separate.
+    """
+    sym = symbol.strip().upper()
+    curr = current_rows if current_rows is not None else _fetch_session_chain_rows(sym, session_date)
+    if not curr:
+        return {
+            "symbol": sym,
+            "display_name": INDEX_DISPLAY_NAMES.get(sym, sym),
+            "expiry": "N/A",
+            "snapshot_ist": "N/A",
+            "source": "N/A",
+            "strike_scope": "N/A",
+            "oi_unit": "shares (contract qty)",
+            "pcr": None,
+            "pcr_str": "N/A",
+            "ce_oi_delta": None,
+            "pe_oi_delta": None,
+            "ce_oi_delta_str": "N/A",
+            "pe_oi_delta_str": "N/A",
+            "oi_delta_comparison": f"Skipped — no final snapshot for {session_date.isoformat()}",
+            "atm_strike": None,
+            "largest_call_oi_strike": None,
+            "largest_call_oi": None,
+            "largest_put_oi_strike": None,
+            "largest_put_oi": None,
+            "largest_oi_strikes_str": "N/A",
+            "largest_call_oi_add_strike": None,
+            "largest_call_oi_add": None,
+            "largest_put_oi_add_strike": None,
+            "largest_put_oi_add": None,
+            "max_pain": None,
+            "max_pain_str": "N/A",
+            "max_pain_scope": "N/A",
+            "sum_ce_oi": None,
+            "sum_pe_oi": None,
+        }
+
+    expiry = str(curr[0].get("expiry") or "N/A")
+    source = str(curr[0].get("fetcher_source") or curr[0].get("source") or "unknown")
+    fetched_at = str(curr[0].get("fetched_at") or "")
+    snapshot_ist = "N/A"
+    if fetched_at:
+        try:
+            dt = datetime.fromisoformat(fetched_at.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            snapshot_ist = dt.astimezone(IST_ZONE).strftime("%d %b %Y %H:%M IST")
+        except Exception:
+            snapshot_ist = fetched_at
+
+    strikes = sorted({float(r["strike"]) for r in curr if r.get("strike") is not None})
+    full_chain_flag = bool(is_full_chain or len(strikes) > 45)
+    if full_chain_flag:
+        strike_scope = f"Full-chain ({len(strikes)} strikes)"
+        mp_scope = "full-chain"
+    else:
+        half = max(1, (len(strikes) - 1) // 2) if strikes else 0
+        strike_scope = f"Filtered (ATM ±{half}, {len(strikes)} strikes)"
+        mp_scope = f"subset-based ({len(strikes)} strikes)"
+
+    ce_rows = [r for r in curr if str(r.get("option_type")).upper() == "CE" and r.get("oi") is not None]
+    pe_rows = [r for r in curr if str(r.get("option_type")).upper() == "PE" and r.get("oi") is not None]
+
+    # PCR only if both sides have identical strike coverage and valid positive CE OI
+    ce_strikes_valid = {float(r["strike"]) for r in ce_rows}
+    pe_strikes_valid = {float(r["strike"]) for r in pe_rows}
+    common_strikes = ce_strikes_valid & pe_strikes_valid
+
+    sum_ce_oi = sum(float(r["oi"]) for r in ce_rows) if ce_rows else None
+    sum_pe_oi = sum(float(r["oi"]) for r in pe_rows) if pe_rows else None
+
+    if (
+        sum_ce_oi is not None
+        and sum_pe_oi is not None
+        and sum_ce_oi > 0
+        and common_strikes
+        and ce_strikes_valid == pe_strikes_valid
+    ):
+        pcr: float | None = sum_pe_oi / sum_ce_oi
+        pcr_str = f"{pcr:.2f}"
+    else:
+        pcr = None
+        pcr_str = "N/A"
+
+    # Separate fields: ATM, largest total OI, largest OI addition
+    ref_spot = spot_close if spot_close is not None else curr[0].get("underlying_price")
+    atm_strike = None
+    if ref_spot is not None and strikes:
+        atm_strike = min(strikes, key=lambda k: abs(k - float(ref_spot)))
+
+    largest_ce_row = max(ce_rows, key=lambda r: float(r["oi"])) if ce_rows else None
+    largest_pe_row = max(pe_rows, key=lambda r: float(r["oi"])) if pe_rows else None
+    largest_call_oi_strike = float(largest_ce_row["strike"]) if largest_ce_row else None
+    largest_call_oi = float(largest_ce_row["oi"]) if largest_ce_row else None
+    largest_put_oi_strike = float(largest_pe_row["strike"]) if largest_pe_row else None
+    largest_put_oi = float(largest_pe_row["oi"]) if largest_pe_row else None
+
+    ce_add_rows = [r for r in ce_rows if r.get("oi_change") is not None]
+    pe_add_rows = [r for r in pe_rows if r.get("oi_change") is not None]
+    top_ce_add = max(ce_add_rows, key=lambda r: float(r["oi_change"])) if ce_add_rows else None
+    top_pe_add = max(pe_add_rows, key=lambda r: float(r["oi_change"])) if pe_add_rows else None
+    largest_call_oi_add_strike = float(top_ce_add["strike"]) if top_ce_add else None
+    largest_call_oi_add = float(top_ce_add["oi_change"]) if top_ce_add else None
+    largest_put_oi_add_strike = float(top_pe_add["strike"]) if top_pe_add else None
+    largest_put_oi_add = float(top_pe_add["oi_change"]) if top_pe_add else None
+
+    # Compare against prior session final snapshot ONLY on matching expiry & strike scope
+    prev = prev_rows if prev_rows is not None else _fetch_session_chain_rows(sym, prev_session_date, expiry_filter=expiry)
+    ce_oi_delta: float | None = None
+    pe_oi_delta: float | None = None
+    oi_delta_comparison = f"Skipped — no matching prior-session ({prev_session_date.isoformat()}) snapshot for expiry {expiry}"
+
+    if prev:
+        prev_expiries = {str(r.get("expiry") or "") for r in prev}
+        prev_ce = [r for r in prev if str(r.get("option_type")).upper() == "CE" and r.get("oi") is not None]
+        prev_pe = [r for r in prev if str(r.get("option_type")).upper() == "PE" and r.get("oi") is not None]
+        prev_ce_strikes = {float(r["strike"]) for r in prev_ce}
+        prev_pe_strikes = {float(r["strike"]) for r in prev_pe}
+
+        if prev_expiries != {expiry}:
+            oi_delta_comparison = f"Skipped — prior-session snapshot expiry mismatch ({prev_expiries} vs {expiry})"
+        elif not strikes or ce_strikes_valid != set(strikes) or pe_strikes_valid != set(strikes):
+            oi_delta_comparison = "Skipped — current snapshot has incomplete CE/PE strike coverage"
+        elif prev_ce_strikes != set(strikes) or prev_pe_strikes != set(strikes):
+            oi_delta_comparison = f"Skipped — strike scope differs vs prior session ({prev_session_date.isoformat()})"
+        else:
+            prev_sum_ce = sum(float(r["oi"]) for r in prev_ce)
+            prev_sum_pe = sum(float(r["oi"]) for r in prev_pe)
+            ce_oi_delta = float(sum_ce_oi) - prev_sum_ce
+            pe_oi_delta = float(sum_pe_oi) - prev_sum_pe
+            oi_delta_comparison = f"Compared vs prior session ({prev_session_date.isoformat()}) final snapshot (matching expiry & strike scope)"
+
+    max_pain_val = _compute_max_pain_from_rows(curr)
+    max_pain_str = f"{max_pain_val:,.0f} ({mp_scope})" if max_pain_val is not None else "N/A"
+    call_k_str = f"{largest_call_oi_strike:,.0f}" if largest_call_oi_strike is not None else "N/A"
+    put_k_str = f"{largest_put_oi_strike:,.0f}" if largest_put_oi_strike is not None else "N/A"
+
+    return {
+        "symbol": sym,
+        "display_name": INDEX_DISPLAY_NAMES.get(sym, sym),
+        "expiry": expiry,
+        "snapshot_ist": snapshot_ist,
+        "source": source,
+        "strike_scope": strike_scope,
+        "is_full_chain": full_chain_flag,
+        "oi_unit": "shares (contract qty)",
+        "pcr": pcr,
+        "pcr_str": pcr_str,
+        "ce_oi_delta": ce_oi_delta,
+        "pe_oi_delta": pe_oi_delta,
+        "ce_oi_delta_str": _fmt_oi(ce_oi_delta) if ce_oi_delta is not None else "N/A",
+        "pe_oi_delta_str": _fmt_oi(pe_oi_delta) if pe_oi_delta is not None else "N/A",
+        "oi_delta_comparison": oi_delta_comparison,
+        "atm_strike": atm_strike,
+        "largest_call_oi_strike": largest_call_oi_strike,
+        "largest_call_oi": largest_call_oi,
+        "largest_put_oi_strike": largest_put_oi_strike,
+        "largest_put_oi": largest_put_oi,
+        "largest_oi_strikes_str": f"{call_k_str} / {put_k_str}",
+        "largest_call_oi_add_strike": largest_call_oi_add_strike,
+        "largest_call_oi_add": largest_call_oi_add,
+        "largest_put_oi_add_strike": largest_put_oi_add_strike,
+        "largest_put_oi_add": largest_put_oi_add,
+        "max_pain": max_pain_val,
+        "max_pain_str": max_pain_str,
+        "max_pain_scope": mp_scope,
+        "sum_ce_oi": sum_ce_oi,
+        "sum_pe_oi": sum_pe_oi,
+    }
+
+
+def get_verified_fii_dii_flows(session_date: date) -> dict:
+    """Return FII/DII cash flows strictly verified against `session_date`.
+
+    Never presents a prior-session flow as current; labels any older flow with its actual date.
+    """
+    session_iso = session_date.isoformat()
+    with get_conn(read_only=True) as conn:
+        try:
+            exact = conn.execute(
+                "SELECT fii_cash_net, dii_cash_net, report_date FROM fii_positioning WHERE report_date = ?",
+                (session_iso,),
+            ).fetchone()
+            if exact and (exact["fii_cash_net"] is not None or exact["dii_cash_net"] is not None):
+                f_val = float(exact["fii_cash_net"]) if exact["fii_cash_net"] is not None else None
+                d_val = float(exact["dii_cash_net"]) if exact["dii_cash_net"] is not None else None
+                return {
+                    "verified_for_session": True,
+                    "session_date": session_iso,
+                    "report_date": str(exact["report_date"]),
+                    "fii_cash_net": f_val,
+                    "dii_cash_net": d_val,
+                    "status": "Provisional",
+                    "source": "NSE India (fiidiiTradeReact)",
+                    "display": (
+                        f"{session_iso}: FII {f'{f_val:+,.2f}' if f_val is not None else 'N/A'} ₹ Cr, "
+                        f"DII {f'{d_val:+,.2f}' if d_val is not None else 'N/A'} ₹ Cr (Provisional, NSE India)"
+                    ),
+                    "prior_note": None,
+                }
+
+            older = conn.execute(
+                "SELECT fii_cash_net, dii_cash_net, report_date FROM fii_positioning ORDER BY report_date DESC LIMIT 1"
+            ).fetchone()
+            prior_note = None
+            if older:
+                o_date = str(older["report_date"])
+                o_fii = float(older["fii_cash_net"]) if older["fii_cash_net"] is not None else None
+                o_dii = float(older["dii_cash_net"]) if older["dii_cash_net"] is not None else None
+                prior_note = (
+                    f"Latest prior verified ({o_date}): "
+                    f"FII {f'{o_fii:+,.2f}' if o_fii is not None else 'N/A'} ₹ Cr, "
+                    f"DII {f'{o_dii:+,.2f}' if o_dii is not None else 'N/A'} ₹ Cr"
+                )
+            return {
+                "verified_for_session": False,
+                "session_date": session_iso,
+                "report_date": None,
+                "fii_cash_net": None,
+                "dii_cash_net": None,
+                "status": "Unverified",
+                "source": "NSE India",
+                "display": f"Not verified for {session_iso}" + (f" ({prior_note})" if prior_note else ""),
+                "prior_note": prior_note,
+            }
+        except Exception as exc:
+            log.debug("[eod_report] Could not fetch fii_positioning: %s", exc)
+    return {
+        "verified_for_session": False,
+        "session_date": session_iso,
+        "report_date": None,
+        "fii_cash_net": None,
+        "dii_cash_net": None,
+        "status": "Unverified",
+        "source": "NSE India",
+        "display": f"Not verified for {session_iso}",
+        "prior_note": None,
+    }
+
+
+def _fetch_verified_sector_movers(session_date: date, prev_session_date: date) -> tuple[str, str]:
+    """Fetch cash-index sector moves strictly from `session_date` vs `prev_session_date` daily bars."""
+    import json
+    import urllib.request
+
+    sec_tickers = [
+        ("NIFTY IT", "%5ECNXIT"),
+        ("NIFTY BANK", "%5ENSEBANK"),
+        ("NIFTY AUTO", "%5ECNXAUTO"),
+        ("NIFTY ENERGY", "%5ECNXENERGY"),
+        ("NIFTY METAL", "%5ECNXMETAL"),
+        ("NIFTY FMCG", "%5ECNXFMCG"),
+    ]
+    movers: list[tuple[str, float]] = []
+    for s_name, s_ticker in sec_tickers:
+        try:
+            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{s_ticker}?range=10d&interval=1d"
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=2.5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            res = data["chart"]["result"][0]
+            ts_list = res.get("timestamp") or []
+            closes = (res.get("indicators") or {}).get("quote", [{}])[0].get("close") or []
+            by_d = {}
+            for ts, c in zip(ts_list, closes):
+                if c is not None:
+                    by_d[datetime.fromtimestamp(ts, IST_ZONE).date()] = float(c)
+            if session_date in by_d and prev_session_date in by_d and by_d[prev_session_date] > 0:
+                pct = ((by_d[session_date] - by_d[prev_session_date]) / by_d[prev_session_date]) * 100.0
+                movers.append((s_name, pct))
+        except Exception:
+            pass
+
+    if not movers:
+        return "N/A (sector closes unverified)", "N/A (sector closes unverified)"
+    movers.sort(key=lambda x: x[1], reverse=True)
+    leaders = ", ".join(f"{n} ({p:+.2f}%)" for n, p in movers[:2] if p > 0) or f"{movers[0][0]} ({movers[0][1]:+.2f}%)"
+    laggards = ", ".join(f"{n} ({p:+.2f}%)" for n, p in reversed(movers[-2:]) if p < 0) or f"{movers[-1][0]} ({movers[-1][1]:+.2f}%)"
+    return leaders, laggards
+
+
+def build_next_session_playbook(closes: dict[str, dict], positioning: dict[str, dict]) -> list[str]:
+    """Construct next-session levels from session high/low and largest OI concentrations.
+
+    Keeps Max Pain strictly separate from price support and resistance.
+    """
+    lines = []
+    for sym in EOD_INDICES:
+        c = closes.get(sym, {})
+        p = positioning.get(sym, {})
+        hi = c.get("high")
+        lo = c.get("low")
+        call_k = p.get("largest_call_oi_strike")
+        put_k = p.get("largest_put_oi_strike")
+        expiry = p.get("expiry")
+
+        above_lvl = f"{hi:,.2f}" if hi is not None else (f"{call_k:,.0f}" if call_k is not None else "N/A")
+        above_why = "session high" if hi is not None else "largest call OI concentration"
+        if call_k is not None and hi is not None:
+            above_why = f"session high; largest call OI strike at {call_k:,.0f}"
+
+        below_lvl = f"{lo:,.2f}" if lo is not None else (f"{put_k:,.0f}" if put_k is not None else "N/A")
+        below_why = "session low" if lo is not None else "largest put OI concentration"
+        if put_k is not None and lo is not None:
+            below_why = f"session low; largest put OI strike at {put_k:,.0f}"
+
+        if sym == "NIFTY":
+            exp_part = f" Expiry: {expiry}." if expiry and expiry != "N/A" else ""
+            lines.append(
+                f"- NIFTY: Above {above_lvl} ({above_why}), watch for sustained follow-through toward next call OI concentration. "
+                f"Below {below_lvl} ({below_why}), watch {put_k:,.0f} (largest put OI) as next price test.{exp_part}"
+                if put_k is not None
+                else f"- NIFTY: Above {above_lvl} ({above_why}), watch for sustained follow-through. Below {below_lvl} ({below_why}), watch next price support.{exp_part}"
+            )
+        else:
+            lines.append(
+                f"- {sym}: Above {above_lvl} ({above_why}), watch for upside breakout acceptance. "
+                f"Below {below_lvl} ({below_why}), watch for downside range expansion."
+            )
+    return lines
+
+
+def build_eod_intelligence_payload(
+    session_date_override: date | None = None,
+    daily_bars_by_symbol: dict[str, list[dict]] | None = None,
+    chain_rows_by_symbol: dict[str, list[dict]] | None = None,
+    prev_chain_rows_by_symbol: dict[str, list[dict]] | None = None,
+    fii_override: dict | None = None,
+    sector_movers: tuple[str, str] | None = None,
+    macro_events: dict | None = None,
+    now_ist: datetime | None = None,
+    full_chain_symbols: set[str] | None = None,
+) -> dict:
+    """Assemble the strictly verified EOD Market Intelligence payload for all consumers."""
+    cal = get_eod_session_calendar(reference_dt=now_ist, session_date_override=session_date_override)
+    s_date = cal["session_date"]
+    p_date = cal["prev_session_date"]
+
+    closes: dict[str, dict] = {}
+    positioning: dict[str, dict] = {}
+    for sym in EOD_INDICES:
+        bars = (daily_bars_by_symbol or {}).get(sym)
+        c_metrics = compute_index_close_metrics(sym, s_date, p_date, daily_bars=bars)
+        closes[sym] = c_metrics
+
+        curr_rows = (chain_rows_by_symbol or {}).get(sym)
+        prev_rows = (prev_chain_rows_by_symbol or {}).get(sym)
+        is_full = bool(full_chain_symbols and sym in full_chain_symbols)
+        positioning[sym] = compute_options_positioning(
+            sym,
+            s_date,
+            p_date,
+            current_rows=curr_rows,
+            prev_rows=prev_rows,
+            spot_close=c_metrics.get("close"),
+            is_full_chain=is_full,
+        )
+
+    fii_dii = fii_override if fii_override is not None else get_verified_fii_dii_flows(s_date)
+    leaders, laggards = sector_movers if sector_movers is not None else _fetch_verified_sector_movers(s_date, p_date)
+    playbook = build_next_session_playbook(closes, positioning)
+
+    # Market read: factual one-sentence summary of closes (separated from interpretation)
+    valid_closes = [closes[s] for s in EOD_INDICES if not closes[s]["missing_final_close"]]
+    if len(valid_closes) == len(EOD_INDICES):
+        market_read = (
+            f"NIFTY 50 closed at {closes['NIFTY']['close_str']} ({closes['NIFTY']['delta_pts_str']} pts, {closes['NIFTY']['delta_pct_str']}), "
+            f"BANKNIFTY at {closes['BANKNIFTY']['close_str']} ({closes['BANKNIFTY']['delta_pts_str']} pts, {closes['BANKNIFTY']['delta_pct_str']}), "
+            f"and SENSEX at {closes['SENSEX']['close_str']} ({closes['SENSEX']['delta_pts_str']} pts, {closes['SENSEX']['delta_pct_str']})."
+        )
+    else:
+        flagged = ", ".join(s for s in EOD_INDICES if closes[s]["missing_final_close"])
+        market_read = f"Final cash-index close verification incomplete (flagged: {flagged})."
+
+    macro = macro_events or {}
+    return {
+        "calendar": cal,
+        "closes": closes,
+        "positioning": positioning,
+        "playbook": playbook,
+        "fii_dii": fii_dii,
+        "sector_leaders": leaders,
+        "sector_laggards": laggards,
+        "market_read": market_read,
+        "verified_catalyst": macro.get("verified_catalyst"),
+        "during_session_macro": macro.get("during_session") or "No verified intraday macro release recorded.",
+        "after_close_macro": macro.get("after_close") or "No verified after-close release recorded.",
+    }
+
+
+def format_eod_intelligence_markdown(payload: dict) -> str:
+    """Render the exact `# EOD Market Intelligence | {{session_date}}` report."""
+    cal = payload["calendar"]
+    closes = payload["closes"]
+    pos = payload["positioning"]
+    fii = payload["fii_dii"]
+
+    lines = [
+        f"# EOD Market Intelligence | {cal['session_date_str']}",
+        f"As of {cal['generated_at_ist']} IST · Next trading session: {cal['next_session_date_str']}",
+        "",
+        "## 1. Market close",
+        "| Index | Close | Change (pts) | Change (%) | Session low–high |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    for sym in EOD_INDICES:
+        c = closes[sym]
+        lines.append(
+            f"| {c['display_name']} | {c['close_str']} | {c['delta_pts_str']} | {c['delta_pct_str']} | {c['range_str']} |"
+        )
+    lines.extend([
+        "",
+        f"Market read: {payload['market_read']}",
+        f"Sector leaders: {payload['sector_leaders']} · Laggards: {payload['sector_laggards']}",
+    ])
+    if payload.get("verified_catalyst"):
+        lines.append(f"Verified catalyst or filing: {payload['verified_catalyst']}")
+
+    lines.extend([
+        "",
+        "## 2. Options positioning",
+        "| Index | Expiry | Snapshot (IST) | OI PCR | Call OI Δ | Put OI Δ | Largest call / put OI strikes | Max pain |",
+        "|---|---|---|---:|---:|---:|---|---:|",
+    ])
+    meta_notes = []
+    for sym in EOD_INDICES:
+        p = pos[sym]
+        lines.append(
+            f"| {p['display_name']} | {p['expiry']} | {p['snapshot_ist']} | {p['pcr_str']} | "
+            f"{p['ce_oi_delta_str']} | {p['pe_oi_delta_str']} | {p['largest_oi_strikes_str']} | {p['max_pain_str']} |"
+        )
+        atm_s = f"{p['atm_strike']:,.0f}" if p.get("atm_strike") is not None else "N/A"
+        c_add = f"{p['largest_call_oi_add_strike']:,.0f} ({_fmt_oi(p['largest_call_oi_add'])})" if p.get("largest_call_oi_add_strike") is not None and p.get("largest_call_oi_add") is not None else "N/A"
+        p_add = f"{p['largest_put_oi_add_strike']:,.0f} ({_fmt_oi(p['largest_put_oi_add'])})" if p.get("largest_put_oi_add_strike") is not None and p.get("largest_put_oi_add") is not None else "N/A"
+        meta_notes.append(
+            f"- {p['display_name']}: Source={p['source']} · Scope={p['strike_scope']} · Unit={p['oi_unit']} · "
+            f"ATM={atm_s} · Largest OI addition (CE/PE)={c_add} / {p_add} · {p['oi_delta_comparison']}"
+        )
+
+    lines.extend(["", *meta_notes, "", "## 3. Next-session playbook"])
+    lines.extend(payload["playbook"])
+    lines.extend([
+        "",
+        "## 4. Macro and institutional flows",
+        f"- During session: {payload['during_session_macro']}",
+        f"- After close / next session: {payload['after_close_macro']}",
+        f"- FII/FPI and DII cash flows: {fii['display']}",
+    ])
+    return "\n".join(lines)
+
+
+# ── Legacy/compatibility data collection helpers ────────────────────────────
 
 def _get_symbol_pct_change(symbol: str) -> float | None:
-    """Fetch the latest price % change for a symbol from underlying_price table."""
-    with get_conn() as conn:
-        try:
-            row = conn.execute(
-                """
-                SELECT pct_change FROM underlying_price
-                WHERE symbol = ? AND pct_change IS NOT NULL
-                ORDER BY fetched_at DESC LIMIT 1
-                """,
-                (symbol.upper(),),
-            ).fetchone()
-            if row and row["pct_change"] is not None:
-                return float(row["pct_change"])
-        except Exception as e:
-            log.debug("[eod_report] Could not fetch pct_change for %s: %s", symbol, e)
+    """Deprecated cached pct_change lookup — disabled to enforce Rule 1 (never pair cached % with final close)."""
     return None
 
 
-def _get_latest_fii_dii_flows() -> tuple[float | None, float | None, str | None]:
-    """Fetch latest available FII & DII net cash flows (in Cr) and report date."""
-    with get_conn() as conn:
-        try:
-            row = conn.execute(
-                """
-                SELECT fii_cash_net, dii_cash_net, report_date
-                FROM fii_positioning
-                ORDER BY report_date DESC LIMIT 1
-                """
-            ).fetchone()
-            if row:
-                return (
-                    float(row["fii_cash_net"]) if row["fii_cash_net"] is not None else None,
-                    float(row["dii_cash_net"]) if row["dii_cash_net"] is not None else None,
-                    str(row["report_date"]),
-                )
-        except Exception as e:
-            log.debug("[eod_report] Could not fetch fii_positioning: %s", e)
-    return None, None, None
+def _get_latest_fii_dii_flows(session_date: date | None = None) -> tuple[float | None, float | None, str | None]:
+    """Fetch FII & DII net cash flows ONLY if verified for `session_date` (today IST if omitted)."""
+    target_d = session_date or get_eod_session_calendar()["session_date"]
+    info = get_verified_fii_dii_flows(target_d)
+    if not info["verified_for_session"]:
+        return None, None, None
+    return info["fii_cash_net"], info["dii_cash_net"], info["report_date"]
 
 
 def _extract_pct_from_text(text: str, symbol: str) -> float | None:
@@ -460,14 +1237,24 @@ def _classify_oi_regime(symbol: str, ce_delta: float, pe_delta: float, verdict_l
     return label, badge
 
 
-def _render_oi_chart_svg(nifty_ce: float, nifty_pe: float, bn_ce: float, bn_pe: float, sensex_ce: float, sensex_pe: float) -> str:
-    max_val = max(abs(nifty_ce), abs(nifty_pe), abs(bn_ce), abs(bn_pe), abs(sensex_ce), abs(sensex_pe), 1_000_000)
+def _render_oi_chart_svg(
+    nifty_ce: float | None,
+    nifty_pe: float | None,
+    bn_ce: float | None,
+    bn_pe: float | None,
+    sensex_ce: float | None,
+    sensex_pe: float | None,
+) -> str:
+    numeric_vals = [abs(v) for v in (nifty_ce, nifty_pe, bn_ce, bn_pe, sensex_ce, sensex_pe) if v is not None]
+    max_val = max(*numeric_vals, 1_000_000) if len(numeric_vals) >= 2 else max((numeric_vals[0] if numeric_vals else 0), 1_000_000)
     w, h = 720, 205
     chart_x, chart_w = 120, 585
     mid_x = chart_x + (chart_w / 2)  # 412.5
     half_w = 205.0  # Leaves 85px margin on both sides for value labels
 
-    def get_bar(val: float, y: float, is_pe: bool) -> tuple[float, float, str, float, str]:
+    def get_bar(val: float | None, y: float, is_pe: bool) -> tuple[float, float, str, float, str, str]:
+        if val is None:
+            return mid_x, 0.0, "#64748b", mid_x + 8, "start", "N/A"
         val_pct = val / max_val
         bar_len = max(abs(val_pct) * half_w, 6.0)
         if val >= 0:
@@ -480,7 +1267,7 @@ def _render_oi_chart_svg(nifty_ce: float, nifty_pe: float, bn_ce: float, bn_pe: 
             color = "#dc2626" if is_pe else "#ea580c"
             text_x = mid_x - bar_len - 8
             text_anchor = "end"
-        return bar_x, bar_len, color, text_x, text_anchor
+        return bar_x, bar_len, color, text_x, text_anchor, _fmt_oi(val)
 
     rows = [
         ("NIFTY 50", nifty_ce, nifty_pe, 36),
@@ -490,15 +1277,15 @@ def _render_oi_chart_svg(nifty_ce: float, nifty_pe: float, bn_ce: float, bn_pe: 
 
     svg_bars = []
     for label, ce, pe, y in rows:
-        ce_x, ce_w, ce_col, ce_tx, ce_anc = get_bar(ce, y, is_pe=False)
-        pe_x, pe_w, pe_col, pe_tx, pe_anc = get_bar(pe, y + 15, is_pe=True)
+        ce_x, ce_w, ce_col, ce_tx, ce_anc, ce_lbl = get_bar(ce, y, is_pe=False)
+        pe_x, pe_w, pe_col, pe_tx, pe_anc, pe_lbl = get_bar(pe, y + 15, is_pe=True)
 
         svg_bars.append(f"""
         <text x="18" y="{y + 18}" fill="#0f172a" font-size="12" font-weight="700" text-anchor="start" font-family="system-ui, -apple-system, sans-serif">{label}</text>
         <rect x="{ce_x:.1f}" y="{y:.1f}" width="{ce_w:.1f}" height="11" rx="3" fill="{ce_col}"/>
-        <text x="{ce_tx:.1f}" y="{y + 9:.1f}" fill="{ce_col}" font-size="10.5" font-weight="700" text-anchor="{ce_anc}" font-family="ui-monospace, monospace">{_fmt_oi(ce)} (CE)</text>
+        <text x="{ce_tx:.1f}" y="{y + 9:.1f}" fill="{ce_col}" font-size="10.5" font-weight="700" text-anchor="{ce_anc}" font-family="ui-monospace, monospace">{ce_lbl} (CE)</text>
         <rect x="{pe_x:.1f}" y="{y + 15:.1f}" width="{pe_w:.1f}" height="11" rx="3" fill="{pe_col}"/>
-        <text x="{pe_tx:.1f}" y="{y + 24:.1f}" fill="{pe_col}" font-size="10.5" font-weight="700" text-anchor="{pe_anc}" font-family="ui-monospace, monospace">{_fmt_oi(pe)} (PE)</text>
+        <text x="{pe_tx:.1f}" y="{y + 24:.1f}" fill="{pe_col}" font-size="10.5" font-weight="700" text-anchor="{pe_anc}" font-family="ui-monospace, monospace">{pe_lbl} (PE)</text>
         """)
 
     return f"""<svg width="100%" height="205" viewBox="0 0 {w} {h}" fill="none" xmlns="http://www.w3.org/2000/svg" style="background:#f8fafc; border: 1px solid #e2e8f0; border-radius:6px;">
@@ -509,18 +1296,18 @@ def _render_oi_chart_svg(nifty_ce: float, nifty_pe: float, bn_ce: float, bn_pe: 
       {''.join(svg_bars)}
       <g transform="translate(115, 185)">
         <rect x="0" y="0" width="10" height="10" rx="2" fill="#0284c7"/>
-        <text x="15" y="9" fill="#334155" font-size="10" font-weight="600" font-family="system-ui, -apple-system, sans-serif">CE +Writing (Res)</text>
+        <text x="15" y="9" fill="#334155" font-size="10" font-weight="600" font-family="system-ui, -apple-system, sans-serif">CE ΔOI</text>
         <rect x="135" y="0" width="10" height="10" rx="2" fill="#ea580c"/>
-        <text x="150" y="9" fill="#334155" font-size="10" font-weight="600" font-family="system-ui, -apple-system, sans-serif">CE -Unwind (Covering)</text>
+        <text x="150" y="9" fill="#334155" font-size="10" font-weight="600" font-family="system-ui, -apple-system, sans-serif">CE -ΔOI</text>
         <rect x="290" y="0" width="10" height="10" rx="2" fill="#059669"/>
-        <text x="305" y="9" fill="#334155" font-size="10" font-weight="600" font-family="system-ui, -apple-system, sans-serif">PE +Writing (Support)</text>
+        <text x="305" y="9" fill="#334155" font-size="10" font-weight="600" font-family="system-ui, -apple-system, sans-serif">PE ΔOI</text>
         <rect x="445" y="0" width="10" height="10" rx="2" fill="#dc2626"/>
-        <text x="460" y="9" fill="#334155" font-size="10" font-weight="600" font-family="system-ui, -apple-system, sans-serif">PE -Unwind (Breakdown)</text>
+        <text x="460" y="9" fill="#334155" font-size="10" font-weight="600" font-family="system-ui, -apple-system, sans-serif">PE -ΔOI</text>
       </g>
     </svg>"""
 
 
-def _render_pcr_gauges_svg(nifty_pcr: float, bn_pcr: float, sensex_pcr: float) -> str:
+def _render_pcr_gauges_svg(nifty_pcr: float | None, bn_pcr: float | None, sensex_pcr: float | None) -> str:
     w, h = 720, 180
     bar_x, bar_w = 120, 385
     min_pcr, max_pcr = 0.4, 1.8
@@ -537,19 +1324,28 @@ def _render_pcr_gauges_svg(nifty_pcr: float, bn_pcr: float, sensex_pcr: float) -
 
     rows = []
     for label, pcr, y in indices:
-        px = pcr_to_x(pcr)
-        if pcr < 0.75:
-            zone_color = "#dc2626"
-            status = "Oversold Panic"
-        elif pcr < 0.95:
-            zone_color = "#ea580c"
-            status = "Bearish Distr"
-        elif pcr <= 1.20:
-            zone_color = "#0284c7"
-            status = "Neutral Balance"
+        if pcr is None:
+            px = pcr_to_x(1.0)
+            zone_color = "#64748b"
+            status = "N/A"
+            pcr_disp = "N/A"
+            dot_svg = ""
         else:
-            zone_color = "#d97706"
-            status = "Call Wall"
+            px = pcr_to_x(pcr)
+            pcr_disp = f"{pcr:.2f}"
+            if pcr < 0.75:
+                zone_color = "#dc2626"
+                status = "Low PCR"
+            elif pcr < 0.95:
+                zone_color = "#ea580c"
+                status = "Moderate Low"
+            elif pcr <= 1.20:
+                zone_color = "#0284c7"
+                status = "Balanced"
+            else:
+                zone_color = "#d97706"
+                status = "Put Heavy"
+            dot_svg = f'<circle cx="{px:.1f}" cy="{y + 5}" r="7" fill="{zone_color}" stroke="#ffffff" stroke-width="2.5"/>'
 
         rows.append(f"""
         <text x="18" y="{y + 9}" fill="#0f172a" font-size="12" font-weight="700" text-anchor="start" font-family="system-ui, -apple-system, sans-serif">{label}</text>
@@ -558,16 +1354,16 @@ def _render_pcr_gauges_svg(nifty_pcr: float, bn_pcr: float, sensex_pcr: float) -
         <rect x="{pcr_to_x(0.75):.1f}" y="{y}" width="{pcr_to_x(0.95) - pcr_to_x(0.75):.1f}" height="10" rx="0" fill="#ffedd5"/>
         <rect x="{pcr_to_x(0.95):.1f}" y="{y}" width="{pcr_to_x(1.20) - pcr_to_x(0.95):.1f}" height="10" rx="0" fill="#e0f2fe"/>
         <rect x="{pcr_to_x(1.20):.1f}" y="{y}" width="{pcr_to_x(1.80) - pcr_to_x(1.20):.1f}" height="10" rx="0" fill="#fef3c7"/>
-        <circle cx="{px:.1f}" cy="{y + 5}" r="7" fill="{zone_color}" stroke="#ffffff" stroke-width="2.5"/>
-        <text x="{bar_x + bar_w + 14}" y="{y + 9.5}" fill="{zone_color}" font-size="13.5" font-weight="800" font-family="ui-monospace, monospace">{pcr:.4f}</text>
+        {dot_svg}
+        <text x="{bar_x + bar_w + 14}" y="{y + 9.5}" fill="{zone_color}" font-size="13.5" font-weight="800" font-family="ui-monospace, monospace">{pcr_disp}</text>
         <text x="{bar_x + bar_w + 80}" y="{y + 9}" fill="#475569" font-size="10.5" font-weight="700" font-family="system-ui, -apple-system, sans-serif">[{status}]</text>
         """)
 
     return f"""<svg width="100%" height="180" viewBox="0 0 {w} {h}" fill="none" xmlns="http://www.w3.org/2000/svg" style="background:#f8fafc; border: 1px solid #e2e8f0; border-radius:6px;">
-      <text x="{pcr_to_x(0.575):.1f}" y="18" fill="#dc2626" font-size="10" text-anchor="middle" font-weight="700" font-family="system-ui, -apple-system, sans-serif">&lt;0.75 Panic</text>
-      <text x="{pcr_to_x(0.83):.1f}" y="18" fill="#ea580c" font-size="10" text-anchor="middle" font-weight="700" font-family="system-ui, -apple-system, sans-serif">0.85 Bear</text>
-      <text x="{pcr_to_x(1.10):.1f}" y="18" fill="#0284c7" font-size="10" text-anchor="middle" font-weight="700" font-family="system-ui, -apple-system, sans-serif">1.0 Neutral</text>
-      <text x="{pcr_to_x(1.50):.1f}" y="18" fill="#d97706" font-size="10" text-anchor="middle" font-weight="700" font-family="system-ui, -apple-system, sans-serif">&gt;1.20 Overbought</text>
+      <text x="{pcr_to_x(0.575):.1f}" y="18" fill="#dc2626" font-size="10" text-anchor="middle" font-weight="700" font-family="system-ui, -apple-system, sans-serif">&lt;0.75 Low</text>
+      <text x="{pcr_to_x(0.83):.1f}" y="18" fill="#ea580c" font-size="10" text-anchor="middle" font-weight="700" font-family="system-ui, -apple-system, sans-serif">0.85</text>
+      <text x="{pcr_to_x(1.10):.1f}" y="18" fill="#0284c7" font-size="10" text-anchor="middle" font-weight="700" font-family="system-ui, -apple-system, sans-serif">1.0 Balanced</text>
+      <text x="{pcr_to_x(1.50):.1f}" y="18" fill="#d97706" font-size="10" text-anchor="middle" font-weight="700" font-family="system-ui, -apple-system, sans-serif">&gt;1.20 Put Heavy</text>
       {''.join(rows)}
     </svg>"""
 
@@ -632,30 +1428,49 @@ def _render_steadyalpha_html(date_display: str, scan_data: list[dict], fc_data: 
     ng_conf = int(_num(natgas, "confidence", 50))
     ng_regime, ng_badge = _classify_oi_regime("NATURALGAS", ng_ce_delta, ng_pe_delta, ng_verdict, ng_conf)
 
-    # Dynamic percentage changes from DB or LLM text
-    report_text = report_obj.index_summary if report_obj else ""
-    nifty_pct = _get_symbol_pct_change("NIFTY") or _extract_pct_from_text(report_text, "NIFTY")
-    bn_pct = _get_symbol_pct_change("BANKNIFTY") or _extract_pct_from_text(report_text, "BANKNIFTY")
-    sensex_pct = _get_symbol_pct_change("SENSEX") or _extract_pct_from_text(report_text, "SENSEX")
-    ng_pct = _get_symbol_pct_change("NATURALGAS") or _extract_pct_from_text(report_text, "NATURALGAS")
+    # Verified final closes & % changes (never cached pct or LLM text extraction)
+    cal = get_eod_session_calendar()
+    s_date, p_date = cal["session_date"], cal["prev_session_date"]
+    n_cls = compute_index_close_metrics("NIFTY", s_date, p_date)
+    b_cls = compute_index_close_metrics("BANKNIFTY", s_date, p_date)
+    s_cls = compute_index_close_metrics("SENSEX", s_date, p_date)
 
-    def _fmt_pct(pct: float | None) -> tuple[str, str, str]:
-        if pct is None:
-            return "0.00%", "#64748b", '<path d="M0 10 L100 10" stroke="#64748b" stroke-width="2"/>'
-        sign = "+" if pct >= 0 else ""
-        pct_str = f"{sign}{pct:.2f}%"
-        if pct >= 0:
-            return pct_str, "text-positive", '<path d="M0 16 L25 12 L50 14 L75 6 L100 2" stroke="#059669" stroke-width="2" stroke-linecap="round"/>'
-        return pct_str, "text-negative", '<path d="M0 4 L25 8 L50 6 L75 14 L100 18" stroke="#dc2626" stroke-width="2" stroke-linecap="round"/>'
+    if not n_cls["missing_final_close"] and n_cls["close"] is not None:
+        nifty_spot = n_cls["close"]
+    if not b_cls["missing_final_close"] and b_cls["close"] is not None:
+        bn_spot = b_cls["close"]
+    if not s_cls["missing_final_close"] and s_cls["close"] is not None:
+        sensex_spot = s_cls["close"]
 
-    n_pct_str, n_pct_cls, n_spark = _fmt_pct(nifty_pct)
-    bn_pct_str, bn_pct_cls, bn_spark = _fmt_pct(bn_pct)
-    s_pct_str, s_pct_cls, s_spark = _fmt_pct(sensex_pct)
-    ng_pct_str, ng_pct_cls, ng_spark = _fmt_pct(ng_pct)
+    nifty_pct = n_cls.get("delta_pct")
+    bn_pct = b_cls.get("delta_pct")
+    sensex_pct = s_cls.get("delta_pct")
+    ng_pct = None
 
-    # Dynamic FII/DII Institutional flows
-    fii_cash, dii_cash, fii_date = _get_latest_fii_dii_flows()
-    if fii_cash is not None or dii_cash is not None:
+    def _fmt_pct_from_close(cls_info: dict, pct_fallback: float | None = None) -> tuple[str, str, str]:
+        if cls_info and not cls_info.get("missing_final_close"):
+            pct_str = cls_info["delta_pct_str"]
+            d = cls_info["direction"]
+            if d == "UP":
+                return pct_str, "text-positive", '<path d="M0 16 L25 12 L50 14 L75 6 L100 2" stroke="#059669" stroke-width="2" stroke-linecap="round"/>'
+            if d == "DOWN":
+                return pct_str, "text-negative", '<path d="M0 4 L25 8 L50 6 L75 14 L100 18" stroke="#dc2626" stroke-width="2" stroke-linecap="round"/>'
+            return pct_str, "text-neutral", '<path d="M0 10 L100 10" stroke="#64748b" stroke-width="2"/>'
+        if pct_fallback is None:
+            return "N/A", "text-neutral", '<path d="M0 10 L100 10" stroke="#64748b" stroke-width="2"/>'
+        sign = "+" if pct_fallback >= 0 else ""
+        return f"{sign}{pct_fallback:.2f}%", ("text-positive" if pct_fallback >= 0 else "text-negative"), '<path d="M0 10 L100 10" stroke="#64748b" stroke-width="2"/>'
+
+    n_pct_str, n_pct_cls, n_spark = _fmt_pct_from_close(n_cls, nifty_pct)
+    bn_pct_str, bn_pct_cls, bn_spark = _fmt_pct_from_close(b_cls, bn_pct)
+    s_pct_str, s_pct_cls, s_spark = _fmt_pct_from_close(s_cls, sensex_pct)
+    ng_pct_str, ng_pct_cls, ng_spark = _fmt_pct_from_close({}, ng_pct)
+
+    # Verified FII/DII Institutional flows for report session only
+    fii_info = get_verified_fii_dii_flows(s_date)
+    fii_cash = fii_info["fii_cash_net"] if fii_info["verified_for_session"] else None
+    dii_cash = fii_info["dii_cash_net"] if fii_info["verified_for_session"] else None
+    if fii_info["verified_for_session"] and (fii_cash is not None or dii_cash is not None):
         f_val = fii_cash or 0.0
         d_val = dii_cash or 0.0
         net_val = f_val + d_val
@@ -670,10 +1485,10 @@ def _render_steadyalpha_html(date_display: str, scan_data: list[dict], fc_data: 
         f_bar_pct = max(min(int((abs(f_val) / total_mag) * 100), 85), 15)
         d_bar_pct = 100 - f_bar_pct
     else:
-        flow_net_str = "Equilibrium Net"
-        flow_col = "#0284c7"
-        fii_str = "Neutral"
-        dii_str = "Neutral"
+        flow_net_str = f"Not verified ({cal['session_date_iso']})"
+        flow_col = "#64748b"
+        fii_str = "Unverified"
+        dii_str = "Unverified"
         fii_cls = "text-neutral"
         dii_cls = "text-neutral"
         f_bar_pct = 50
@@ -1519,11 +2334,12 @@ def generate_eod_macro_report() -> Path | None:
       4. SteadyAlpha → renders executive-grade A4 HTML & PDF document with rich institutional narration
       5. Telegram    → dispatches text briefing + attaches SteadyAlpha PDF document
     """
-    now_ist = datetime.now(IST)
-    today_str = now_ist.strftime("%Y%m%d")
-    date_display = now_ist.strftime("%d %b %Y")
+    cal = get_eod_session_calendar()
+    now_ist = datetime.now(IST_ZONE)
+    today_str = cal["session_date"].strftime("%Y%m%d")
+    date_display = cal["session_date_str"]
 
-    log.info("[eod_report] Starting EOD Strategic Intelligence Report generation for %s (4:00 PM IST)", date_display)
+    log.info("[eod_report] Starting EOD Strategic Intelligence Report generation for %s (16:00 IST)", date_display)
 
     # ── 1. Fetch live web market wrap via Firecrawl ─────────────────────────
     fc_data = fetch_firecrawl_eod_data(date_display)
@@ -1538,68 +2354,45 @@ def generate_eod_macro_report() -> Path | None:
              fc_data["macro_news"]["count"],
              fc_ok)
 
-    # ── 2. DB scan data (OI, PCR, max pain, verdicts) ──────────────────────
+    # ── 2. Verified deterministic EOD payload (calendar, closes, OI, flows) ─
     summaries = _get_today_scan_data()
     scan_text = _build_scan_text(summaries)
+    macro_events = {}
+    if fc_ok and fc_data["macro_news"]["items"]:
+        top_item = fc_data["macro_news"]["items"][0]
+        title = str(top_item.get("title") or "").strip()
+        url = str(top_item.get("url") or "").strip()
+        if title:
+            macro_events["during_session"] = f"{title} ({url})" if url else title
 
-    # ── 3. Build LLM prompt: Live web data + Local quantitative OI ──────────
+    eod_payload = build_eod_intelligence_payload(
+        now_ist=now_ist,
+        macro_events=macro_events,
+    )
+    verified_markdown = format_eod_intelligence_markdown(eod_payload)
+
+    # ── 3. Build LLM prompt (for SteadyAlpha editorial context only; never overrides verified math) ─
     if fc_ok:
-        data_source_block = f"""═══ WEB CLOSING BELL & SECTOR WRAP (Firecrawl) ═══
+        data_source_block = f"""═══ VERIFIED EOD QUANTITATIVE BASELINE ═══
+{verified_markdown}
+
+═══ WEB CLOSING BELL & SECTOR WRAP (Firecrawl) ═══
 {closing_bell_text}
 
-═══ WEB FII / DII INSTITUTIONAL FLOWS (Firecrawl) ═══
-{fii_dii_text}
-
 ═══ WEB MACRO NEWS & MARKET DRIVERS (Firecrawl) ═══
-{news_text}
-
-═══ LOCAL QUANTITATIVE OI & VERDICTS (Internal Bot Engine) ═══
-{scan_text}"""
+{news_text}"""
     else:
-        log.warning("[eod_report] Firecrawl unavailable — falling back to DB scan data")
-        data_source_block = f"""═══ LOCAL QUANTITATIVE OI & VERDICTS (Internal Bot Engine) ═══
-{scan_text}
+        log.warning("[eod_report] Firecrawl unavailable — using verified DB/index baseline")
+        data_source_block = verified_markdown
 
-═══ WEB DATA (unavailable — Firecrawl returned no items) ═══
-No web data available."""
-
-    prompt = f"""Generate a CONCISE End-of-Day market report. Today: {date_display}
+    prompt = f"""Generate a CONCISE End-of-Day market summary aligned strictly with the verified baseline below. Session: {date_display}
 
 RULES:
-- Synthesize the WEB MARKET WRAP from Firecrawl with the LOCAL QUANTITATIVE OI from the bot.
-- Do NOT include internal bot trades or ledger details. Focus purely on institutional market intelligence.
-- No prose paragraphs. Use pipes |, colons, and short labels.
-- Abbreviate large numbers: M for millions, K for thousands (e.g. -26.4M, 56.9K).
-- Each section 2-4 lines max. Total message under 1200 characters.
+- NEVER alter any close, delta points, delta %, PCR, OI delta, or FII/DII verification status from the VERIFIED BASELINE.
+- Keep price facts, positioning, and interpretation separate. Never treat an after-close release as explaining the ended session.
 - Never invent numbers. If data missing, say "N/A".
 
 {data_source_block}
-
-═══ OUTPUT FORMAT ═══
-
-1. index_summary: One line per index. Use the LOCAL scan spot as the authoritative close; use the web wrap only for % change and sector/market drivers. Never copy a web spot that differs from LOCAL QUANTITATIVE OI & VERDICTS:
-   NIFTY Spot ±X% | DRIVER (e.g. IT gains, Energy drags) | VERDICT
-   BANKNIFTY Spot ±X% | VERDICT
-   SENSEX Spot ±X% | VERDICT
-
-2. oi_derivatives_analysis: One line per index using local OI data:
-   NIFTY | CEΔ-XXM PEΔ-XXM | PCR X.XX | MP±pts | 3-word signal
-   BANKNIFTY | CEΔ-XXM PEΔ-XXM | PCR X.XX | MP±pts | 3-word signal
-   SENSEX | CEΔ-XXM PEΔ-XXM | PCR X.XX | MP±pts | 3-word signal
-
-3. bot_performance: State institutional market regime in 2 lines:
-   Regime: DISTRIBUTION / LONG UNWINDING (or prevailing verdict) | VIX: Trend
-   Capital Flows: FII/DII summary or put liquidation velocity
-
-4. key_levels_tomorrow: One line per index:
-   NIFTY Sup-XXXX Res-XXXX MP-XXXX Bias: BULLISH reason
-   BANKNIFTY Sup-XXXX Res-XXXX MP-XXXX Bias: NEUTRAL reason
-   Watchout: one line
-
-5. macro_and_watchlist: 2-3 lines max. Weave in the web market wrap, FII/DII data, and key triggers:
-   Wrap: Key market move driver from web in ≤12 words
-   FII/DII: Institutional net flow figure or direction from web if available
-   Watch: 2-3 bullet items with levels or events
 """
 
     report_obj: EODMarketReport | None = None
@@ -1620,32 +2413,10 @@ RULES:
     except Exception as exc:
         log.warning("[eod_report] LLM generation failed: %s", exc)
 
-    # ── 4. Build markdown report & save ─────────────────────────────────────
-    if report_obj:
-        report_markdown = (
-            f"## {report_obj.title}\n\n"
-            f"### 📈 Index Summary\n{report_obj.index_summary}\n\n"
-            f"### 📉 OI & Derivatives Analysis\n{report_obj.oi_derivatives_analysis}\n\n"
-            f"### 🤖 Bot Performance & Capital Flows\n{report_obj.bot_performance}\n\n"
-            f"### 🎯 Key Levels & Bias for Tomorrow\n{report_obj.key_levels_tomorrow}\n\n"
-            f"### 🌐 Macro & Watchlist\n{report_obj.macro_and_watchlist}"
-        )
-    else:
-        trade_perf = _get_today_trade_performance()
-        bot_perf_fallback = _build_trade_text(trade_perf)
-        report_markdown = (
-            f"## Indian Market Close EOD Report — {date_display}\n\n"
-            f"### 📈 Index & Quantitative OI Summary\n{scan_text}\n\n"
-            f"### 🤖 Bot Performance & Capital Flows\n{bot_perf_fallback}\n\n"
-            f"### 📊 Market Closing Snapshot\n{closing_bell_text}\n\n"
-            f"### 📉 FII/DII Flows\n{fii_dii_text}\n\n"
-            f"### 🌐 Macro News\n{news_text}"
-        )
-
+    # ── 4. Save verified EOD Intelligence markdown report ───────────────────
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
     report_path = REPORTS_DIR / f"eod_report_{today_str}.md"
-    full_content = f"# Indian Market Close EOD Report — {date_display}\n\n{report_markdown}\n"
-    report_path.write_text(full_content, encoding="utf-8")
+    report_path.write_text(verified_markdown + "\n", encoding="utf-8")
     log.info("[eod_report] Markdown report saved to %s", report_path)
 
     # ── 5. Render SteadyAlpha HTML & PDF Document ───────────────────────────
@@ -1653,13 +2424,8 @@ RULES:
     pdf_path = REPORTS_DIR / f"eod_report_steadyalpha_{today_str}.pdf"
     rendered_pdf = _generate_pdf_from_html(steadyalpha_html, pdf_path)
 
-    # ── 6. Dispatch Telegram (Text Summary + PDF Document) ──────────────────
-    if report_obj:
-        telegram_msg = _format_telegram_report(report_obj, date_display)
-    else:
-        telegram_msg = f"📊 *EOD Intelligence — {date_display}*\n\n{closing_bell_text[:1500]}"
-
-    _send_telegram_chunked(telegram_msg)
+    # ── 6. Dispatch Telegram (Verified Markdown + PDF Document) ─────────────
+    _send_telegram_chunked(verified_markdown)
 
     if rendered_pdf and rendered_pdf.exists():
         try:
