@@ -276,12 +276,48 @@ def is_daily_reversal(
         return None
 
 
+def _check_spread_ok(
+    bid: float,
+    ask: float,
+    ltp: float,
+    sl: float,
+    max_spread_pct: float = 0.10,
+    hard_max_spread_pct: float = 0.20,
+    max_spread_sl_ratio: float = 0.10,
+) -> Tuple[bool, str]:
+    """Validate spread against baseline %, or risk-adjusted (<= ratio of 1R SL) up to hard cap."""
+    if bid <= 0 or ask < bid or ltp <= 0:
+        return True, "OK"
+
+    spread = ask - bid
+    spread_pct = (spread / ltp) * 100.0
+    if spread_pct <= max_spread_pct:
+        return True, "OK"
+
+    sl_dist = abs(ltp - sl)
+    hard_cap = max(max_spread_pct, hard_max_spread_pct)
+    if (
+        max_spread_sl_ratio > 0
+        and spread_pct <= hard_cap
+        and sl_dist > 0
+        and (spread / sl_dist) <= max_spread_sl_ratio
+    ):
+        return True, "OK"
+
+    if spread_pct > hard_cap:
+        return False, f"WIDE_SPREAD ({spread_pct:.3f}% > {hard_cap:.3f}%)"
+    spread_r_pct = (spread / sl_dist) * 100.0 if sl_dist > 0 else 0.0
+    return False, f"WIDE_SPREAD ({spread_pct:.3f}% > {max_spread_pct:.3f}%, {spread_r_pct:.1f}% of SL)"
+
+
 def open_check(
     row: WatchRow,
     quote: Dict[str, Any],
     atr: float,
     max_drift_atr: float = 0.3,
     max_spread_pct: float = 0.05,
+    hard_max_spread_pct: float = 0.20,
+    max_spread_sl_ratio: float = 0.10,
 ) -> Tuple[bool, str]:
     """
     09:30 Morning Gate Check.
@@ -311,12 +347,15 @@ def open_check(
         return False, f"PRICE_DRIFT_EXCEEDED ({drift:.2f} > {max_drift_atr * atr:.2f})"
 
     # 3. Spread check
-    if bid > 0 and ask >= bid:
-        spread_pct = ((ask - bid) / ltp) * 100.0
-        if spread_pct > max_spread_pct:
-            return False, f"WIDE_SPREAD ({spread_pct:.3f}% > {max_spread_pct:.3f}%)"
-
-    return True, "OK"
+    return _check_spread_ok(
+        bid=bid,
+        ask=ask,
+        ltp=ltp,
+        sl=row.sl,
+        max_spread_pct=max_spread_pct,
+        hard_max_spread_pct=hard_max_spread_pct,
+        max_spread_sl_ratio=max_spread_sl_ratio,
+    )
 
 
 def midday_recheck(
@@ -330,6 +369,8 @@ def midday_recheck(
     events_dict: Optional[Dict[str, List[str]]] = None,
     current_regime: Optional[str] = None,
     cfg: Optional[Dict[str, Any]] = None,
+    hard_max_spread_pct: float = 0.20,
+    max_spread_sl_ratio: float = 0.10,
 ) -> Tuple[bool, str]:
     """
     12:20 Midday RETRY gate check:
@@ -387,12 +428,15 @@ def midday_recheck(
     # 4. Spread check
     bid = float(quote.get("bid") or ltp)
     ask = float(quote.get("ask") or ltp)
-    if bid > 0 and ask >= bid:
-        spread_pct = ((ask - bid) / ltp) * 100.0
-        if spread_pct > max_spread_pct:
-            return False, f"WIDE_SPREAD ({spread_pct:.3f}% > {max_spread_pct:.3f}%)"
-
-    return True, "OK"
+    return _check_spread_ok(
+        bid=bid,
+        ask=ask,
+        ltp=ltp,
+        sl=row.sl,
+        max_spread_pct=max_spread_pct,
+        hard_max_spread_pct=hard_max_spread_pct,
+        max_spread_sl_ratio=max_spread_sl_ratio,
+    )
 
 
 def build_watchlist(

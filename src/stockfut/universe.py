@@ -85,7 +85,9 @@ class UniverseBuilder:
         mwpl_max = float(self.cfg.get("mwpl_max_pct", 80.0))
         events_blackout = int(self.cfg.get("events_blackout_sessions", 7))
         min_oi_value_cr = float(self.cfg.get("min_oi_value_cr", 50.0))
-        max_spread_pct = float(self.cfg.get("max_spread_pct", 0.05))
+        max_spread_pct = float(
+            self.cfg.get("universe_max_spread_pct", self.cfg.get("max_spread_pct", 0.15))
+        )
 
         # 1. Fetch hygiene lists if not injected
         if ban_list is None:

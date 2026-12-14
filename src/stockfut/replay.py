@@ -404,6 +404,8 @@ class ReplayEngine:
                     atr=open_atr,
                     max_drift_atr=float(self.cfg.get("entry_max_drift_atr", 0.6)),
                     max_spread_pct=float(self.cfg.get("max_spread_pct", 0.10)),
+                    hard_max_spread_pct=float(self.cfg.get("hard_max_spread_pct", 0.20)),
+                    max_spread_sl_ratio=float(self.cfg.get("max_spread_sl_ratio", 0.10)),
                 )
                 if not passed_open:
                     continue

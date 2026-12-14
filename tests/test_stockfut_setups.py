@@ -248,3 +248,83 @@ def test_midday_recheck_gates():
         current_regime="RISK_OFF",
     )
     assert ok_reg is False and "REGIME_FLIPPED" in reason_reg
+
+
+def test_risk_adjusted_spread_gate():
+    # PRESTIGE case: 0.156% spread (~2.74 on 1754) vs 47.23 SL = 5.8% of 1R -> allowed under 0.20% hard cap & 10% 1R cap
+    prestige = WatchRow(
+        scan_date="2026-12-11",
+        scan_time="19:30:00",
+        symbol="PRESTIGE",
+        tradingsymbol="PRESTIGE26DECFUT",
+        expiry="2026-12-31",
+        side="LONG",
+        bias="STRONG_BULL",
+        score=90,
+        planned_entry=1754.0,
+        sl=1706.77,
+        t1=1885.80,
+        t2=1960.0,
+        lots=2,
+        lot_size=225,
+        r_multiple=2.79,
+    )
+    q_prestige = {"price": 1754.0, "bid": 1752.63, "ask": 1755.37, "ohlc": {"low": 1740.0, "high": 1765.0}}
+    ok_open, reason_open = open_check(
+        prestige, q_prestige, atr=35.0, max_drift_atr=0.6,
+        max_spread_pct=0.10, hard_max_spread_pct=0.20, max_spread_sl_ratio=0.10,
+    )
+    assert ok_open is True, reason_open
+    ok_mid, reason_mid = midday_recheck(
+        prestige, q_prestige, atr=35.0,
+        max_spread_pct=0.10, hard_max_spread_pct=0.20, max_spread_sl_ratio=0.10,
+    )
+    assert ok_mid is True, reason_mid
+
+    # Tight-SL setup (1% SL = 10 pts) with 0.15% spread (1.5 pts = 15% of 1R > 10%) -> rejected
+    tight_sl = WatchRow(
+        scan_date="2026-12-11",
+        scan_time="19:30:00",
+        symbol="TIGHTSL",
+        tradingsymbol="TIGHTSL26DECFUT",
+        expiry="2026-12-31",
+        side="LONG",
+        bias="STRONG_BULL",
+        score=85,
+        planned_entry=1000.0,
+        sl=990.0,
+        t1=1025.0,
+        t2=1040.0,
+        lots=2,
+        lot_size=500,
+        r_multiple=2.5,
+    )
+    ok_tight, reason_tight = open_check(
+        tight_sl, {"price": 1000.0, "bid": 999.25, "ask": 1000.75}, atr=15.0,
+        max_drift_atr=0.6, max_spread_pct=0.10, hard_max_spread_pct=0.20, max_spread_sl_ratio=0.10,
+    )
+    assert ok_tight is False and "WIDE_SPREAD" in reason_tight
+
+    # Hard ceiling (>0.20%) rejected even when SL is huge (5% SL)
+    wide_sl = WatchRow(
+        scan_date="2026-12-11",
+        scan_time="19:30:00",
+        symbol="ILLIQUID",
+        tradingsymbol="ILLIQUID26DECFUT",
+        expiry="2026-12-31",
+        side="LONG",
+        bias="STRONG_BULL",
+        score=85,
+        planned_entry=1000.0,
+        sl=950.0,
+        t1=1100.0,
+        t2=1150.0,
+        lots=2,
+        lot_size=500,
+        r_multiple=2.0,
+    )
+    ok_hard, reason_hard = open_check(
+        wide_sl, {"price": 1000.0, "bid": 998.75, "ask": 1001.25}, atr=40.0,
+        max_drift_atr=0.6, max_spread_pct=0.10, hard_max_spread_pct=0.20, max_spread_sl_ratio=0.10,
+    )
+    assert ok_hard is False and "WIDE_SPREAD" in reason_hard

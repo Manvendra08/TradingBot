@@ -507,6 +507,8 @@ def _run_morning_execution_locked() -> None:
             atr=atr,
             max_drift_atr=float(cfg.get("entry_max_drift_atr", 0.6)),
             max_spread_pct=float(cfg.get("max_spread_pct", 0.10)),
+            hard_max_spread_pct=float(cfg.get("hard_max_spread_pct", 0.20)),
+            max_spread_sl_ratio=float(cfg.get("max_spread_sl_ratio", 0.10)),
         )
         if not passed_open:
             next_status = "RETRY" if is_retryable_skip(open_reason) else "SKIPPED"
@@ -727,6 +729,8 @@ def _run_midday_retry_locked() -> None:
             events_dict=events_dict,
             current_regime=current_regime,
             cfg=cfg,
+            hard_max_spread_pct=float(cfg.get("hard_max_spread_pct", 0.20)),
+            max_spread_sl_ratio=float(cfg.get("max_spread_sl_ratio", 0.10)),
         )
         if not passed_mid:
             combined = _combine_skip_reason(prev_skip, mid_reason)
