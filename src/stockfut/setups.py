@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -54,6 +55,7 @@ class WatchRow:
 _RETRYABLE_SKIP_PREFIXES = (
     "PRICE_DRIFT_EXCEEDED",
     "WIDE_SPREAD",
+    "INVALID_DEPTH",
     "MISSING_QUOTE",
     "MAX_POSITIONS_REACHED",
     "SECTOR_LIMIT_REACHED",
@@ -286,8 +288,10 @@ def _check_spread_ok(
     max_spread_sl_ratio: float = 0.10,
 ) -> Tuple[bool, str]:
     """Validate spread against baseline %, or risk-adjusted (<= ratio of 1R SL) up to hard cap."""
-    if bid <= 0 or ask < bid or ltp <= 0:
-        return True, "OK"
+    if not (math.isfinite(bid) and math.isfinite(ask) and math.isfinite(ltp)):
+        return False, "INVALID_DEPTH (non-finite quote)"
+    if bid <= 0 or ask <= 0 or ask < bid or ltp <= 0:
+        return False, f"INVALID_DEPTH (bid={bid}, ask={ask}, ltp={ltp})"
 
     spread = ask - bid
     spread_pct = (spread / ltp) * 100.0
@@ -329,8 +333,10 @@ def open_check(
         return False, "MISSING_QUOTE"
 
     ltp = float(quote.get("price") or 0.0)
-    bid = float(quote.get("bid") or ltp)
-    ask = float(quote.get("ask") or ltp)
+    raw_bid = quote.get("bid")
+    raw_ask = quote.get("ask")
+    bid = float(raw_bid) if raw_bid is not None else 0.0
+    ask = float(raw_ask) if raw_ask is not None else 0.0
 
     if ltp <= 0:
         return False, "INVALID_LTP"
@@ -426,8 +432,10 @@ def midday_recheck(
         return False, f"REWARD_RISK_INSUFFICIENT ({live_r:.2f}R < {min_r_multiple:.2f}R)"
 
     # 4. Spread check
-    bid = float(quote.get("bid") or ltp)
-    ask = float(quote.get("ask") or ltp)
+    raw_bid = quote.get("bid")
+    raw_ask = quote.get("ask")
+    bid = float(raw_bid) if raw_bid is not None else 0.0
+    ask = float(raw_ask) if raw_ask is not None else 0.0
     return _check_spread_ok(
         bid=bid,
         ask=ask,

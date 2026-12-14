@@ -216,6 +216,8 @@ def _execute_candidate_entry(
     window_tag: str,
 ) -> Tuple[Optional[int], Optional[int], str, str]:
     """Evaluate per-mode risk checks and execute LIVE first; trigger PAPER only if LIVE is off or fails."""
+    from src.stockfut.portfolio_risk import check_entry, check_mode_loss_limits
+
     sym_upper = row.symbol.upper()
     c_cand = {
         "symbol": row.symbol,
@@ -233,31 +235,35 @@ def _execute_candidate_entry(
         elif sym_upper in ctx["open_live_symbols"]:
             live_reason = "ALREADY_OPEN_BROKER_OR_DB"
         else:
-            ok_l, rsn_l = check_entry(
-                c_cand,
-                ctx["live_risk_positions"],
-                equity=equity,
-                cfg=cfg,
-                free_margin_pct=ctx["free_margin_pct"],
-                sector_map=sector_map,
-            )
-            if ok_l:
-                live_tid = live_exec.enter(row, quote=quote, order_tag=f"SF_LIVE_{window_tag}_{row.symbol}")
-                if live_tid:
-                    ctx["open_live_symbols"].add(sym_upper)
-                    ctx["live_risk_positions"].append({
-                        "symbol": row.symbol,
-                        "tradingsymbol": row.tradingsymbol,
-                        "side": row.side,
-                        "lots": row.lots,
-                        "lot_size": row.lot_size,
-                        "remaining_qty": row.lots * row.lot_size,
-                        "entry_price": float(quote["price"]),
-                    })
-                else:
-                    live_reason = "LIVE_ORDER_OR_GATE_BLOCKED"
+            ok_loss, rsn_loss = check_mode_loss_limits("LIVE", equity=equity, cfg=cfg)
+            if not ok_loss:
+                live_reason = rsn_loss
             else:
-                live_reason = rsn_l
+                ok_l, rsn_l = check_entry(
+                    c_cand,
+                    ctx["live_risk_positions"],
+                    equity=equity,
+                    cfg=cfg,
+                    free_margin_pct=ctx["free_margin_pct"],
+                    sector_map=sector_map,
+                )
+                if ok_l:
+                    live_tid = live_exec.enter(row, quote=quote, order_tag=f"SF_LIVE_{window_tag}_{row.symbol}")
+                    if live_tid:
+                        ctx["open_live_symbols"].add(sym_upper)
+                        ctx["live_risk_positions"].append({
+                            "symbol": row.symbol,
+                            "tradingsymbol": row.tradingsymbol,
+                            "side": row.side,
+                            "lots": row.lots,
+                            "lot_size": row.lot_size,
+                            "remaining_qty": row.lots * row.lot_size,
+                            "entry_price": float(quote["price"]),
+                        })
+                    else:
+                        live_reason = "LIVE_ORDER_OR_GATE_BLOCKED"
+                else:
+                    live_reason = rsn_l
 
         if not live_tid and live_reason:
             log.info("[STOCKFUT %s] Live entry skipped for %s: %s", window_tag, row.symbol, live_reason)
@@ -274,23 +280,27 @@ def _execute_candidate_entry(
         if sym_upper in ctx["open_paper_symbols"]:
             paper_reason = "ALREADY_OPEN"
         else:
-            ok_p, rsn_p = check_entry(c_cand, ctx["paper_open"], equity=equity, cfg=cfg, sector_map=sector_map)
-            if ok_p:
-                paper_tid = paper_exec.enter(row, quote=quote, order_tag=f"SF_PAPER_{window_tag}_{row.symbol}")
-                if paper_tid:
-                    ctx["open_paper_symbols"].add(sym_upper)
-                    ctx["paper_open"].append({
-                        "symbol": row.symbol,
-                        "side": row.side,
-                        "lots": row.lots,
-                        "lot_size": row.lot_size,
-                        "remaining_qty": row.lots * row.lot_size,
-                        "entry_price": float(quote["price"]),
-                    })
-                else:
-                    paper_reason = "PAPER_ENTRY_FAILED"
+            ok_p_loss, rsn_p_loss = check_mode_loss_limits("PAPER", equity=equity, cfg=cfg)
+            if not ok_p_loss:
+                paper_reason = rsn_p_loss
             else:
-                paper_reason = rsn_p
+                ok_p, rsn_p = check_entry(c_cand, ctx["paper_open"], equity=equity, cfg=cfg, sector_map=sector_map)
+                if ok_p:
+                    paper_tid = paper_exec.enter(row, quote=quote, order_tag=f"SF_PAPER_{window_tag}_{row.symbol}")
+                    if paper_tid:
+                        ctx["open_paper_symbols"].add(sym_upper)
+                        ctx["paper_open"].append({
+                            "symbol": row.symbol,
+                            "side": row.side,
+                            "lots": row.lots,
+                            "lot_size": row.lot_size,
+                            "remaining_qty": row.lots * row.lot_size,
+                            "entry_price": float(quote["price"]),
+                        })
+                    else:
+                        paper_reason = "PAPER_ENTRY_FAILED"
+                else:
+                    paper_reason = rsn_p
 
     return paper_tid, live_tid, paper_reason, live_reason
 

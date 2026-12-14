@@ -124,24 +124,8 @@ def evaluate_future_exit(
     if ltp <= 0:
         return None
 
-    # 1. HARD_STOP
+    # 1. GAP_THROUGH (Evaluate opening gaps FIRST before intraday HARD_STOP so open-beyond-SL fills at open)
     if current_sl > 0:
-        if is_long and (ltp <= current_sl or low <= current_sl):
-            return ExitDecision(
-                rule="HARD_STOP",
-                action="EXIT_ALL",
-                lots=remaining_lots,
-                reason=f"Price traded through SL ({ltp:.2f} <= {current_sl:.2f})",
-            )
-        elif not is_long and (ltp >= current_sl or high >= current_sl):
-            return ExitDecision(
-                rule="HARD_STOP",
-                action="EXIT_ALL",
-                lots=remaining_lots,
-                reason=f"Price traded through SL ({ltp:.2f} >= {current_sl:.2f})",
-            )
-
-        # 2. GAP_THROUGH (Open price jumped beyond SL)
         if is_long and open_p <= current_sl:
             return ExitDecision(
                 rule="GAP_THROUGH",
@@ -155,6 +139,22 @@ def evaluate_future_exit(
                 action="EXIT_ALL",
                 lots=remaining_lots,
                 reason=f"Opened beyond SL ({open_p:.2f} >= {current_sl:.2f})",
+            )
+
+        # 2. HARD_STOP
+        if is_long and (ltp <= current_sl or low <= current_sl):
+            return ExitDecision(
+                rule="HARD_STOP",
+                action="EXIT_ALL",
+                lots=remaining_lots,
+                reason=f"Price traded through SL ({ltp:.2f} <= {current_sl:.2f})",
+            )
+        elif not is_long and (ltp >= current_sl or high >= current_sl):
+            return ExitDecision(
+                rule="HARD_STOP",
+                action="EXIT_ALL",
+                lots=remaining_lots,
+                reason=f"Price traded through SL ({ltp:.2f} >= {current_sl:.2f})",
             )
 
     # 3. THESIS_BREAK (Evaluated on last completed daily bar at 09:30)

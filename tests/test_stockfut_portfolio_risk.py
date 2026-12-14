@@ -47,11 +47,14 @@ def test_gap_stress_blocks_candidate_that_breaches():
 
 
 def test_daily_loss_counts_unrealised():
-    equity = 10000000.0  # 1 Cr, 2% limit = ₹200,000
+    equity = 10000000.0  # 1 Cr, 0.02 fraction = ₹200,000
     # Realized -100k, Unrealized -110k -> Total -210k -> Exceeded!
-    assert daily_loss_exceeded(equity=equity, realized_pnl=-100000.0, unrealized_pnl=-110000.0, limit_pct=2.0) is True
+    assert daily_loss_exceeded(equity=equity, realized_pnl=-100000.0, unrealized_pnl=-110000.0, limit_pct=0.02) is True
     # Realized -50k, Unrealized -100k -> Total -150k -> Safe
-    assert daily_loss_exceeded(equity=equity, realized_pnl=-50000.0, unrealized_pnl=-100000.0, limit_pct=2.0) is False
+    assert daily_loss_exceeded(equity=equity, realized_pnl=-50000.0, unrealized_pnl=-100000.0, limit_pct=0.02) is False
+    # Exact unit check: ₹100,000 equity with 0.02 fraction -> ₹2,000 threshold
+    assert daily_loss_exceeded(equity=100000.0, realized_pnl=-2000.0, unrealized_pnl=0.0, limit_pct=0.02) is True
+    assert daily_loss_exceeded(equity=100000.0, realized_pnl=-1999.0, unrealized_pnl=0.0, limit_pct=0.02) is False
 
 
 def test_consecutive_losses():

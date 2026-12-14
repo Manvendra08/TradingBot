@@ -124,9 +124,10 @@ class ReplayReport:
 class ReplayEngine:
     """Deterministic Replay Engine for Stock Futures."""
 
-    def __init__(self, cfg: Optional[Dict[str, Any]] = None, capital: float = 10000000.0):
+    def __init__(self, cfg: Optional[Dict[str, Any]] = None, capital: float = 10000000.0, gap_slippage_bps: float = 5.0):
         self.cfg = cfg or load_stockfut_config()
         self.capital = capital
+        self.gap_slippage_bps = float(gap_slippage_bps)
         self.sector_map = load_stockfut_sectors()
 
     @staticmethod
@@ -222,12 +223,20 @@ class ReplayEngine:
         prev_date: str,
         d_idx: int,
         trades: List[ReplayTrade],
+        phase: str = "ALL",
+        skip_entered_today: bool = False,
     ) -> List[Dict[str, Any]]:
         remaining_positions: List[Dict[str, Any]] = []
         try:
-            now_dt = datetime.strptime(curr_date, "%Y-%m-%d").replace(hour=15, minute=25, tzinfo=_IST)
+            now_dt = datetime.strptime(curr_date, "%Y-%m-%d").replace(
+                hour=9 if phase == "OPEN" else 15,
+                minute=30 if phase == "OPEN" else 25,
+                tzinfo=_IST,
+            )
         except Exception:
             now_dt = None
+
+        slip = max(0.0, self.gap_slippage_bps) / 10000.0
 
         for pos in open_positions:
             sym = pos["symbol"]
@@ -239,28 +248,64 @@ class ReplayEngine:
                 remaining_positions.append(pos)
                 continue
 
+            entered_today = pos.get("entry_date") == curr_date
+            if phase == "OPEN":
+                # Only evaluate opening gap-through SL and prior-day THESIS_BREAK before morning entries.
+                if entered_today:
+                    remaining_positions.append(pos)
+                    continue
+                open_px = float(curr_bar["open"])
+                market_snapshot = {
+                    "price": open_px,
+                    "open": open_px,
+                    "high": open_px,
+                    "low": open_px,
+                    "atr": pos["atr"],
+                }
+                dec = evaluate_future_exit(
+                    trade=pos,
+                    market=market_snapshot,
+                    last_daily_bar=prev_bar,
+                    now=now_dt,
+                )
+                if dec and dec.action == "EXIT_ALL" and dec.rule in ("GAP_THROUGH", "THESIS_BREAK"):
+                    is_long = str(pos.get("side", "LONG")).upper() == "LONG"
+                    exit_p = open_px * (1.0 - slip if is_long else 1.0 + slip)
+                    trades.append(self._close_pos_record(pos, exit_p, curr_date, d_idx, dec.rule))
+                else:
+                    remaining_positions.append(pos)
+                continue
+
+            # phase == "EOD" or "ALL"
+            if entered_today and skip_entered_today:
+                remaining_positions.append(pos)
+                continue
+
+            bar_for_eval = curr_bar
+            open_px = float(bar_for_eval.get("open", curr_bar["open"]))
             market_snapshot = {
-                "price": float(curr_bar["close"]),
-                "open": float(curr_bar["open"]),
-                "high": float(curr_bar["high"]),
-                "low": float(curr_bar["low"]),
+                "price": float(bar_for_eval.get("close", curr_bar["close"])),
+                "open": float(pos["entry_price"]) if entered_today else open_px,
+                "high": float(bar_for_eval.get("high", curr_bar["high"])),
+                "low": float(bar_for_eval.get("low", curr_bar["low"])),
                 "atr": pos["atr"],
             }
             dec = evaluate_future_exit(
                 trade=pos,
                 market=market_snapshot,
-                last_daily_bar=prev_bar,
+                last_daily_bar=None if (phase == "EOD" or entered_today) else prev_bar,
                 now=now_dt,
             )
             if dec and dec.action == "EXIT_ALL":
                 if dec.rule == "GAP_THROUGH":
-                    exit_p = float(curr_bar["open"])
+                    is_long = str(pos.get("side", "LONG")).upper() == "LONG"
+                    exit_p = open_px * (1.0 - slip if is_long else 1.0 + slip)
                 elif dec.rule == "HARD_STOP":
                     exit_p = pos["sl"]
                 elif dec.rule == "T2_HIT":
                     exit_p = pos["t2"]
                 else:
-                    exit_p = float(curr_bar["close"])
+                    exit_p = float(bar_for_eval.get("close", curr_bar["close"]))
                 trades.append(self._close_pos_record(pos, exit_p, curr_date, d_idx, dec.rule))
             elif dec and dec.action == "PARTIAL_T1":
                 t1_lots = int(pos.get("t1_lots") or 1)
@@ -380,8 +425,10 @@ class ReplayEngine:
             curr_date = sorted_dates[d_idx]
             prev_date = sorted_dates[d_idx - 1]
 
-            # 1. MORNING (09:30): Check Exits first for open positions
-            open_positions = self._step_exits(open_positions, symbol_daily_data, curr_date, prev_date, d_idx, trades)
+            # 1. MORNING (09:30): Check opening gaps & prior-day thesis breaks BEFORE morning entries
+            open_positions = self._step_exits(
+                open_positions, symbol_daily_data, curr_date, prev_date, d_idx, trades, phase="OPEN"
+            )
 
             # 2. MORNING (09:30): Execute ARMED candidates from yesterday's scan
             for row in armed_queue:
@@ -453,6 +500,11 @@ class ReplayEngine:
 
             # Clear single-shot armed queue
             armed_queue = []
+
+            # 2b. INTRADAY / EOD: Evaluate stops and targets for ALL open positions including entry-day entries
+            open_positions = self._step_exits(
+                open_positions, symbol_daily_data, curr_date, prev_date, d_idx, trades, phase="EOD"
+            )
 
             # 3. EVENING (19:30): Run EOD Scan on completed daily bars
             regime, day_features = self._prepare_day_features(symbol_daily_data, index_daily, curr_date)
@@ -572,7 +624,9 @@ class ReplayEngine:
         for d_idx in range(start_idx, len(all_dates)):
             curr_date = all_dates[d_idx]
             prev_date = all_dates[d_idx - 1]
-            open_positions = self._step_exits(open_positions, symbol_daily_data, curr_date, prev_date, d_idx, trades_b)
+            open_positions = self._step_exits(
+                open_positions, symbol_daily_data, curr_date, prev_date, d_idx, trades_b, phase="OPEN"
+            )
 
             # 12:20 IST: Evaluate yesterday's CANDIDATE names against today's morning 3H bar
             open_syms = {p["symbol"] for p in open_positions}
@@ -697,6 +751,17 @@ class ReplayEngine:
                 open_positions.append(new_pos)
                 open_syms.add(sym)
                 funnel_b["filled"] += 1
+
+            open_positions = self._step_exits(
+                open_positions,
+                symbol_daily_data,
+                curr_date,
+                prev_date,
+                d_idx,
+                trades_b,
+                phase="EOD",
+                skip_entered_today=True,
+            )
 
             # 19:30 EOD: Select tomorrow's CANDIDATE pool
             candidates = []

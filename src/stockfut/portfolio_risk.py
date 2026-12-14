@@ -143,24 +143,93 @@ def check_entry(
     return True, "OK"
 
 
-def daily_loss_exceeded(equity: float, realized_pnl: float, unrealized_pnl: float, limit_pct: float = 2.0) -> bool:
-    """Return True if total daily loss (realized + unrealized) breaches limit_pct of equity."""
+def daily_loss_exceeded(equity: float, realized_pnl: float, unrealized_pnl: float, limit_pct: float = 0.02) -> bool:
+    """Return True if total daily loss (realized + unrealized) breaches fractional limit_pct of equity."""
     total_today = realized_pnl + unrealized_pnl
-    threshold = -1.0 * (limit_pct / 100.0) * equity
+    threshold = -1.0 * float(limit_pct) * equity
     return total_today <= threshold
 
 
-def weekly_loss_exceeded(equity: float, weekly_pnl: float, limit_pct: float = 4.0) -> bool:
-    """Return True if total weekly loss breaches limit_pct of equity."""
-    threshold = -1.0 * (limit_pct / 100.0) * equity
+def weekly_loss_exceeded(equity: float, weekly_pnl: float, limit_pct: float = 0.04) -> bool:
+    """Return True if total weekly loss breaches fractional limit_pct of equity."""
+    threshold = -1.0 * float(limit_pct) * equity
     return weekly_pnl <= threshold
 
 
 def consecutive_losses_exceeded(recent_pnls: List[float], limit: int = 3) -> bool:
     """Return True if last `limit` completed trades are all net negative."""
-    if len(recent_pnls) < limit:
+    if limit <= 0 or len(recent_pnls) < limit:
         return False
     return all(pnl < 0 for pnl in recent_pnls[-limit:])
+
+
+def check_mode_loss_limits(
+    mode: str,
+    equity: float,
+    cfg: Optional[Dict[str, Any]] = None,
+    unrealized_pnl: float = 0.0,
+) -> Tuple[bool, str]:
+    """Enforce per-mode daily, weekly, consecutive-loss, and drawdown limits on entries."""
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    from src.models.schema import get_conn
+
+    config = cfg or load_stockfut_config()
+    daily_frac = float(config.get("daily_loss_limit_pct", 0.02))
+    weekly_frac = float(config.get("weekly_loss_limit_pct", 0.04))
+    consec_limit = int(config.get("consecutive_loss_limit", 3))
+    dd_frac = float(config.get("drawdown_kill_switch_pct", 0.08))
+
+    ist = ZoneInfo("Asia/Kolkata")
+    now_ist = datetime.now(ist)
+    today_prefix = now_ist.strftime("%Y-%m-%d")
+    week_start = (now_ist - timedelta(days=now_ist.weekday())).strftime("%Y-%m-%d")
+
+    modes = ("LIVE", "SHADOW") if str(mode).upper() in ("LIVE", "SHADOW") else ("PAPER",)
+    placeholders = ",".join("?" for _ in modes)
+
+    try:
+        with get_conn(read_only=True) as conn:
+            rows = conn.execute(
+                f"SELECT pnl, exit_time FROM stockfut_trades "
+                f"WHERE mode IN ({placeholders}) AND status LIKE 'CLOSED%' AND exit_time IS NOT NULL "
+                f"ORDER BY exit_time ASC, id ASC",
+                modes,
+            ).fetchall()
+    except Exception as exc:
+        return False, f"LOSS_LIMIT_QUERY_FAILED ({exc})"
+
+    daily_realized = 0.0
+    weekly_realized = 0.0
+    total_realized = 0.0
+    recent_pnls: List[float] = []
+    peak_eq = float(equity)
+    cur_eq = float(equity)
+
+    for r in rows:
+        pnl_v = float(r["pnl"] or 0.0)
+        ex_t = str(r["exit_time"] or "")
+        total_realized += pnl_v
+        cur_eq += pnl_v
+        if cur_eq > peak_eq:
+            peak_eq = cur_eq
+        recent_pnls.append(pnl_v)
+        if ex_t[:10] == today_prefix:
+            daily_realized += pnl_v
+        if ex_t[:10] >= week_start:
+            weekly_realized += pnl_v
+
+    if daily_loss_exceeded(equity, daily_realized, unrealized_pnl, limit_pct=daily_frac):
+        return False, f"DAILY_LOSS_LIMIT_BREACHED (pnl={daily_realized + unrealized_pnl:.2f} <= -{daily_frac * equity:.2f})"
+    if weekly_loss_exceeded(equity, weekly_realized + unrealized_pnl, limit_pct=weekly_frac):
+        return False, f"WEEKLY_LOSS_LIMIT_BREACHED (pnl={weekly_realized + unrealized_pnl:.2f} <= -{weekly_frac * equity:.2f})"
+    if consecutive_losses_exceeded(recent_pnls, limit=consec_limit):
+        return False, f"CONSECUTIVE_LOSS_LIMIT_BREACHED ({consec_limit} losses in a row)"
+    dd_val = peak_eq - (cur_eq + unrealized_pnl)
+    if dd_frac > 0 and dd_val >= dd_frac * peak_eq:
+        return False, f"DRAWDOWN_KILL_SWITCH_BREACHED (dd={dd_val:.2f} >= {dd_frac * peak_eq:.2f})"
+
+    return True, "OK"
 
 
 def compute_portfolio_metrics(

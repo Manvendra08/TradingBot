@@ -100,19 +100,33 @@ class StockfutReconciler:
 
         try:
             positions_data = k.positions()
-            net_positions = positions_data.get("net", [])
+            net_positions = positions_data.get("net", []) if isinstance(positions_data, dict) else []
         except Exception as e:
             log.error("Failed fetching broker positions: %s", e)
             report.is_clean = False
             report.summary = f"BROKER_FETCH_FAILED: {e}"
             return report
 
-        # Filter broker positions to NFO stock futures only
-        broker_fut_map = extract_nfo_stockfut_positions(net_positions)
-
-        # Get DB open trades in LIVE mode
+        # Get DB open trades in LIVE mode before validating snapshot emptiness
         db_trades = get_open_stockfut_trades(mode="LIVE")
         db_fut_map = {t["tradingsymbol"]: t for t in db_trades}
+
+        from src.engine.live_trading import is_valid_positions_snapshot
+        snap_ok, snap_reason = is_valid_positions_snapshot(
+            positions_data,
+            has_open_db_positions=bool(db_trades),
+            kite=k,
+            sleep_s=0.0,
+        )
+        if not snap_ok:
+            log.warning("[RECONCILE] Invalid/empty Kite positions snapshot (%s) — aborting reconciliation", snap_reason)
+            report.is_clean = False
+            report.summary = f"UNRELIABLE_SNAPSHOT: {snap_reason}"
+            return report
+        net_positions = positions_data.get("net", [])
+
+        # Filter broker positions to NFO stock futures only
+        broker_fut_map = extract_nfo_stockfut_positions(net_positions)
 
         # Case 1: DB says OPEN, but Broker is FLAT
         from src.stockfut.executor import LiveExecutor

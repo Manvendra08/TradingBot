@@ -669,14 +669,16 @@ class LiveExecutor:
             return False
 
         symbol = str(trade["symbol"])
-        auth = authorize_broker_execution(
-            symbol, operation="EXIT", scan_context={"strategy": "STOCKFUT", "asset_class": "STOCKFUT"}
-        )
-        if not auth.is_authorized and not auth.is_shadow:
-            log.warning("[%s] LiveExecutor exit blocked by broker_gate: %s", symbol, auth.reason)
-            return False
+        trade_mode = str(trade.get("mode") or "LIVE").upper()
+        shadow_mode = trade_mode == "SHADOW"
 
-        shadow_mode = bool(auth.is_shadow) or str(trade.get("mode", "")).upper() == "SHADOW"
+        if not shadow_mode:
+            auth = authorize_broker_execution(
+                symbol, operation="EXIT", scan_context={"strategy": "STOCKFUT", "asset_class": "STOCKFUT"}
+            )
+            if not auth.is_authorized:
+                log.warning("[%s] LiveExecutor exit blocked by broker_gate (%s); keeping real trade #%d OPEN", symbol, auth.reason, trade_id)
+                return False
         kite = self._get_kite()
         if not kite and not shadow_mode:
             log.error("[%s] Kite client unavailable for LiveExecutor.apply_exit #%d", symbol, trade_id)
