@@ -286,35 +286,61 @@ def monitor_tfss_exits(symbol: str, scan_context: dict, table: str = "paper_trad
         }
 
     # Precedent 1: Global 3.0% Capital Stop
+    from src.engine.exit_evaluator import order_legs_for_exit
+    ordered_open_legs = order_legs_for_exit(open_legs)
+
     if total_unrealized_pnl <= -max_allowed_book_loss:
         log.warning(
             "%s: TFSS EMERGENCY 3%% RISK CAP HIT — total P&L ₹%.2f breached limit -₹%.2f. Closing all %d open legs.",
             symbol, total_unrealized_pnl, max_allowed_book_loss, len(open_legs)
         )
-        for leg in open_legs:
+        short_failed = False
+        for leg in ordered_open_legs:
+            if short_failed and str(leg.get("side") or "").upper() == "BUY":
+                log.error("%s: TFSS skipping wing #%s close because a short leg failed to exit", symbol, leg["id"])
+                continue
             lid = leg["id"]
             live_info = leg_live_data.get(lid, {})
             exit_p = live_info.get("current_premium")
-            _close_single_tfss_leg(table, lid, now_iso, underlying, exit_p, "CLOSED_PORTFOLIO_3PCT_RISK_CAP", "3% Portfolio Risk Cap Exceeded")
-            actions.append({"action": "CLOSED_PORTFOLIO_3PCT_RISK_CAP", "trade_id": lid, "symbol": symbol})
+            ok = _close_single_tfss_leg(table, lid, now_iso, underlying, exit_p, "CLOSED_PORTFOLIO_3PCT_RISK_CAP", "3% Portfolio Risk Cap Exceeded", leg_row=leg, symbol=symbol)
+            if ok:
+                actions.append({"action": "CLOSED_PORTFOLIO_3PCT_RISK_CAP", "trade_id": lid, "symbol": symbol})
+            elif str(leg.get("side") or "").upper() == "SELL":
+                short_failed = True
         return actions
 
-    # Precedent 2: Friday Weekend Risk CAS close (>= 15:35 IST)
-    time_val = now_ist.hour * 100 + now_ist.minute
-    if now_ist.weekday() == 4 and time_val >= 1535:
-        log.info("%s: TFSS Friday mandatory square-off (%04d IST). Closing all %d open legs.", symbol, time_val, len(open_legs))
-        for leg in open_legs:
+    # Precedent 2: Friday Weekend Risk CAS close (aligned with SEBI Dec 7+ / MCX session clock)
+    from datetime import date as _date
+    is_mcx = any(m in symbol.upper() for m in ("NATURALGAS", "CRUDEOIL", "GOLD", "SILVER"))
+    is_dec7_plus = now_ist.date() >= _date(2026, 12, 7)
+    now_hm = (now_ist.hour, now_ist.minute)
+    if is_mcx:
+        friday_hit = now_hm >= (23, 25)
+    elif is_dec7_plus:
+        friday_hit = now_hm >= (15, 40)
+    else:
+        friday_hit = now_hm >= (15, 35)
+    if now_ist.weekday() == 4 and friday_hit:
+        log.info("%s: TFSS Friday mandatory square-off (%02d:%02d IST). Closing all %d open legs.", symbol, now_ist.hour, now_ist.minute, len(open_legs))
+        short_failed = False
+        for leg in ordered_open_legs:
+            if short_failed and str(leg.get("side") or "").upper() == "BUY":
+                log.error("%s: TFSS skipping wing #%s Friday close because a short leg failed to exit", symbol, leg["id"])
+                continue
             lid = leg["id"]
             live_info = leg_live_data.get(lid, {})
             exit_p = live_info.get("current_premium")
-            _close_single_tfss_leg(table, lid, now_iso, underlying, exit_p, "CLOSED_FRIDAY_WEEKEND_RISK", "Friday CAS Mandatory Square-off")
-            actions.append({"action": "CLOSED_FRIDAY_WEEKEND_RISK", "trade_id": lid, "symbol": symbol})
+            ok = _close_single_tfss_leg(table, lid, now_iso, underlying, exit_p, "CLOSED_FRIDAY_WEEKEND_RISK", "Friday CAS Mandatory Square-off", leg_row=leg, symbol=symbol)
+            if ok:
+                actions.append({"action": "CLOSED_FRIDAY_WEEKEND_RISK", "trade_id": lid, "symbol": symbol})
+            elif str(leg.get("side") or "").upper() == "SELL":
+                short_failed = True
         return actions
 
     # Precedents 3, 4, 5: Selective Delta-Stop, Profit Target, Reversal
     persisted = compute_persisted_trend(symbol, scan_context)
 
-    for leg in open_legs:
+    for leg in ordered_open_legs:
         lid = leg["id"]
         side = str(leg.get("side") or "").upper()
         otype = str(leg.get("option_type") or "").upper()
@@ -363,17 +389,18 @@ def monitor_tfss_exits(symbol: str, scan_context: dict, table: str = "paper_trad
                     )
 
         if should_close:
-            _close_single_tfss_leg(table, lid, now_iso, underlying, current_p, exit_status, exit_log_reason)
-            actions.append({"action": exit_status, "trade_id": lid, "symbol": symbol, "reason": exit_log_reason})
+            short_ok = _close_single_tfss_leg(table, lid, now_iso, underlying, current_p, exit_status, exit_log_reason, leg_row=leg, symbol=symbol)
+            if short_ok:
+                actions.append({"action": exit_status, "trade_id": lid, "symbol": symbol, "reason": exit_log_reason})
 
-            # If this short leg had a disaster wing paired with it, close the disaster wing as well
-            wing_leg = _find_paired_wing(open_legs, leg)
-            if wing_leg:
-                w_lid = wing_leg["id"]
-                w_live = leg_live_data.get(w_lid, {})
-                w_exit_p = w_live.get("current_premium", wing_leg.get("entry_premium"))
-                _close_single_tfss_leg(table, w_lid, now_iso, underlying, w_exit_p, exit_status, f"Paired disaster wing closed with leg #{lid}")
-                actions.append({"action": f"{exit_status}_WING", "trade_id": w_lid, "symbol": symbol})
+                # Only release paired disaster wing AFTER short leg exit succeeds
+                wing_leg = _find_paired_wing(open_legs, leg)
+                if wing_leg:
+                    w_lid = wing_leg["id"]
+                    w_live = leg_live_data.get(w_lid, {})
+                    w_exit_p = w_live.get("current_premium", wing_leg.get("entry_premium"))
+                    if _close_single_tfss_leg(table, w_lid, now_iso, underlying, w_exit_p, exit_status, f"Paired disaster wing closed with leg #{lid}", leg_row=wing_leg, symbol=symbol):
+                        actions.append({"action": f"{exit_status}_WING", "trade_id": w_lid, "symbol": symbol})
 
     return actions
 
@@ -402,18 +429,37 @@ def _close_single_tfss_leg(
     exit_premium: float | None,
     status: str,
     reason: str,
-) -> None:
-    """Close a TFSS leg in either paper_trades or live_trades."""
+    leg_row: dict | None = None,
+    symbol: str | None = None,
+) -> bool:
+    """Close a TFSS leg in paper_trades or via broker-verified _exit_open_live_trade for live_trades."""
     try:
         if table == "live_trades":
-            close_live_trade(
-                trade_id=trade_id,
-                closed_at=closed_at_iso,
-                exit_underlying=exit_underlying,
+            from src.models.schema import get_conn
+            from src.engine.live_trading import _exit_open_live_trade, get_kite_client, _is_shadow_live_trade
+
+            trade = leg_row
+            if not trade:
+                with get_conn(read_only=True) as conn:
+                    r = conn.execute("SELECT * FROM live_trades WHERE id=?", (trade_id,)).fetchone()
+                    trade = dict(r) if r else None
+            if not trade or trade.get("status") != "OPEN":
+                return False
+            sym = symbol or str(trade.get("symbol") or "")
+            is_shadow = _is_shadow_live_trade(trade)
+            kite = None if is_shadow else get_kite_client()
+            _exit_open_live_trade(
+                kite=kite,
+                symbol=sym,
+                trade=trade,
+                underlying=exit_underlying,
                 exit_premium=exit_premium,
                 status=status,
                 reason=reason,
+                shadow_mode=is_shadow,
+                now_iso=closed_at_iso,
             )
+            return True
         else:
             close_paper_trade(
                 trade_id=trade_id,
@@ -423,8 +469,10 @@ def _close_single_tfss_leg(
                 status=status,
                 reason=reason,
             )
-    except Exception as exc:
-        log.exception("Failed to close TFSS leg #%s in %s: %s", trade_id, table, exc)
+            return True
+    except Exception as e:
+        log.error("Failed to close TFSS leg #%s (%s): %s", trade_id, table, e)
+        return False
 
 
 def run_tfss_strategy(
@@ -785,57 +833,150 @@ def run_live_tfss_strategy(
     wing_order_id = f"sh-tfss-w-{uuid.uuid4().hex[:8]}" if is_shadow and wing_candidate else None
 
     if not is_shadow:
-        # Real Kite Order Placement
+        # Real Kite Order Placement with pre-resolved instruments, fill checks, and rollback
+        from config.symbol_classes import get_kite_exchange
+        from src.engine.live_trading import (
+            confirm_order_fill,
+            get_kite_client,
+            place_kite_order,
+        )
+        from src.engine.multileg_live_trading import _cancel_pending_order
+        from src.engine.symbol_resolver import resolve_instrument
+
+        kite = get_kite_client()
+        if not kite:
+            return {"action": "BLOCKED_NO_KITE_CLIENT", "reason": "Kite client unavailable"}
+
+        exchange = get_kite_exchange(symbol)
+        res_short = resolve_instrument(symbol, expiry, short_strike, option_type)
+        if not res_short or not res_short.get("tradingsymbol"):
+            return {"action": "BLOCKED_INSTRUMENT_NOT_RESOLVED", "reason": "Could not resolve short instrument"}
+
+        res_wing = None
+        if wing_candidate:
+            res_wing = resolve_instrument(symbol, expiry, float(wing_candidate["strike"]), option_type)
+            if not res_wing or not res_wing.get("tradingsymbol"):
+                return {
+                    "action": "BLOCKED_WING_NOT_RESOLVED",
+                    "reason": f"Could not resolve protective wing {wing_candidate['strike']} {option_type} before short entry",
+                }
+
+        base_sym = symbol.upper().split()[0]
+        lot_size = LOT_SIZES.get(symbol, LOT_SIZES.get(base_sym, 1))
+        quantity = lots * lot_size
+
+        # 1. Place and verify short leg fill
         try:
-            from src.engine.live_trading import get_kite_client, place_kite_order, confirm_order_fill
-            from src.engine.symbol_resolver import resolve_instrument
-            kite = get_kite_client()
-            if not kite:
-                return {"action": "BLOCKED_NO_KITE_CLIENT", "reason": "Kite client unavailable"}
-
-            # Resolve short leg instrument
-            res_short = resolve_instrument(symbol, expiry, short_strike, option_type)
-            if not res_short or not res_short.get("tradingsymbol"):
-                return {"action": "BLOCKED_INSTRUMENT_NOT_RESOLVED", "reason": "Could not resolve short instrument"}
-
-            base_sym = symbol.upper().split()[0]
-            lot_size = LOT_SIZES.get(base_sym, 1)
-            quantity = lots * lot_size
-
-            # Place short order
             short_order_id = place_kite_order(
                 kite=kite,
+                symbol=symbol,
+                exchange=exchange,
                 tradingsymbol=res_short["tradingsymbol"],
-                exchange=res_short.get("exchange", "NFO"),
                 transaction_type="SELL",
                 quantity=quantity,
-                order_type="MARKET",
-                price=None,
+                shadow_mode=False,
+                expected_price=short_premium,
+                tick_size=float(res_short.get("tick_size") or 0.05),
+                lot_size=lot_size,
+                marketable=True,
             )
             status, msg = confirm_order_fill(kite, short_order_id, shadow_mode=False)
-            if status != "COMPLETE":
-                log.error("%s: TFSS short leg fill failed (%s: %s) — aborting", symbol, status, msg)
-                return {"action": "BLOCKED_ORDER_FAILED", "reason": f"Kite fill failed: {msg}"}
-
-            # If disaster wing enabled, place wing order
-            if wing_candidate:
-                res_wing = resolve_instrument(symbol, expiry, float(wing_candidate["strike"]), option_type)
-                if res_wing and res_wing.get("tradingsymbol"):
-                    wing_order_id = place_kite_order(
-                        kite=kite,
-                        tradingsymbol=res_wing["tradingsymbol"],
-                        exchange=res_wing.get("exchange", "NFO"),
-                        transaction_type="BUY",
-                        quantity=quantity,
-                        order_type="MARKET",
-                        price=None,
-                    )
-                    confirm_order_fill(kite, wing_order_id, shadow_mode=False)
         except Exception as exc:
-            log.exception("%s: TFSS live broker order placement failed: %s", symbol, exc)
+            log.exception("%s: TFSS short order placement/confirmation failed: %s", symbol, exc)
             return {"action": "BLOCKED_BROKER_EXCEPTION", "reason": str(exc)}
 
-    # Step 11: Record to live_trades
+        if status not in ("COMPLETE", "REJECTED", "CANCELLED"):
+            status, filled_s = _cancel_pending_order(kite, str(short_order_id))
+            if filled_s >= quantity:
+                status = "COMPLETE"
+
+        if status != "COMPLETE":
+            # Check partial fill on short before aborting
+            from src.engine.multileg_live_trading import _filled_qty
+            filled_s = _filled_qty(kite, str(short_order_id))
+            if filled_s > 0:
+                try:
+                    rb_id = place_kite_order(
+                        kite=kite,
+                        symbol=symbol,
+                        exchange=exchange,
+                        tradingsymbol=res_short["tradingsymbol"],
+                        transaction_type="BUY",
+                        quantity=filled_s,
+                        shadow_mode=False,
+                        expected_price=short_premium,
+                        tick_size=float(res_short.get("tick_size") or 0.05),
+                        is_hedge=True,
+                        lot_size=lot_size,
+                        marketable=True,
+                    )
+                    confirm_order_fill(kite, rb_id, shadow_mode=False)
+                except Exception as rb_err:
+                    log.critical("%s: TFSS failed rolling back partial short (%d qty): %s", symbol, filled_s, rb_err)
+            log.error("%s: TFSS short leg fill failed (%s: %s) — aborted cleanly", symbol, status, msg)
+            return {"action": "BLOCKED_ORDER_FAILED", "reason": f"Kite fill failed: {msg}"}
+
+        # 2. Place and verify protective wing leg; roll back short if wing fails!
+        if wing_candidate and res_wing:
+            wing_ok = False
+            wing_err_msg = ""
+            try:
+                wing_order_id = place_kite_order(
+                    kite=kite,
+                    symbol=symbol,
+                    exchange=exchange,
+                    tradingsymbol=res_wing["tradingsymbol"],
+                    transaction_type="BUY",
+                    quantity=quantity,
+                    shadow_mode=False,
+                    expected_price=float(wing_candidate["premium"]),
+                    tick_size=float(res_wing.get("tick_size") or 0.05),
+                    is_hedge=True,
+                    lot_size=lot_size,
+                    marketable=True,
+                )
+                w_status, w_msg = confirm_order_fill(kite, wing_order_id, shadow_mode=False)
+                if w_status not in ("COMPLETE", "REJECTED", "CANCELLED"):
+                    w_status, w_filled = _cancel_pending_order(kite, str(wing_order_id))
+                    if w_filled >= quantity:
+                        w_status = "COMPLETE"
+                if w_status == "COMPLETE":
+                    wing_ok = True
+                else:
+                    wing_err_msg = f"Wing {w_status}: {w_msg}"
+            except Exception as w_exc:
+                wing_err_msg = str(w_exc)
+
+            if not wing_ok:
+                log.error("%s: TFSS protective wing failed (%s) after short fill — rolling back short leg", symbol, wing_err_msg)
+                rb_filled = False
+                try:
+                    rb_id = place_kite_order(
+                        kite=kite,
+                        symbol=symbol,
+                        exchange=exchange,
+                        tradingsymbol=res_short["tradingsymbol"],
+                        transaction_type="BUY",
+                        quantity=quantity,
+                        shadow_mode=False,
+                        expected_price=short_premium,
+                        tick_size=float(res_short.get("tick_size") or 0.05),
+                        is_hedge=True,
+                        lot_size=lot_size,
+                        marketable=True,
+                    )
+                    rb_status, _ = confirm_order_fill(kite, rb_id, shadow_mode=False)
+                    rb_filled = (rb_status == "COMPLETE")
+                except Exception as rb_exc:
+                    log.critical("%s: TFSS short rollback raised after wing failure: %s", symbol, rb_exc)
+
+                if rb_filled:
+                    return {"action": "BLOCKED_WING_ROLLED_BACK", "reason": f"Wing failed ({wing_err_msg}); short rolled back"}
+                # Rollback failed — persist unprotected short leg in live_trades so monitor tracks real exposure!
+                wing_candidate = None
+                wing_order_id = None
+
+    # Step 11: Record to live_trades with explicit persisted origin
     short_trade_data = {
         "opened_at": now_iso,
         "symbol": symbol,
@@ -854,15 +995,16 @@ def run_live_tfss_strategy(
         "status": "OPEN",
         "reason": f"TFSS Tranche {tranche_idx+1}/3 | {persisted.label} ({persisted.agreeing_count}/5 scans)",
         "digest_id": digest_id,
-        "trade_status": "TRIGGERED_CORE",
+        "trade_status": "SHADOW" if is_shadow else "TRIGGERED_CORE",
+        "trade_mode": "SHADOW" if is_shadow else "LIVE",
         "setup_type": "TFSS",
         "leg_group_id": leg_group_id,
         "tranche_index": tranche_idx,
         "decision_reason": f"TFSS live/shadow {side} Tranche {tranche_idx} entered",
         "confidence_score": 85,
         "broker_order_id": short_order_id,
-        "broker_status": "COMPLETE",
-        "signal_key": f"{symbol}:{option_type}:{int(short_strike)}:{today_date}:TFSS:{tranche_idx}:short:live",
+        "broker_status": "SHADOW" if is_shadow else "COMPLETE",
+        "signal_key": f"{symbol}:{option_type}:{int(short_strike)}:{today_date}:TFSS:{tranche_idx}:short:{'shadow' if is_shadow else 'live'}",
     }
     short_id = insert_live_trade(short_trade_data)
 
@@ -888,15 +1030,16 @@ def run_live_tfss_strategy(
             "status": "OPEN",
             "reason": f"TFSS Disaster Wing | paired with live short leg #{short_id}",
             "digest_id": digest_id,
-            "trade_status": "TRIGGERED_CORE",
+            "trade_status": "SHADOW" if is_shadow else "TRIGGERED_CORE",
+            "trade_mode": "SHADOW" if is_shadow else "LIVE",
             "setup_type": "TFSS",
             "leg_group_id": leg_group_id,
             "tranche_index": tranche_idx,
             "decision_reason": "TFSS Disaster Wing 0.03d hedge",
             "confidence_score": 85,
             "broker_order_id": wing_order_id,
-            "broker_status": "COMPLETE",
-            "signal_key": f"{symbol}:{option_type}:{int(wing_strike)}:{today_date}:TFSS:{tranche_idx}:wing:live",
+            "broker_status": "SHADOW" if is_shadow else "COMPLETE",
+            "signal_key": f"{symbol}:{option_type}:{int(wing_strike)}:{today_date}:TFSS:{tranche_idx}:wing:{'shadow' if is_shadow else 'live'}",
         }
         wing_id = insert_live_trade(wing_trade_data)
 

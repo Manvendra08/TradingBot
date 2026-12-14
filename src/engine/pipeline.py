@@ -1654,9 +1654,34 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
                                     log.info("%s: skipping new multileg live entry — paper is holding active book(s) from earlier cycle", symbol)
                                     continue
                         if sid in ("CORE", "NG_MOMENTUM", "NG_PARITY", "NG_EVENT"):
+                            live_intel = intel
+                            if sid == "NG_PARITY":
+                                from src.engine.ng_parity_strategy import evaluate_ng_parity_signal
+                                parity_sig = res if (isinstance(res, dict) and res.get("action")) else evaluate_ng_parity_signal(symbol, scan_context)
+                                p_act = str((parity_sig or {}).get("action") or "").upper()
+                                if p_act not in ("EXECUTED", "ENTER"):
+                                    log.info(
+                                        "%s: skipping NG_PARITY live/shadow entry — parity signal=%s (%s)",
+                                        symbol,
+                                        p_act or "NONE",
+                                        (parity_sig or {}).get("reason"),
+                                    )
+                                    try:
+                                        from src.models.schema import get_open_live_trade
+                                        if get_open_live_trade(symbol):
+                                            from src.engine.live_trading import run_live_trading
+                                            exit_only_intel = dict(intel) if isinstance(intel, dict) else {}
+                                            exit_only_intel["is_exit_poll"] = True
+                                            exit_only_intel["trade_decision"] = {"status": "BLOCKED", "reason": "NG_PARITY_HOLD_EXIT_ONLY"}
+                                            run_live_trading(symbol, scan_context, scan_digest_id, exit_only_intel, ai_verdict=None)
+                                    except Exception:
+                                        log.exception("%s: exit-only live monitoring failed for NG_PARITY", symbol)
+                                    continue
+                                live_intel = dict(intel) if isinstance(intel, dict) else {}
+                                live_intel["ng_parity_signal"] = parity_sig
                             try:
                                 from src.engine.live_trading import run_live_trading
-                                run_live_trading(symbol, scan_context, scan_digest_id, intel, ai_verdict=llm_verdict)
+                                run_live_trading(symbol, scan_context, scan_digest_id, live_intel, ai_verdict=llm_verdict)
                             except Exception as le:
                                 log.exception("%s: live/shadow trading execution failed for %s", symbol, sid)
                         elif sid == "TIMEFRAME":

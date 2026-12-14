@@ -37,41 +37,37 @@ def check_deviation_stable_or_shrinking(current_dev: float) -> bool:
         log.warning("Failed to check shrinking deviation: %s", e)
     return True
 
-def run_ng_parity_strategy(
-    symbol: str,
-    scan_context: dict,
-    digest_id: str,
-    intel: dict,
-    ai_verdict=None,
-) -> dict | None:
-    """
-    Natural Gas Parity Strategy Runner (Session A).
+def evaluate_ng_parity_signal(symbol: str, scan_context: dict) -> dict | None:
+    """Evaluate Natural Gas parity mean-reversion signal without mutating state.
+
+    Shared typed decision used by both paper and live runners so a HOLD or
+    BLOCKED parity decision can never fall through to generic CORE/OI entry.
     """
     from config.settings import (
+        MAX_NG_PARITY_SL_POINTS,
+        MIN_NG_PARITY_SL_POINTS,
+        NG_MIN_DTE_ENTRY,
         NG_STRATEGY_ENABLED,
         PARITY_DEV_ENTRY_PCT,
         PARITY_DEV_MAX_ENTRY_PCT,
         PARITY_DEV_STOP_MULT,
-        MAX_NG_PARITY_SL_POINTS,
-        MIN_NG_PARITY_SL_POINTS,
-        NG_MIN_DTE_ENTRY,
     )
-    
+
     if not NG_STRATEGY_ENABLED:
-        return None
+        return {"action": "BLOCKED_DISABLED", "reason": "NG parity strategy disabled"}
 
     now_ist = datetime.now(IST)
     from src.engine.ng_session_router import get_ng_regime
-    regime, reason = get_ng_regime(now_ist)
 
+    regime, _ = get_ng_regime(now_ist)
     if regime != "PARITY":
-        return None
+        return {"action": "BLOCKED_REGIME", "reason": f"NG regime is {regime}, not PARITY"}
 
-    # DTE Guard: Never enter parity mean-reversion trades on expiring contracts (DTE <= 3)
-    expiry_str = scan_context.get("futures_expiry") or scan_context.get("expiry")
+    expiry_str = (scan_context or {}).get("futures_expiry") or (scan_context or {}).get("expiry")
     if expiry_str:
         try:
             from datetime import datetime as _dt
+
             cleaned_exp = str(expiry_str).strip().split("T")[0].split()[0]
             exp_date = None
             for fmt in ("%Y-%m-%d", "%d-%b-%Y", "%d-%m-%Y"):
@@ -83,16 +79,22 @@ def run_ng_parity_strategy(
             if exp_date:
                 dte = (exp_date - now_ist.date()).days
                 if dte <= NG_MIN_DTE_ENTRY:
-                    log.info("NG Parity Entry blocked: Expiring contract (DTE=%d <= %d). Rollover basis uncoupled.", dte, NG_MIN_DTE_ENTRY)
-                    return {"action": "BLOCKED_EXPIRY", "reason": f"Expiring contract (DTE={dte} <= {NG_MIN_DTE_ENTRY})"}
+                    log.info(
+                        "NG Parity Entry blocked: Expiring contract (DTE=%d <= %d). Rollover basis uncoupled.",
+                        dte,
+                        NG_MIN_DTE_ENTRY,
+                    )
+                    return {
+                        "action": "BLOCKED_EXPIRY",
+                        "reason": f"Expiring contract (DTE={dte} <= {NG_MIN_DTE_ENTRY})",
+                    }
         except Exception as e:
             log.debug("NG Parity DTE check error: %s", e)
 
     underlying = float((scan_context or {}).get("underlying") or 0.0)
     if underlying <= 0:
-        return None
+        return {"action": "BLOCKED_PLAN", "reason": "Missing valid underlying price"}
 
-    # Calculate fair value and deviation
     parity_state = get_parity_state(underlying)
     if not parity_state.valid:
         log.warning("NG Parity Strategy: Parity calculations are invalid/stale. Blocking entry.")
@@ -101,7 +103,6 @@ def run_ng_parity_strategy(
     dev_pct = parity_state.dev_pct
     abs_dev = abs(dev_pct)
 
-    # Entry Check 1: Deviation threshold (must be within tradeable mean-reversion band)
     if abs_dev < PARITY_DEV_ENTRY_PCT:
         return {"action": "HOLD", "reason": f"Deviation {dev_pct:+.2f}% < threshold {PARITY_DEV_ENTRY_PCT}%"}
 
@@ -116,50 +117,43 @@ def run_ng_parity_strategy(
             "reason": f"Deviation {dev_pct:+.2f}% exceeds max limit ({PARITY_DEV_MAX_ENTRY_PCT}%)",
         }
 
-    # Entry Check 2: Position limit (enforced at NG_MAX_POSITIONS = 1)
     if not check_ng_position_limit():
         return {"action": "BLOCKED_RISK", "reason": "NG position limit hit"}
 
-    # Entry Check 3: Daily loss cap
     if check_ng_daily_loss_cap():
         log.warning("NG Parity Entry blocked: Daily loss cap hit.")
         return {"action": "BLOCKED_RISK", "reason": "NG daily loss cap hit"}
 
-    # Entry Check 4: Shrinking deviation
     if not check_deviation_stable_or_shrinking(dev_pct):
         log.info("NG Parity Entry blocked: Deviation is expanding (catching the tail).")
         return {"action": "HOLD", "reason": f"Deviation expanding ({dev_pct:+.2f}%)"}
 
-    # Determine Side: dev > 0 (MCX rich) -> SELL FUT; dev < 0 (MCX cheap) -> BUY FUT
     side = "SELL" if dev_pct > 0 else "BUY"
     verdict = "NG Parity - Short" if side == "SELL" else "NG Parity - Long"
 
-    # Check Macro Context: Block selling rich MCX into an active BULLISH_TIGHTENING stance during rollover squeeze weeks
     try:
         from src.engine.ng_macro_context import get_active_ng_macro_context
+
         macro_ctx = get_active_ng_macro_context()
         macro_stance = macro_ctx.get("macro_stance", "NEUTRAL_BALANCED")
         squeeze_risk = macro_ctx.get("is_rollover_squeeze_risk", False)
         if side == "SELL" and macro_stance == "BULLISH_TIGHTENING" and squeeze_risk:
-            log.warning("NG Parity Entry blocked: Selling rich MCX into front-month rollover short squeeze & BULLISH_TIGHTENING stance.")
+            log.warning(
+                "NG Parity Entry blocked: Selling rich MCX into front-month rollover short squeeze & BULLISH_TIGHTENING stance."
+            )
             return {"action": "BLOCKED_RISK", "reason": "Rollover squeeze & BULLISH_TIGHTENING stance"}
     except Exception as e:
         log.debug("NG Parity Macro Context check error: %s", e)
 
-    # Sizing calculations
-    config = load_runtime_config()
-    capital = float(config.get("live_capital_per_trade_inr") or 50000.0)
-    
-    # Stop distance in rupees/points: dev_pct * multiplier, capped strictly to realistic bounds
     raw_stop_points = abs(dev_pct * PARITY_DEV_STOP_MULT / 100.0 * underlying)
     stop_distance_points = min(MAX_NG_PARITY_SL_POINTS, max(MIN_NG_PARITY_SL_POINTS, raw_stop_points))
 
-    sl_underlying = round(underlying + stop_distance_points if side == "SELL" else underlying - stop_distance_points, 2)
-    # Target is parity (deviation = 0)
+    sl_underlying = round(
+        underlying + stop_distance_points if side == "SELL" else underlying - stop_distance_points, 2
+    )
     target_underlying = round(parity_state.fair_value, 2)
     target_distance_points = abs(target_underlying - underlying)
 
-    # R:R sanity check: Target must be at least equal to SL distance (1:1 minimum)
     if target_distance_points < stop_distance_points:
         log.info(
             "NG Parity Entry blocked: Unfavorable R:R (target=%.2f pts < SL=%.2f pts)",
@@ -170,16 +164,59 @@ def run_ng_parity_strategy(
             "action": "BLOCKED_RISK",
             "reason": f"Unfavorable R:R (target={target_distance_points:.2f} pts < SL={stop_distance_points:.2f} pts)",
         }
-    
-    # Link lots to number defined in Setting cockpit (runtime_config.json)
+
+    return {
+        "action": "ENTER",
+        "setup_type": "NG_PARITY",
+        "side": side,
+        "option_type": "FUT",
+        "strike": None,
+        "expiry": expiry_str,
+        "verdict_label": verdict,
+        "entry_underlying": underlying,
+        "entry_premium": underlying,
+        "sl_underlying": sl_underlying,
+        "sl_premium": sl_underlying,
+        "target_underlying": target_underlying,
+        "target_premium": target_underlying,
+        "entry_dev_pct": dev_pct,
+        "reason": f"NG Parity entry | dev={dev_pct:.2f}% (threshold={PARITY_DEV_ENTRY_PCT}%)",
+    }
+
+
+def run_ng_parity_strategy(
+    symbol: str,
+    scan_context: dict,
+    digest_id: str,
+    intel: dict,
+    ai_verdict=None,
+) -> dict | None:
+    """
+    Natural Gas Parity Strategy Runner (Session A — Paper).
+    """
+    sig = evaluate_ng_parity_signal(symbol, scan_context)
+    if not sig:
+        return None
+    if sig.get("action") != "ENTER":
+        # Preserve legacy None return when strategy disabled or outside PARITY regime
+        if sig.get("action") in ("BLOCKED_DISABLED", "BLOCKED_REGIME"):
+            return None
+        return sig
+
+    side = sig["side"]
+    verdict = sig["verdict_label"]
+    underlying = sig["entry_underlying"]
+    sl_underlying = sig["sl_underlying"]
+    target_underlying = sig["target_underlying"]
+    dev_pct = sig["entry_dev_pct"]
+
     from src.engine.capital_allocator import calculate_trade_lots
 
-    is_broker_mode = not bool(config.get("live_broker_disabled", False))
     raw_lots = calculate_trade_lots(
         "NATURALGAS",
         underlying,
         side=side,
-        is_paper=not is_broker_mode,
+        is_paper=True,
         setup_type="NG_PARITY",
         option_type="FUT",
     )
@@ -196,7 +233,7 @@ def run_ng_parity_strategy(
     trade_data = {
         "opened_at": opened_at,
         "symbol": "NATURALGAS",
-        "expiry": scan_context.get("futures_expiry") or scan_context.get("expiry"),
+        "expiry": sig.get("expiry"),
         "verdict_label": verdict,
         "side": side,
         "option_type": "FUT",
@@ -207,7 +244,7 @@ def run_ng_parity_strategy(
         "target_underlying": target_underlying,
         "lots": lots,
         "status": "OPEN",
-        "reason": f"NG Parity entry | dev={dev_pct:.2f}% (threshold={PARITY_DEV_ENTRY_PCT}%)",
+        "reason": sig["reason"],
         "digest_id": digest_id,
         "trade_status": "TRIGGERED_CORE",
         "setup_type": "NG_PARITY",
@@ -219,24 +256,34 @@ def run_ng_parity_strategy(
         "signal_key": signal_key,
         "regime": "PARITY",
         "underlying": underlying,
-        "entry_dev_pct": dev_pct
+        "entry_dev_pct": dev_pct,
     }
 
     trade_id = insert_paper_trade(trade_data)
     if trade_id:
-        log.info("Opened NG Parity paper trade #%d | %s FUT %d lots at %g | SL %g, Tgt %g",
-                 trade_id, side, lots, underlying, sl_underlying, target_underlying)
+        log.info(
+            "Opened NG Parity paper trade #%d | %s FUT %d lots at %g | SL %g, Tgt %g",
+            trade_id,
+            side,
+            lots,
+            underlying,
+            sl_underlying,
+            target_underlying,
+        )
         try:
             from src.alerts.telegram_dispatcher import send_text
-            send_text(f"🚀 **NG PARITY Paper Trade OPENED**\n"
-                      f"• Side: {side} FUT\n"
-                      f"• Price: ₹{underlying:.2f}\n"
-                      f"• Deviation: {dev_pct:.2f}%\n"
-                      f"• Lots: {lots} (lot size: {LOT_SIZES.get('NATURALGAS', 1250)})\n"
-                      f"• SL: ₹{sl_underlying:.2f} | Tgt: ₹{target_underlying:.2f}")
+
+            send_text(
+                f"🚀 **NG PARITY Paper Trade OPENED**\n"
+                f"• Side: {side} FUT\n"
+                f"• Price: ₹{underlying:.2f}\n"
+                f"• Deviation: {dev_pct:.2f}%\n"
+                f"• Lots: {lots} (lot size: {LOT_SIZES.get('NATURALGAS', 1250)})\n"
+                f"• SL: ₹{sl_underlying:.2f} | Tgt: ₹{target_underlying:.2f}"
+            )
         except Exception:
             pass
-        return {"action": "EXECUTED", "trade_id": trade_id, "reason": "Parity trade opened"}
+        return {**sig, "action": "EXECUTED", "trade_id": trade_id, "reason": "Parity trade opened"}
 
     return None
 

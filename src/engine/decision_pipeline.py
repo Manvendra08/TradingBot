@@ -1016,10 +1016,10 @@ def step_rule_timeframe(ctx: PipelineContext) -> StepResult:
             data={}
         )
 
-    signal_key = f"{symbol}:TIMEFRAME:3H:{direction}:{bar_end_3h}"
+    is_live = bool(ctx.scan_context.get("is_live", False))
+    signal_key = f"{symbol}:TIMEFRAME:3H:{direction}:{bar_end_3h}" + (":live" if is_live else "")
     ctx.scan_context["_signal_key"] = signal_key
 
-    is_live = bool(ctx.scan_context.get("is_live", False))
     table = "live_trades" if is_live else "paper_trades"
     if table not in ("live_trades", "paper_trades"):
         table = "paper_trades"

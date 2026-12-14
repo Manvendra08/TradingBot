@@ -1779,18 +1779,16 @@ def run_timeframe_strategy(
             "reason": f"Skipped scan {current_scan_idx}",
         }
 
-    if not pay_3h or not pay_1h:
-        log.warning("%s: Timeframe strategy skipped — missing 3h/1h chart data", symbol)
+    if not pay_3h:
+        log.warning("%s: Timeframe strategy skipped — missing 3h chart data", symbol)
         return None
 
     ohlc_3h = pay_3h.get("ohlc")
     prev_3h = pay_3h.get("prev_ohlc") or pay_3h.get("last_closed_ohlc")
-    ohlc_1h = pay_1h.get("ohlc")
-    prev_1h = pay_1h.get("prev_ohlc") or pay_1h.get("last_closed_ohlc")
 
-    if not ohlc_3h or not prev_3h or not ohlc_1h or not prev_1h:
+    if not ohlc_3h or not prev_3h:
         log.warning(
-            "%s: Timeframe strategy skipped — incomplete 3h/1h candle data", symbol
+            "%s: Timeframe strategy skipped — incomplete 3h candle data", symbol
         )
         return None
 
@@ -1808,10 +1806,6 @@ def run_timeframe_strategy(
     c_3h_close = float(ohlc_3h["close"])
     p_3h_high = float(prev_3h["high"])
     p_3h_low = float(prev_3h["low"])
-
-    c_1h_close = float(ohlc_1h["close"])
-    p_1h_high = float(prev_1h["high"])
-    p_1h_low = float(prev_1h["low"])
 
     current_ce = ctx.get("total_ce_oi")
     current_pe = ctx.get("total_pe_oi")

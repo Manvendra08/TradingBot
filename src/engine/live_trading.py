@@ -1673,31 +1673,60 @@ def run_live_trading(
         ctx["instrument"] = getattr(ai_verdict, "instrument", None) or (
             ai_verdict.get("instrument") if isinstance(ai_verdict, dict) else None
         )
-    # Reuse existing decision if already computed in intel to ensure parity with paper_trading
-    decision = None
-    if isinstance(intel, dict) and intel.get("trade_decision"):
-        decision = intel["trade_decision"]
-        if (
-            decision.get("status") == "BLOCKED"
-            and "Missing AI verdict" in str(decision.get("reason", ""))
-            and ai_verdict is not None
-        ):
-            decision = make_trade_decision(symbol, intel, ctx, ai_verdict=ai_verdict)
+    parity_sig = intel.get("ng_parity_signal") if isinstance(intel, dict) else None
+    if isinstance(parity_sig, dict) and parity_sig.get("setup_type") == "NG_PARITY":
+        if str(parity_sig.get("action") or "").upper() not in ("EXECUTED", "ENTER"):
+            return {"action": "BLOCKED_DECISION", "reason": parity_sig.get("reason") or "NG Parity hold/blocked"}
+        decision = {
+            "status": "TRIGGERED_CORE",
+            "setup_type": "NG_PARITY",
+            "reason": parity_sig.get("reason") or "NG Parity signal",
+            "scores": {"confidence": 100, "entry_quality": 100, "trend_alignment_score": 100, "regime_score": 100},
+        }
+        risk_ok, risk_reason = check_live_risk_limits(symbol, scan_context=ctx)
+        if not risk_ok:
+            return {"action": "BLOCKED_RISK", "reason": risk_reason}
+        plan = {
+            "side": parity_sig["side"],
+            "option_type": "FUT",
+            "strike": None,
+            "expiry": parity_sig.get("expiry") or expiry,
+            "verdict_label": parity_sig.get("verdict_label") or ("NG Parity - Short" if parity_sig["side"] == "SELL" else "NG Parity - Long"),
+            "entry_underlying": float(parity_sig["entry_underlying"]),
+            "entry_premium": float(parity_sig["entry_premium"]),
+            "sl_underlying": float(parity_sig["sl_underlying"]),
+            "initial_sl_underlying": float(parity_sig["sl_underlying"]),
+            "sl_premium": float(parity_sig["sl_premium"]),
+            "target_underlying": float(parity_sig["target_underlying"]),
+            "target_premium": float(parity_sig["target_premium"]),
+            "pyramid_level": 1,
+        }
     else:
-        decision = make_trade_decision(symbol, intel, ctx, ai_verdict=ai_verdict)
+        # Reuse existing decision if already computed in intel to ensure parity with paper_trading
+        decision = None
+        if isinstance(intel, dict) and intel.get("trade_decision"):
+            decision = intel["trade_decision"]
+            if (
+                decision.get("status") == "BLOCKED"
+                and "Missing AI verdict" in str(decision.get("reason", ""))
+                and ai_verdict is not None
+            ):
+                decision = make_trade_decision(symbol, intel, ctx, ai_verdict=ai_verdict)
+        else:
+            decision = make_trade_decision(symbol, intel, ctx, ai_verdict=ai_verdict)
 
-    # A14 FIX: Fail-closed on missing or failed trade decision
-    if not decision or not isinstance(decision, dict) or decision.get("status") == "BLOCKED":
-        rej_reason = decision.get("reason") if isinstance(decision, dict) else "Missing or failed trade decision"
-        return {"action": "BLOCKED_DECISION", "reason": rej_reason}
+        # A14 FIX: Fail-closed on missing or failed trade decision
+        if not decision or not isinstance(decision, dict) or decision.get("status") == "BLOCKED":
+            rej_reason = decision.get("reason") if isinstance(decision, dict) else "Missing or failed trade decision"
+            return {"action": "BLOCKED_DECISION", "reason": rej_reason}
 
-    risk_ok, risk_reason = check_live_risk_limits(symbol, scan_context=ctx)
-    if not risk_ok:
-        return {"action": "BLOCKED_RISK", "reason": risk_reason}
+        risk_ok, risk_reason = check_live_risk_limits(symbol, scan_context=ctx)
+        if not risk_ok:
+            return {"action": "BLOCKED_RISK", "reason": risk_reason}
 
-    plan = _trade_plan_from_verdict(verdict, confidence, ctx)
-    if not plan:
-        return {"action": "BLOCKED_PLAN", "reason": "No valid trade plan"}
+        plan = _trade_plan_from_verdict(verdict, confidence, ctx)
+        if not plan:
+            return {"action": "BLOCKED_PLAN", "reason": "No valid trade plan"}
 
     entry_premium = plan["entry_premium"]
     lots = calculate_trade_lots(
@@ -1947,15 +1976,7 @@ def run_live_timeframe_strategy(
 
     config = load_runtime_config()
     shadow_mode = config.get("live_shadow_mode", True)
-    broker_disabled = config.get("live_broker_disabled", False)
-    if broker_disabled:
-        return {
-            "action": "BLOCKED_BROKER_DISABLED",
-            "reason": "Broker trades turned off in Cockpit",
-        }
     kite = get_kite_client()
-    if not kite and not shadow_mode:
-        return {"action": "BLOCKED_AUTH", "reason": "Kite client not initialized"}
 
     ctx = scan_context or {}
     underlying = float(ctx.get("underlying") or 0.0)
@@ -2182,7 +2203,19 @@ def run_live_timeframe_strategy(
     if closed_trade:
         return {"action": "CLOSED", "trade": closed_trade, "reason": "timeframe exit"}
 
-    # ── 2. ENTRY LOGIC ──
+    # Explicit exit-only invocations (e.g. pipeline exit polling when entries are blocked) must stop here
+    if isinstance(intel, dict) and intel.get("is_exit_poll"):
+        return {"action": "HOLD", "reason": "EXIT_CHECK_ONLY"}
+
+    # ── 2. ENTRY LOGIC (Strictly authorized via central broker_gate + 3H independent of 1H) ──
+    from src.engine.broker_gate import authorize_broker_execution
+    auth = authorize_broker_execution(symbol, operation="ENTRY", scan_context=ctx)
+    if not auth.is_authorized and not auth.is_shadow:
+        return {"action": "BLOCKED_BROKER_GATE", "reason": auth.reason}
+    shadow_mode = auth.is_shadow
+    if not kite and not shadow_mode:
+        return {"action": "BLOCKED_AUTH", "reason": "Kite client not initialized"}
+
     from src.engine.paper_trading import _is_3h_bar_fresh
 
     has_fresh_3h_close = bool(
@@ -2196,10 +2229,10 @@ def run_live_timeframe_strategy(
             "reason": f"Skipped scan {current_scan_idx}",
         }
 
-    if not pay_3h or not pay_1h:
-        return {"action": "SKIPPED", "reason": "Missing 3h/1h chart data"}
-    if not ohlc_3h or not prev_3h or not ohlc_1h or not prev_1h:
-        return {"action": "SKIPPED", "reason": "Incomplete 3h/1h candle data"}
+    if not pay_3h:
+        return {"action": "SKIPPED", "reason": "Missing 3h chart data"}
+    if not ohlc_3h or not prev_3h:
+        return {"action": "SKIPPED", "reason": "Incomplete 3h candle data"}
     if not _is_3h_bar_fresh(pay_3h, max_age_minutes=30):
         return {
             "action": "SKIPPED_STALE_3H",
@@ -2382,6 +2415,61 @@ def run_live_timeframe_strategy(
     tradingsymbol = resolved["tradingsymbol"]
     quantity = _resolve_trade_quantity(symbol, lots, resolved)
 
+    entry_mode = pipeline_ctx.scan_context.get("_entry_mode", "REVERSAL")
+    if entry_mode == "REVERSAL":
+        p_3h_close = float(prev_3h.get("close", 0.0)) if prev_3h else 0.0
+        tf_reason = (
+            f"timeframe reversal entry | 3H close {c_3h_close:.2f} > p3H_close {p_3h_close:.2f} after downtrend | level 1"
+            if direction == "LONG"
+            else f"timeframe reversal entry | 3H close {c_3h_close:.2f} < p3H_close {p_3h_close:.2f} after uptrend | level 1"
+        )
+    else:
+        tf_reason = f"timeframe entry | 3H {'close > high' if direction == 'LONG' else 'close < low'} | level 1"
+
+    # Reserve canonical signal_key in DB BEFORE sending order to Kite (prevents duplicate fills)
+    trade_data = {
+        "opened_at": now_iso,
+        "symbol": symbol,
+        "expiry": expiry,
+        "verdict_label": direction,
+        "side": side,
+        "option_type": opt_type,
+        "strike": strike,
+        "entry_underlying": underlying,
+        "entry_premium": entry_premium,
+        "sl_underlying": sl_underlying,
+        "sl_premium": sl_premium,
+        "target_underlying": tgt_underlying,
+        "target_premium": target_premium,
+        "lots": lots,
+        "status": "OPEN",
+        "reason": tf_reason,
+        "digest_id": digest_id,
+        "trade_status": "LIVE" if not shadow_mode else "SHADOW",
+        "trade_mode": "SHADOW" if shadow_mode else "LIVE",
+        "setup_type": "TIMEFRAME",
+        "decision_reason": f"3H {entry_mode.lower()} + OI confirmation ({direction})",
+        "signal_key": signal_key,
+        "broker_order_id": None,
+        "gtt_order_id": None,
+        "broker_status": "SHADOW" if shadow_mode else "PENDING",
+        "broker_message": "Shadow trade pending" if shadow_mode else "Pending broker entry",
+        "exit_mode": "POLL",
+        "snapshot_id": ctx.get("snapshot_id"),
+        "ai_model_name": getattr(ai_verdict, "model_name", None) if ai_verdict else ctx.get("ai_model_name"),
+        **_build_ml_feature_snapshot(ctx, ai_verdict),
+    }
+
+    inserted_id = insert_live_trade(trade_data)
+    if not inserted_id:
+        update_decision_audit(
+            audit_row_id,
+            action="SKIP",
+            block_step="signal",
+            block_reason="duplicate signal key",
+        )
+        return {"action": "DEDUP_SKIPPED", "reason": "duplicate signal key"}
+
     try:
         order_id = place_kite_order(
             kite,
@@ -2396,11 +2484,26 @@ def run_live_timeframe_strategy(
         )
     except Exception as e:
         log.error("%s: failed to place live timeframe order: %s", symbol, e)
+        update_live_trade_entry(
+            inserted_id,
+            status="REJECTED",
+            broker_status="REJECTED",
+            broker_message=str(e),
+            reason=f"Entry order failed: {e}",
+        )
         return {"action": "BLOCKED_ORDER_FAILED", "reason": str(e)}
 
     # Verify order fill (BUG-004)
     broker_status, broker_message = confirm_order_fill(kite, order_id, shadow_mode)
     if broker_status in ("REJECTED", "CANCELLED"):
+        update_live_trade_entry(
+            inserted_id,
+            broker_order_id=order_id,
+            status="REJECTED",
+            broker_status=broker_status,
+            broker_message=broker_message,
+            reason=f"Order not filled: {broker_message}",
+        )
         update_decision_audit(
             audit_row_id,
             action="SKIP",
@@ -2465,60 +2568,23 @@ def run_live_timeframe_strategy(
     elif broker_status == "PENDING":
         exit_mode = "POLL"
 
-    entry_mode = pipeline_ctx.scan_context.get("_entry_mode", "REVERSAL")
-    if entry_mode == "REVERSAL":
-        p_3h_close = float(prev_3h.get("close", 0.0)) if prev_3h else 0.0
-        tf_reason = (
-            f"timeframe reversal entry | 3H close {c_3h_close:.2f} > p3H_close {p_3h_close:.2f} after downtrend | level 1"
-            if direction == "LONG"
-            else f"timeframe reversal entry | 3H close {c_3h_close:.2f} < p3H_close {p_3h_close:.2f} after uptrend | level 1"
-        )
-    else:
-        tf_reason = f"timeframe entry | 3H {'close > high' if direction == 'LONG' else 'close < low'} | level 1"
-
-    trade_data = {
-        "opened_at": now_iso,
-        "symbol": symbol,
-        "expiry": expiry,
-        "verdict_label": direction,
-        "side": side,
-        "option_type": opt_type,
-        "strike": strike,
-        "entry_underlying": underlying,
-        "entry_premium": entry_premium,
-        "sl_underlying": sl_underlying,
-        "sl_premium": sl_premium,
-        "target_underlying": tgt_underlying,
-        "target_premium": target_premium,
-        "lots": lots,
-        "status": "OPEN",
-        "reason": tf_reason,
-        "digest_id": digest_id,
-        "trade_status": "LIVE" if not shadow_mode else "SHADOW",
-        "trade_mode": "SHADOW" if shadow_mode else "LIVE",
-        "setup_type": "TIMEFRAME",
-        "decision_reason": f"3H {entry_mode.lower()} + OI confirmation ({direction})",
-        "signal_key": signal_key,
-        "broker_order_id": order_id,
-        "gtt_order_id": gtt_order_id,
-        "broker_status": broker_status,
-        "broker_message": broker_message,
-        "exit_mode": exit_mode,
-        "snapshot_id": ctx.get("snapshot_id"),
-        "ai_model_name": getattr(ai_verdict, "model_name", None) if ai_verdict else ctx.get("ai_model_name"),
-        # Phase 0: ML feature columns (captured at trade open time)
-        **_build_ml_feature_snapshot(ctx, ai_verdict),
-    }
-
-    inserted_id = insert_live_trade(trade_data)
-    if not inserted_id:
-        update_decision_audit(
-            audit_row_id,
-            action="SKIP",
-            block_step="signal",
-            block_reason="duplicate signal key",
-        )
-        return {"action": "DEDUP_SKIPPED", "reason": "duplicate signal key"}
+    update_live_trade_entry(
+        inserted_id,
+        broker_order_id=order_id,
+        gtt_order_id=gtt_order_id,
+        broker_status=broker_status,
+        broker_message=broker_message,
+        exit_mode=exit_mode,
+    )
+    trade_data.update(
+        {
+            "broker_order_id": order_id,
+            "gtt_order_id": gtt_order_id,
+            "broker_status": broker_status,
+            "broker_message": broker_message,
+            "exit_mode": exit_mode,
+        }
+    )
 
     update_decision_audit(audit_row_id, action="TRADE", trade_id=inserted_id)
 
