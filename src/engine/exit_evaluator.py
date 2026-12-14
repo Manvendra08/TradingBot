@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone, timedelta
-from typing import Optional
+from typing import Any, Optional
 
 from config.decision_matrix_loader import load_decision_matrix
 from config.settings import IST
@@ -51,6 +51,61 @@ def order_legs_for_exit(legs: list[dict]) -> list[dict]:
     short_legs = [leg for leg in legs if _is_short(leg)]
     long_legs = [leg for leg in legs if not _is_short(leg)]
     return short_legs + long_legs
+
+
+def is_fully_hedged_limited_loss(
+    position: dict[str, Any],
+    legs: list[dict[str, Any]] | None = None,
+) -> bool:
+    """Return True iff actual remaining open legs cap downside/upside risk.
+
+    Policy:
+    - Single-leg (legs is None): only long CE/PE options are limited-loss;
+      short options, futures, or multileg books without leg detail return False.
+    - Multi-leg (legs provided): every open leg must be an option (CE/PE), and
+      for each side (CE and PE) total open BUY lots must be >= total open SELL
+      lots (with long expiry >= short expiry when expiries are present).
+      Jade Lizards (uncovered short PE) and broken-wing/partial books return False.
+    """
+    if legs is None:
+        opt = str(position.get("option_type") or "").upper().strip()
+        side = str(position.get("side") or "").upper().strip()
+        return opt in ("CE", "PE") and side == "BUY"
+
+    open_legs = [
+        l for l in legs
+        if str(l.get("status") or "OPEN").upper().strip() == "OPEN"
+    ]
+    if not open_legs:
+        return False
+
+    for l in open_legs:
+        if str(l.get("option_type") or "").upper().strip() not in ("CE", "PE"):
+            return False
+
+    for otype in ("CE", "PE"):
+        short_legs = [
+            l for l in open_legs
+            if str(l.get("option_type") or "").upper().strip() == otype
+            and str(l.get("side") or "").upper().strip() == "SELL"
+        ]
+        if not short_legs:
+            continue
+        long_legs = [
+            l for l in open_legs
+            if str(l.get("option_type") or "").upper().strip() == otype
+            and str(l.get("side") or "").upper().strip() == "BUY"
+        ]
+        short_lots = sum(int(l.get("lots") or 1) for l in short_legs)
+        long_lots = sum(int(l.get("lots") or 1) for l in long_legs)
+        if long_lots < short_lots:
+            return False
+        short_exps = [str(l.get("expiry") or "")[:10] for l in short_legs if l.get("expiry")]
+        long_exps = [str(l.get("expiry") or "")[:10] for l in long_legs if l.get("expiry")]
+        if short_exps and long_exps and min(long_exps) < max(short_exps):
+            return False
+
+    return True
 
 
 def evaluate_exit_priority(
@@ -401,7 +456,12 @@ def evaluate_exit_priority(
                     )
 
             # Mandatory Friday weekend-risk square-off (Dec 7+: 15:40-15:45 NSE, pre-Dec 7: 15:35-15:40 NSE, 23:25+ MCX)
-            if reason in ("EXPIRY", "FRIDAY_CLOSE") and now_ist.weekday() == 4:
+            # Exempt fully hedged limited-loss option positions based on actual open leg coverage.
+            if (
+                reason in ("EXPIRY", "FRIDAY_CLOSE")
+                and now_ist.weekday() == 4
+                and not is_fully_hedged_limited_loss(book, legs)
+            ):
                 now_hm = (now_ist.hour, now_ist.minute)
                 if is_mcx:
                     friday_hit = now_hm >= (23, 25)

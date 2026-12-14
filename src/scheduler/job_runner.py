@@ -58,33 +58,10 @@ _EXPIRY_EXIT_GRACE_MIN = 10
 _FRIDAY_EXIT_LEAD_MIN = 5
 _FRIDAY_EXIT_GRACE_MIN = 4
 
-# Defined-risk option books may be held over the weekend because their loss is
-# structurally capped by the long protection. Undefined-risk short premium,
-# futures, and single-leg short options remain subject to the Friday sweep.
-_LIMITED_LOSS_OPTION_STRUCTURES = frozenset({
-    "IRON_CONDOR",
-    "BULL_PUT_SPREAD",
-    "BEAR_CALL_SPREAD",
-    "JADE_LIZARD",
-})
-
-
-def _is_limited_loss_option_position(position: dict) -> bool:
+def _is_limited_loss_option_position(position: dict, legs: list[dict] | None = None) -> bool:
     """Return whether a position is structurally safe to carry over Friday."""
-    structure = str(
-        position.get("strategy_type") or position.get("structure") or ""
-    ).upper().strip().replace(" ", "_")
-    if structure in _LIMITED_LOSS_OPTION_STRUCTURES:
-        return True
-
-    option_type = str(position.get("option_type") or "").upper().strip()
-    if option_type not in {"CE", "PE"}:
-        return False
-
-    # Long vanilla options have a premium-only maximum loss.
-    if str(position.get("side") or "").upper().strip() == "BUY":
-        return True
-    return False
+    from src.engine.exit_evaluator import is_fully_hedged_limited_loss
+    return is_fully_hedged_limited_loss(position, legs=legs)
 
 MAX_CATCHUP_INTERVALS = 3
 _ACTIVE_TASKS: dict[str, multiprocessing.Process] = {}
@@ -492,14 +469,6 @@ def exit_all_positions_friday(market_class: str) -> bool:
 
             # Exit Open Multi-Leg Books (PAPER, SHADOW, LIVE)
             for book in open_books:
-                if _is_limited_loss_option_position(book):
-                    log.info(
-                        "[Friday Exit] Retaining limited-loss %s book %s for %s",
-                        str(book.get("trade_mode") or "PAPER").upper(),
-                        book.get("book_id"),
-                        symbol,
-                    )
-                    continue
                 mode = str(book.get("trade_mode") or "PAPER").upper()
                 book_reason = "Friday auto-exit to avoid weekend risk"
                 with get_conn(read_only=True) as conn:
@@ -509,6 +478,14 @@ def exit_all_positions_friday(market_class: str) -> bool:
                             (book["id"],),
                         ).fetchall()
                     ]
+                if _is_limited_loss_option_position(book, legs=legs):
+                    log.info(
+                        "[Friday Exit] Retaining fully-hedged limited-loss %s book %s for %s",
+                        mode,
+                        book.get("book_id"),
+                        symbol,
+                    )
+                    continue
                 try:
                     if mode == "PAPER":
                         from config.settings import LOT_SIZES
