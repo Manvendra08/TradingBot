@@ -13,8 +13,11 @@ from __future__ import annotations
 
 import uuid
 import textwrap
-from datetime import datetime, timezone, timedelta
-from typing import Any
+import re
+from collections import OrderedDict
+from datetime import datetime
+from math import isfinite
+from threading import Lock
 import pytz
 
 from src.alerts.digest import (
@@ -24,16 +27,222 @@ from src.alerts.digest import (
     _humanize_age,
     _top_news,
     _format_trade_status,
-    _oi_buildup_label,
 )
 from src.engine.confidence_threshold import get_effective_mcx_confidence_floor
 from src.engine.ng_macro_context import get_active_ng_macro_context
 
 MCX_CONFIDENCE_FLOOR = 72
 _IST = pytz.timezone("Asia/Kolkata")
+_previous_scans: OrderedDict[tuple, tuple[str, dict, str]] = OrderedDict()
+_previous_scans_lock = Lock()
 
 
-def build_mcx_timeframe_digest(payload: dict, digest_id: str = None) -> tuple[str, str]:
+def _number(value: object) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if isfinite(number) else None
+
+
+def mcx_exit_events(payload: dict) -> list[dict]:
+    ml = payload.get("multileg") or {}
+    live = ml.get("live_res") or {}
+    events = [
+        event for event in (live.get("closed") or []) + (ml.get("closed_items") or [])
+        if str(event.get("action") or "").upper() in {
+            "CLOSE_PENDING", "EXIT_FAILED", "ROLLBACK_FAILED", "CLOSED",
+        } or (_number(event.get("failed")) or 0) > 0
+    ]
+    rollback = live.get("rollback_summary") or {}
+    if any((_number(rollback.get(key)) or 0) > 0 for key in ("failed", "pending")):
+        events.insert(0, {
+            "action": "ROLLBACK_FAILED", "book_id": live.get("book_id"),
+            "reason": live.get("reason") or f"{rollback.get('failed', 0)} failed and {rollback.get('pending', 0)} pending rollbacks",
+        })
+    return events
+
+
+def _scan_changes(book_key: tuple, digest_id: str, metrics: dict) -> str:
+    with _previous_scans_lock:
+        previous = _previous_scans.get(book_key)
+        if previous and previous[0] == digest_id:
+            return previous[2]
+        changes = []
+        if previous:
+            for label, (value, unit, precision) in metrics.items():
+                old = previous[1][label][0]
+                if old is not None and value is not None:
+                    change = round(value - old, precision)
+                    if change:
+                        changes.append(f"{label} {change:+,.{precision}f}{unit}")
+        result = " · ".join(changes)
+        _previous_scans[book_key] = (digest_id, metrics, result)
+        _previous_scans.move_to_end(book_key)
+        if len(_previous_scans) > 256:
+            _previous_scans.popitem(last=False)
+        return result
+
+
+def _holding_lines(
+    books: list[dict], header: dict, quant: dict, digest_id: str,
+    details: dict[str, str],
+) -> list[str]:
+    from config.decision_matrix_loader import get_decision_matrix_mode, load_decision_matrix
+    from config.settings import LOT_SIZES
+    from src.engine.trade_plan import calculate_option_book_stop_target
+
+    symbol = str(header.get("symbol") or "")
+    base_symbol = symbol.upper().split()[0] if symbol else ""
+    lot_size = LOT_SIZES.get(symbol) or LOT_SIZES.get(base_symbol)
+    spot = _number(header.get("underlying") or header.get("spot"))
+    tested_side = {}
+    matrix_enforced = get_decision_matrix_mode(symbol) == "enforce"
+    if matrix_enforced:
+        exit_config = load_decision_matrix().get("exits", {})
+        if "TESTED_SIDE" in exit_config.get("priority_order", ["TESTED_SIDE"]):
+            tested_side = exit_config.get("tested_side") or {}
+    lines, positions, risk, payoff = [], [], [], []
+    for book in books:
+        book_id = str(book.get("book_id") or "")
+        structure = str(book.get("strategy_type") or book.get("structure") or "Multi-leg")
+        label = _esc(structure.replace("_", " ").title())
+        mode = str(book.get("trade_mode") or "Unknown")
+        expiry = str(book.get("expiry") or "")[:10]
+        reference_expiry = str(header.get("expiry") or "")[:10]
+        matching_expiry = bool(expiry and expiry == reference_expiry)
+        legs = [leg for leg in book.get("legs") or [] if str(leg.get("status") or "OPEN").upper() == "OPEN"]
+        pnl = _number(book.get("total_pnl"))
+        credit = _number(book.get("net_premium"))
+        net_delta = _number(book.get("net_delta"))
+        age = _humanize_age(book.get("opened_at")) if book.get("opened_at") else None
+        title = f"*{label}* · {_esc(mode)}"
+        lines.append(f"\n{title}" + (f" · {age}" if age else "") + (f" · {_esc(expiry)}" if expiry and not matching_expiry else ""))
+        positions.extend([f"\n{title} · `{_esc_code(book_id)}`", f"Expiry {_esc(expiry or 'unavailable')}"])
+        payoff.append(f"\n{title}")
+        risk.append(f"\n{title}")
+
+        pnl_text = f"P&L ₹{pnl:+,.0f}" if pnl is not None else "P&L unavailable"
+        positions.append(pnl_text)
+        pnl_bits = [pnl_text]
+        if credit is not None:
+            pnl_bits.append(f"Entry credit {credit:g} pts")
+        if net_delta is not None:
+            pnl_bits.append(f"Net Δ {net_delta:+.2f}")
+        lines.append(" · ".join(pnl_bits))
+        max_loss = _number(book.get("max_loss"))
+        defined_risk = structure.upper() in ("IRON_CONDOR", "BEAR_CALL_SPREAD", "BULL_PUT_SPREAD", "SPREAD")
+        if max_loss and structure.upper() in ("IRON_CONDOR", "BEAR_CALL_SPREAD", "BULL_PUT_SPREAD"):
+            payoff.append(f"Recorded maximum loss {max_loss:g} pts per strategy unit")
+
+        short_buffers = []
+        gross_pnl = 0.0
+        total_quantity = 0.0
+        base_lots = 0.0
+        complete_marks = bool(legs and lot_size)
+        for leg in legs:
+            side = str(leg.get("side") or "").upper()
+            typ = str(leg.get("option_type") or "").upper()
+            strike = _number(leg.get("strike"))
+            entry, mark = _number(leg.get("entry_premium")), _number(leg.get("current_premium"))
+            lots = _number(leg.get("lots"))
+            base_lots = max(base_lots, lots or 0)
+            side_label = f"{side} {strike:g} {typ}" if strike is not None else f"{side} {typ}"
+            prices = f"{entry:g} → {mark:g} pts" if entry is not None and mark is not None else "Mark unavailable"
+            positions.append(f"{_esc(side_label)} · {prices}" + (f" · {lots:g} lots" if lots else ""))
+            payoff.append(_esc(side_label))
+            if entry is None or mark is None or mark < 0 or not lots or lots < 0 or not lot_size or side not in ("BUY", "SELL"):
+                complete_marks = False
+            else:
+                quantity = lots * lot_size
+                gross_pnl += (entry - mark if side == "SELL" else mark - entry) * quantity
+                total_quantity += quantity
+            if side == "SELL" and strike is not None and typ in ("PE", "CE"):
+                delta = _number(leg.get("delta"))
+                if delta is not None:
+                    risk.append(f"{_esc(side_label)} · recorded |Δ| {abs(delta):.2f}")
+                if matching_expiry and spot and spot > 0 and str(leg.get("expiry") or expiry)[:10] == expiry:
+                    distance = spot - strike if typ == "PE" else strike - spot
+                    short_buffers.append((distance, strike, typ))
+
+        if short_buffers:
+            distance, strike, typ = min(short_buffers)
+            side_name = "put" if typ == "PE" else "call"
+            headline = "🟠 Short strike reached" if distance <= 0 else "Nearest short strike"
+            lines.append(f"{headline} · {strike:g} {side_name} · {distance:+g} pts ({distance / spot:+.1%})")
+            for gap, boundary, option in sorted(short_buffers):
+                risk.append(f"Short {boundary:g} {option} · signed buffer {gap:+g} pts")
+        elif not matching_expiry:
+            risk.append("Strike buffers unavailable for this contract expiry")
+        if tested_side:
+            rule = "defined_risk_delta_trigger" if defined_risk else "naked_delta_trigger"
+            trigger = _number(tested_side.get(rule))
+            if trigger is not None:
+                risk.append(f"Tested-side delta threshold {trigger:.2f} for ATM or ITM shorts")
+        be_low = _number(book.get("breakeven_lower"))
+        be_high = _number(book.get("breakeven_upper"))
+        bounds = [f"{value:g}" for value in (be_low, be_high) if value is not None and value > 0]
+        if bounds:
+            payoff.append(f"Expiry breakeven {' / '.join(bounds)}")
+            lines.append(f"Expiry breakeven {' / '.join(bounds)}")
+
+        if complete_marks and pnl is not None and not book.get("adjustment_count"):
+            if abs(gross_pnl - pnl) > max(1.0, 0.01 * total_quantity):
+                lines.append(f"⚠️ Verify P&L · open legs imply ₹{gross_pnl:+,.0f} gross")
+                positions.append("Reported book P&L differs from gross open-leg marks. Check fills, fees and quote timestamps.")
+
+        if complete_marks and credit is not None and credit > 0:
+            capture = gross_pnl / (credit * lot_size * base_lots)
+            if all(_number(leg.get("lots")) == base_lots for leg in legs):
+                risk.append(f"Gross open-leg credit capture {capture:.0%}")
+            try:
+                expiry_day = datetime.fromisoformat(expiry).date() == datetime.now(_IST).date()
+                max_loss = _number(book.get("max_loss")) or 0.0
+                profile = calculate_option_book_stop_target(
+                    strategy_type=structure.upper(), net_credit=credit,
+                    wing_width=max_loss + credit if defined_risk else 0.0,
+                    is_expiry_day=expiry_day, symbol=symbol, lot_size=lot_size, total_lots=int(base_lots),
+                )
+                risk.append(f"Book profit target ₹{profile['target_profit_rupees']:,.0f} ({profile['target_profit_pct']:.0%} of credit)")
+            except (ValueError, TypeError, KeyError):
+                pass
+        if legs and lot_size:
+            try:
+                if mode.upper() in ("LIVE", "SHADOW") and not matrix_enforced:
+                    from src.engine.multileg_live_trading import _get_stop_loss_threshold_rupees
+                else:
+                    from src.engine.multileg_paper_trading import _get_stop_loss_threshold_rupees
+                stop = _number(book.get("stop_loss_rupees")) or _get_stop_loss_threshold_rupees(book, legs, symbol)
+                risk.append(f"Book stop ₹{stop:,.0f} loss · additional exit rules apply")
+            except (ValueError, TypeError, KeyError):
+                pass
+        dte = _number(book.get("dte"))
+        if dte is None and expiry:
+            try:
+                dte = (datetime.fromisoformat(expiry).date() - datetime.now(_IST).date()).days
+            except ValueError:
+                pass
+        time_exit = _number(book.get("time_decay_exit_dte"))
+        if dte is not None and time_exit is not None and time_exit > 0:
+            risk.append(f"Expiry in {dte:g} days · book time-decay setting {time_exit:g} DTE")
+        if book_id:
+            changes = _scan_changes((symbol, mode, book_id, expiry), digest_id, {
+                "Price": (spot if matching_expiry else None, " pts", 2),
+                "P&L": (pnl, " INR", 0),
+                "IV": (_number(quant.get("atm_iv")), " pp", 1),
+                "PCR": (_number(quant.get("pcr")), "", 2),
+                "Δ": (net_delta, "", 2),
+            })
+            if changes:
+                lines.append(f"Since last scan · {changes}")
+    details.update(Position="\n".join(positions).strip(), Risk="\n".join(risk).strip(),
+                   Payoff="\n".join(payoff).strip())
+    return lines
+
+
+def build_mcx_timeframe_digest(
+    payload: dict, digest_id: str | None = None, *, details: dict[str, str] | None = None,
+) -> tuple[str, str]:
     """
     Renders a dedicated, commodity-aware decision pipeline digest for MCX symbols.
     """
@@ -46,6 +255,7 @@ def build_mcx_timeframe_digest(payload: dict, digest_id: str = None) -> tuple[st
     ai_model_name = payload.get("ai_model_name") or header.get("ai_model_name")
     exit_advice = payload.get("exit_advice")
     news_data = payload.get("news_data") or quant.get("news_data")
+    digest_id = digest_id or str(uuid.uuid4())[:8]
 
     sym = _val(header.get("symbol")) or "MCX"
     stime = _val(header.get("scan_time")) or ""
@@ -66,6 +276,8 @@ def build_mcx_timeframe_digest(payload: dict, digest_id: str = None) -> tuple[st
     DIV = "───────────────"
 
     ml_action = str(multileg.get("action") or "").upper()
+    live_result = multileg.get("live_res") or {}
+    live_entry = str(live_result.get("action") or "").upper() in ("ENTERED_LIVE", "ENTERED_SHADOW")
     has_live_books = bool(multileg.get("live_books"))
     has_legs = bool(multileg.get("legs"))
     raw_strat = str(multileg.get("strategy_type") or "")
@@ -84,7 +296,7 @@ def build_mcx_timeframe_digest(payload: dict, digest_id: str = None) -> tuple[st
     is_blocked_by_stage = ml_stage in ("REJECTED", "BLOCKED", "NO_ACTION")
 
     is_entered = (
-        (header_trade_entered and not is_blocked_by_stage)
+        live_entry or (header_trade_entered and not is_blocked_by_stage)
         or (ml_action == "ENTERED" and has_live_books)
     )
     is_closed_cycle = bool(multileg.get("closed_items")) and not is_entered
@@ -97,13 +309,22 @@ def build_mcx_timeframe_digest(payload: dict, digest_id: str = None) -> tuple[st
     is_rejected = ml_action in ("REJECTED", "BLOCKED")
     is_conflict = ml_action == "CONFLICT"
     is_paused = ml_action == "BLOCKED_TRADING_PAUSED" or ml_stage == "BLOCKED_TRADING_PAUSED"
+    exit_events = mcx_exit_events(payload)
+    needs_attention = any(str(event.get("action") or "").upper() != "CLOSED" for event in exit_events)
 
     # Header status badge enforcing the 72% MCX confidence floor
-    if is_paused:
+    if needs_attention:
+        trade_status_str = "🚨 *ACTION REQUIRED*"
+    elif exit_events:
+        trade_status_str = "🔴 *EXITED*"
+    elif is_paused and not is_holding:
         trade_status_str = "⏸️ *PAUSED*"
     elif is_entered:
         from src.alerts.digest import resolve_entry_status_badge
         trade_status_str = resolve_entry_status_badge(header, multileg)
+        if live_entry:
+            mode = "SHADOW" if live_result["action"] == "ENTERED_SHADOW" else "LIVE"
+            trade_status_str = f"🟢 *ENTERED {mode}*"
     elif is_closed_cycle:
         trade_status_str = "🔴 *EXITED*"
     elif is_holding:
@@ -168,6 +389,14 @@ def build_mcx_timeframe_digest(payload: dict, digest_id: str = None) -> tuple[st
         except Exception:
             pass
     lines.append(f"{expiry_str} · {dte_str} | Spot {spot_str}{nymex_str}")
+    summary = lines.copy()
+    for event in exit_events:
+        action = str(event.get("action") or "Exit").replace("_", " ").title()
+        book_id = _esc_code(event.get("book_id") or "")
+        reason = _esc(str(event.get("reason") or "Check broker status")[:240])
+        event_pnl = _number(event.get("total_pnl"))
+        pnl_suffix = f" · P&L ₹{event_pnl:+,.0f}" if event_pnl is not None else ""
+        summary.append(f"*{_esc(action)}* `{book_id}` · {reason}{pnl_suffix}")
 
     # ── 1. COMMODITY & MACRO READINGS ──
     lines.append("")
@@ -175,6 +404,7 @@ def build_mcx_timeframe_digest(payload: dict, digest_id: str = None) -> tuple[st
     lines.append("🌍 *COMMODITY & MACRO READINGS*")
 
     # Natural Gas specific macro intelligence
+    macro_summary = ""
     if "NATURALGAS" in sym.upper():
         ng_macro = payload.get("mcx_macro")
         if not ng_macro:
@@ -207,6 +437,9 @@ def build_mcx_timeframe_digest(payload: dict, digest_id: str = None) -> tuple[st
                     pass
 
             stance_fmt = str(stance).replace("_", " ")
+            macro_summary = f"EIA {_esc(stance_fmt.lower())}"
+            if act_bcf is not None and cons_bcf is not None:
+                macro_summary += f" · {act_bcf:+g} Bcf vs {cons_bcf:+g} expected"
             lines.append(f"• Macro EIA Stance: {stance_icon} *{stance_fmt}*{valid_str}")
 
             if act_bcf is not None and five_yr_bcf is not None:
@@ -249,7 +482,7 @@ def build_mcx_timeframe_digest(payload: dict, digest_id: str = None) -> tuple[st
 
         # Commodity session regime
         ng_reg = quant.get("ng_regime")
-        if ng_reg:
+        if ng_reg and str(ng_reg).upper() not in {"UNKNOWN", "N/A"}:
             ng_dev = quant.get("ng_dev_pct", 0)
             lines.append(f"• Session Regime: `{ng_reg}` (Dev `{ng_dev:+.2f}%`)")
 
@@ -269,6 +502,8 @@ def build_mcx_timeframe_digest(payload: dict, digest_id: str = None) -> tuple[st
     ce_chg = quant.get("ce_oi_change") or 0
     pe_chg = quant.get("pe_oi_change") or 0
 
+    pcr_number = _number(pcr_val)
+    pcr_val = f"{pcr_number:.2f}" if pcr_number is not None else pcr_val
     lines.append(f"• Session OI Flow: CE `{ce_chg:+,}` / PE `{pe_chg:+,}` | PCR `{pcr_val}` | Pain `{pain_val}`")
     lines.append(f"• Range: S `{sup_val}` / R `{res_val}`")
 
@@ -282,6 +517,7 @@ def build_mcx_timeframe_digest(payload: dict, digest_id: str = None) -> tuple[st
     atm_iv = quant.get("atm_iv", 0)
     if atm_iv:
         lines.append(f"• Volatility: ATM IV `{atm_iv:.1f}%` (Range `{quant.get('iv_low',0):.1f}%` - `{quant.get('iv_high',0):.1f}%`)")
+    market_details = "\n".join(lines[4:]).strip()
 
     # ── 2. COMMODITY STRUCTURE & STRATEGY SELECTION ──
     if has_ml_activity and (is_real_strategy or has_legs):
@@ -445,6 +681,14 @@ def build_mcx_timeframe_digest(payload: dict, digest_id: str = None) -> tuple[st
             for chunk in textwrap.wrap(raw_line, width=38):
                 lines.append(_esc(chunk))
 
+    if news_data and "NATURALGAS" in sym.upper():
+        relevant = [
+            item for item in news_data.get("items") or []
+            if re.search(r"\b(EIA|NYMEX|LNG|weather|forecast|freeze|outage|pipeline|withdrawal|production|storage inventories|storage report|parity|USD/INR)\b",
+                         str(item.get("title") or ""), re.I)
+        ]
+        news_data = {"items": relevant}
+
     # News section (single canonical rendering)
     news_line = _top_news(news_data)
     if news_line:
@@ -452,6 +696,7 @@ def build_mcx_timeframe_digest(payload: dict, digest_id: str = None) -> tuple[st
         lines.append(f"📰 *News:* {_esc(news_line)}")
 
     matrix_shadow = payload.get("matrix_shadow")
+    m_line = ""
     if matrix_shadow:
         try:
             from src.alerts.matrix_alerts import matrix_digest_line
@@ -462,7 +707,40 @@ def build_mcx_timeframe_digest(payload: dict, digest_id: str = None) -> tuple[st
         except Exception:
             pass
 
-    if digest_id is None:
-        digest_id = str(uuid.uuid4())[:8]
+    if details is not None and (((is_holding or is_entered) and live_books) or exit_events):
+        detail_sections: dict[str, str] = {}
+        entry_ids = {key for key in (multileg.get("book_id"), live_result.get("book_id")) if key} if is_entered else set()
+        reported_books = [book for book in live_books if book.get("book_id") in entry_ids] if entry_ids else live_books
+        if reported_books:
+            reported_books = sorted(
+                reported_books,
+                key=lambda book: {"LIVE": 0, "SHADOW": 1, "PAPER": 2}.get(str(book.get("trade_mode") or "").upper(), 3),
+            )
+            summary.extend(_holding_lines(reported_books, header, quant, digest_id, detail_sections))
+        if is_holding and not exit_events:
+            summary.append("\n🔵 *Engine decision* · Hold and monitor")
+            if macro_summary:
+                summary.append(macro_summary)
+        if is_entered and reported_books:
+            summary.append("\n*Filled positions*")
+            summary.append(detail_sections.get("Position", ""))
+            entry_risk = detail_sections.get("Risk", "")
+            if entry_risk:
+                summary.append(f"\n*Exit plan*\n{entry_risk}")
+            entry_thesis = str(ai_thesis or live_result.get("thesis") or multileg.get("entry_rationale") or "")
+            if entry_thesis:
+                summary.append(f"\n*Entry thesis* · {_esc(entry_thesis[:300])}")
+            if detail_sections.get("Payoff"):
+                summary.append(detail_sections["Payoff"])
+        detail_sections["Macro & EIA" if "NATURALGAS" in sym.upper() else "Market context"] = market_details
+        if news_line:
+            detail_sections["News"] = _esc(news_line)
+        ai_details = "\n".join(
+            part for part in (_esc(thesis_text), m_line) if part
+        )
+        if ai_details:
+            detail_sections["AI View"] = ai_details
+        details.update({name: text for name, text in detail_sections.items() if text})
+        return digest_id, "\n".join(summary)
 
     return digest_id, "\n".join(lines)

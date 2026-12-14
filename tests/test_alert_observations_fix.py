@@ -113,12 +113,14 @@ def test_mcx_holding_displays_open_books_and_age():
         },
         "ai_thesis": "Monitoring active strangle book.",
     }
-    _, msg = build_mcx_timeframe_digest(payload)
+    details = {}
+    _, msg = build_mcx_timeframe_digest(payload, details=details)
     assert "🔵 *HOLDING*" in msg
-    assert "MULTI-LEG TRADES" in msg
-    assert "SHORT STRANGLE" in msg
-    assert "P&L ₹4,500" in msg
-    assert "SELL 285.0 PE" in msg
+    assert "Short Strangle" in msg
+    assert "P&L ₹+4,500" in msg
+    assert "SELL 285 PE" in details["Position"]
+    assert "SELL 285 PE" not in msg
+    assert "Macro & EIA" in details
     assert "Confidence 0% < 72% MCX Floor" not in msg
 
 

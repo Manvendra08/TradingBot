@@ -13,10 +13,11 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import uuid
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from datetime import datetime, timedelta, timezone
 
-from telegram import Bot
+from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import TelegramError
 
 from config.settings import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
@@ -35,6 +36,8 @@ _loop_thread: threading.Thread | None = None
 _TG_RETRY_QUEUE: collections.deque = collections.deque(maxlen=50)
 _TG_RETRY_LOCK = threading.Lock()
 _TG_RETRY_WORKER_STARTED = False
+_DIGEST_DETAILS: collections.OrderedDict[str, tuple[tuple[str, str], ...]] = collections.OrderedDict()
+_DIGEST_DETAILS_LOCK = threading.Lock()
 
 
 # ── Markdown escaping ────────────────────────────────────────────────────────
@@ -388,7 +391,9 @@ async def _send_async(message: str) -> None:
         )
 
 
-def _send_text_http_fallback(text: str, timeout_seconds: int = 15) -> bool:
+def _send_text_http_fallback(
+    text: str, timeout_seconds: int = 15, reply_markup: InlineKeyboardMarkup | None = None,
+) -> bool:
     """Direct Telegram HTTP fallback if asyncio loop path times out."""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return False
@@ -405,6 +410,8 @@ def _send_text_http_fallback(text: str, timeout_seconds: int = 15) -> bool:
             }
             if parse_mode:
                 data_dict["parse_mode"] = parse_mode
+            if reply_markup is not None:
+                data_dict["reply_markup"] = reply_markup.to_json()
             payload = urllib.parse.urlencode(data_dict).encode("utf-8")
             req = urllib.request.Request(
                 url,
@@ -439,7 +446,10 @@ def _get_tg_bot() -> Bot:
     return _tg_bot
 
 
-async def _send_async_safe(message: str, symbol: str = None, atype: str = None) -> None:
+async def _send_async_safe(
+    message: str, symbol: str = None, atype: str = None,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> None:
     try:
         bot = _get_tg_bot()
         clean_message = _sanitize_md_v1_text(message)
@@ -449,6 +459,7 @@ async def _send_async_safe(message: str, symbol: str = None, atype: str = None) 
                     chat_id=TELEGRAM_CHAT_ID,
                     text=clean_message,
                     parse_mode="Markdown",
+                    reply_markup=reply_markup,
                 ),
                 timeout=10.0,
             )
@@ -460,6 +471,7 @@ async def _send_async_safe(message: str, symbol: str = None, atype: str = None) 
                     bot.send_message(
                         chat_id=TELEGRAM_CHAT_ID,
                         text=message,
+                        reply_markup=reply_markup,
                     ),
                     timeout=10.0,
                 )
@@ -491,10 +503,11 @@ async def _send_async_safe(message: str, symbol: str = None, atype: str = None) 
                     _send_text_http_fallback,
                     message,
                     12,  # timeout_seconds
+                    reply_markup,
                 )
             except RuntimeError:
                 # Executor shut down during cleanup -> call HTTP fallback directly
-                success = _send_text_http_fallback(message, 12)
+                success = _send_text_http_fallback(message, 12, reply_markup)
             if success:
                 # Fallback succeeded -> stamp OK
                 try:
@@ -564,26 +577,26 @@ def _tg_retry_worker() -> None:
             with _TG_RETRY_LOCK:
                 now = time.time()
                 ready = [
-                    (text, retries, next_retry)
-                    for text, retries, next_retry in _TG_RETRY_QUEUE
+                    (text, retries, next_retry, markup)
+                    for text, retries, next_retry, markup in _TG_RETRY_QUEUE
                     if next_retry <= now
                 ]
-            for text, retries, _ in ready:
-                if send_text(text):
+            for text, retries, scheduled_at, markup in ready:
+                if send_text(text, reply_markup=markup):
                     with _TG_RETRY_LOCK:
                         try:
-                            _TG_RETRY_QUEUE.remove((text, retries, _))
+                            _TG_RETRY_QUEUE.remove((text, retries, scheduled_at, markup))
                         except ValueError:
                             pass
                 else:
                     next_retry = time.time() + (2 ** min(retries, 3))
                     with _TG_RETRY_LOCK:
                         try:
-                            _TG_RETRY_QUEUE.remove((text, retries, _))
+                            _TG_RETRY_QUEUE.remove((text, retries, scheduled_at, markup))
                         except ValueError:
                             pass
                         if retries + 1 < 3:
-                            _TG_RETRY_QUEUE.append((text, retries + 1, next_retry))
+                            _TG_RETRY_QUEUE.append((text, retries + 1, next_retry, markup))
         except Exception as e:
             log.debug("[tg-retry] worker error: %s", e)
 
@@ -597,7 +610,44 @@ def _ensure_tg_retry_worker() -> None:
         t.start()
 
 
-def send_text(text: str) -> bool:
+def send_digest_with_details(text: str, details: dict[str, str]) -> bool:
+    """Send a digest with read-only drill-downs for the same scan."""
+    token = uuid.uuid4().hex[:16]
+    snapshot = tuple(details.items())
+    with _DIGEST_DETAILS_LOCK:
+        _DIGEST_DETAILS[token] = snapshot
+        if len(_DIGEST_DETAILS) > 256:
+            _DIGEST_DETAILS.popitem(last=False)
+    buttons = [
+        InlineKeyboardButton(title, callback_data=f"nse:digest:{token}:{index}")
+        for index, (title, _) in enumerate(snapshot)
+    ]
+    markup = InlineKeyboardMarkup([buttons[i:i + 2] for i in range(0, len(buttons), 2)])
+    return send_text(text, reply_markup=markup)
+
+
+async def _answer_digest_callback(callback: dict) -> None:
+    match = re.fullmatch(r"nse:digest:([0-9a-f]{16}):([0-9]+)", str(callback.get("data") or ""))
+    if not match:
+        return
+    token, section = match.groups()
+    with _DIGEST_DETAILS_LOCK:
+        snapshot = _DIGEST_DETAILS.get(token, ())
+    index = int(section)
+    bot = _get_tg_bot()
+    try:
+        await bot.answer_callback_query(
+            callback_query_id=callback["id"],
+            text=None if index < len(snapshot) else "Details expired. Open a newer alert.",
+        )
+    except TelegramError as exc:
+        log.debug("Telegram digest callback acknowledgement failed: %s", exc)
+    if index < len(snapshot):
+        title, content = snapshot[index]
+        await _send_async_safe(f"*{title}*\n{content[:3500]}")
+
+
+def send_text(text: str, *, reply_markup: InlineKeyboardMarkup | None = None) -> bool:
     """Sends raw text to Telegram in background. Queues for retry on failure."""
     _ensure_tg_retry_worker()
     text = sanitize_mojibake(text)
@@ -607,12 +657,12 @@ def send_text(text: str) -> bool:
     if TELEGRAM_BOT_TOKEN and TELEGRAM_BOT_TOKEN != "YOUR_BOT_TOKEN":
         _ensure_loop()
         try:
-            asyncio.run_coroutine_threadsafe(_send_async_safe(text), _loop)
+            asyncio.run_coroutine_threadsafe(_send_async_safe(text, reply_markup=reply_markup), _loop)
             tg_queued = True
         except Exception as exc:
             log.error("Telegram unexpected error queueing text: %s", exc)
             with _TG_RETRY_LOCK:
-                _TG_RETRY_QUEUE.append((text, 0, time.time() + 2.0))
+                _TG_RETRY_QUEUE.append((text, 0, time.time() + 2.0, reply_markup))
                 if len(_TG_RETRY_QUEUE) >= 50:
                     oldest = _TG_RETRY_QUEUE.popleft()
                     log.warning("[tg-retry] Queue full (%d), dropped oldest message", len(_TG_RETRY_QUEUE) + 1)
@@ -1039,7 +1089,10 @@ def _telegram_listener_worker() -> None:
 
     while not _telegram_listener_stop.is_set():
         try:
-            params = urllib.parse.urlencode({"offset": offset, "timeout": 20})
+            params = urllib.parse.urlencode({
+                "offset": offset, "timeout": 20,
+                "allowed_updates": json.dumps(["message", "channel_post", "callback_query"]),
+            })
             req = urllib.request.Request(
                 f"{url}?{params}",
                 headers={"User-Agent": "NSEBOT-Telegram-Listener"},
@@ -1053,6 +1106,14 @@ def _telegram_listener_worker() -> None:
                 for update in data.get("result", []):
                     update_id = update.get("update_id", 0)
                     offset = max(offset, update_id + 1)
+
+                    callback = update.get("callback_query")
+                    if callback:
+                        chat_id = str((callback.get("message") or {}).get("chat", {}).get("id", ""))
+                        if chat_id == str(TELEGRAM_CHAT_ID):
+                            _ensure_loop()
+                            asyncio.run_coroutine_threadsafe(_answer_digest_callback(callback), _loop)
+                        continue
 
                     message = update.get("message") or update.get("channel_post")
                     if not message:

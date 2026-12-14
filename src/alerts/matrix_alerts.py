@@ -54,8 +54,9 @@ def matrix_digest_line(shadow_data: dict[str, Any]) -> str:
     nymex_sym = shadow_data.get("nymex_symbol")
     nymex_trend = shadow_data.get("nymex_trend")
     if nymex_sym and nymex_trend:
-        agree_icon = "agree ✓" if shadow_data.get("nymex_agrees") else "diverge ✗"
-        line2 = f"   ↳ NYMEX 1H {_esc(nymex_trend)} · OI {_esc(direction)} · {_esc(agree_icon)}"
+        line2 = f"   ↳ NYMEX 1H {_esc(nymex_trend)} · OI {_esc(direction)}"
+        if all(str(value).upper() in {"BULL", "BULLISH", "BEAR", "BEARISH"} for value in (direction, nymex_trend)):
+            line2 += " · agree ✓" if shadow_data.get("nymex_agrees") else " · diverge ✗"
         lines.append(line2)
 
     # Line 3: Shadow comparison if different

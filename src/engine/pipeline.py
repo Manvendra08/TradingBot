@@ -26,7 +26,7 @@ from config.settings import DISABLE_LLM_ENRICHMENT as _DISABLE_LLM_ENV
 from src.alerts.dedup import is_duplicate, record_alert, should_send_zero_signal
 from src.alerts.digest import build_digest, synthesize_market_insight, format_options_insight
 # Enforces edge_health check pipeline integration rule
-from src.alerts.telegram_dispatcher import send_text, send_text_and_return_id, edit_message_text
+from src.alerts.telegram_dispatcher import send_text, send_text_and_return_id, edit_message_text, send_digest_with_details
 from src.engine.anomaly_detector import detect_anomalies
 from src.engine.intelligence import generate_intelligence_structured
 from src.engine.paper_trading import _invalidate_pattern_cache
@@ -1719,6 +1719,20 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
             digest_id=scan_digest_id, timeframe_res=timeframe_res,
         )
 
+        digest_details: dict[str, str] = {}
+        from config.symbol_classes import get_symbol_class
+        if get_symbol_class(symbol) == "MCX_COMMODITY":
+            mcx_multileg = structured_payload["multileg"]
+            live_result = (intel or {}).get("live_res") or {}
+            mcx_multileg["live_res"] = live_result
+            if str(live_result.get("action") or "").upper() in ("ENTERED_LIVE", "ENTERED_SHADOW"):
+                structured_payload["header"]["trade_entered"] = True
+            if mcx_multileg.get("live_books") or live_result:
+                try:
+                    from src.models.schema import get_open_books_for_symbol
+                    mcx_multileg["live_books"] = get_open_books_for_symbol(symbol)
+                except Exception:
+                    log.warning("%s: MCX digest could not refresh the open books", symbol, exc_info=True)
         digest_id, digest_msg = build_digest(
             symbol=symbol,
             alerts=new_alerts,
@@ -1731,6 +1745,7 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
             exit_advice=exit_advice,
             structured_payload=structured_payload,
             digest_id=scan_digest_id,
+            details=digest_details,
         )
 
         if intel:
@@ -1766,7 +1781,10 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
         except Exception:
             pass
 
-        should_send = bool(new_alerts)
+        should_send = bool(new_alerts) or (bool(digest_details) and trade_entered)
+        if digest_details:
+            from src.alerts.mcx_digest import mcx_exit_events
+            should_send = should_send or bool(mcx_exit_events(structured_payload))
         if not should_send:
             if not market_is_active:
                 log.info("[pipeline] Market closed for %s — suppressing off-market zero-signal digest send", symbol)
@@ -1797,7 +1815,9 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
             sent_digest = False
         else:
             if should_send:
-                if llm_async and not _DISABLE_LLM_ENV and intel and not open_trade and _jev_proceed:
+                if digest_details:
+                    sent_digest = send_digest_with_details(digest_msg, digest_details)
+                elif llm_async and not _DISABLE_LLM_ENV and intel and not open_trade and _jev_proceed:
                     telegram_message_id = send_text_and_return_id(digest_msg)
                     sent_digest = telegram_message_id is not None
                     if sent_digest:

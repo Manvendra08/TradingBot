@@ -1214,6 +1214,8 @@ def build_digest(
     llm_verdict: dict | None = None,
     exit_advice: any = None,
     structured_payload: dict | None = None,
+    *,
+    details: dict[str, str] | None = None,
 ) -> tuple[str, str]:
     """BUG-M03 FIX: Consolidated entry point. Always routes to the LLM-consolidated
     template which is the canonical, actively maintained template.
@@ -1227,7 +1229,7 @@ def build_digest(
         is_mcx = any(m in sym_check for m in ("NATURALGAS", "CRUDEOIL", "GOLD", "SILVER"))
         if is_mcx:
             from src.alerts.mcx_digest import build_mcx_timeframe_digest
-            d_id, msg = build_mcx_timeframe_digest(structured_payload, digest_id=digest_id)
+            d_id, msg = build_mcx_timeframe_digest(structured_payload, digest_id=digest_id, details=details)
         else:
             d_id, msg = build_tfss_timeframe_digest(structured_payload, digest_id=digest_id)
         return d_id, sanitize_mojibake(msg)
