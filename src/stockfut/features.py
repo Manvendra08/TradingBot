@@ -198,12 +198,11 @@ def compute_features(
         rs_nifty = compute_relative_strength_rank(ret_20d, universe_20d_returns)
 
     rs_sector = 50.0
-    if sector_daily and len(sector_daily) >= 20:
-        sec_closes = [float(b["close"]) for b in sector_daily]
+    has_sector_rs = bool(sector_daily and len(sector_daily) >= 20)
+    if has_sector_rs:
+        sec_closes = [float(b["close"]) for b in sector_daily]  # type: ignore[arg-type]
         sec_ret_20d = (sec_closes[-1] - sec_closes[-20]) / sec_closes[-20] * 100.0 if sec_closes[-20] > 0 else 0.0
         rs_sector = 70.0 if ret_20d > sec_ret_20d + 2.0 else (30.0 if ret_20d < sec_ret_20d - 2.0 else 50.0)
-    else:
-        rs_sector = rs_nifty
 
     # 5. OI Flows on combined near+next month OI
     if combined_oi_daily:
@@ -254,6 +253,7 @@ def compute_features(
         "ret_20d": round(ret_20d, 2),
         "rs_rank_index": round(rs_nifty, 1),
         "rs_rank_sector": round(rs_sector, 1),
+        "has_sector_rs": has_sector_rs,
         "oi_flow_1d": oi_flow_1d,
         "oi_flow_3d": oi_flow_3d,
         "oi_flow_5d": oi_flow_5d,
@@ -261,6 +261,31 @@ def compute_features(
         "vol_vs_avg": round(vol_vs_avg, 2),
         "is_nr7": is_nr7,
     }
+
+
+def merge_combined_oi(
+    daily_bars: List[Dict[str, Any]],
+    contract_candle_lists: List[List[Dict[str, Any]]],
+) -> List[int]:
+    """Sum daily OI across near+next month futures contracts aligned by trading date."""
+    if not daily_bars or not contract_candle_lists:
+        return []
+
+    oi_by_date: Dict[str, int] = {}
+    for candles in contract_candle_lists:
+        for bar in candles or []:
+            dt = str(bar.get("date") or bar.get("timestamp") or "")[:10]
+            if dt:
+                oi_by_date[dt] = oi_by_date.get(dt, 0) + int(bar.get("oi") or 0)
+
+    if oi_by_date:
+        return [oi_by_date.get(str(b.get("date") or b.get("timestamp") or "")[:10], 0) for b in daily_bars]
+
+    n = len(daily_bars)
+    return [
+        sum(int(c[i].get("oi") or 0) for c in contract_candle_lists if c and i < len(c))
+        for i in range(n)
+    ]
 
 
 def market_regime(

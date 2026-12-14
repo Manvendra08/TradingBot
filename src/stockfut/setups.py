@@ -98,10 +98,17 @@ def stock_bias(f: Dict[str, Any]) -> int:
     # 2. Relative strength
     rs_idx = float(f.get("rs_rank_index", 50.0))
     rs_sec = float(f.get("rs_rank_sector", 50.0))
-    if rs_idx >= 70.0 and rs_sec >= 70.0:
-        score += 1
-    elif rs_idx <= 30.0 and rs_sec <= 30.0:
-        score -= 1
+    has_sector_rs = bool(f.get("has_sector_rs", True))
+    if has_sector_rs:
+        if rs_idx >= 70.0 and rs_sec >= 70.0:
+            score += 1
+        elif rs_idx <= 30.0 and rs_sec <= 30.0:
+            score -= 1
+    else:
+        if rs_idx >= 70.0:
+            score += 1
+        elif rs_idx <= 30.0:
+            score -= 1
 
     # 3. 20-day OI flow (Trend OI)
     oi_20d = str(f.get("oi_flow_20d", "NONE")).upper()
@@ -172,12 +179,18 @@ def calculate_setup_score(f: Dict[str, Any], bias: str, regime: str) -> int:
         rs_score = int(min(25, (rs_idx + rs_sec) * 0.25))
 
     oi_score = 0
-    oi_20d = str(f.get("oi_flow_20d", "NONE"))
-    oi_5d = str(f.get("oi_flow_5d", "NONE"))
-    if "BUILDUP" in oi_20d:
+    is_bear = bias.upper() in ("BEAR", "STRONG_BEAR")
+    oi_20d = str(f.get("oi_flow_20d", "NONE")).upper()
+    oi_5d = str(f.get("oi_flow_5d", "NONE")).upper()
+    primary_flow = "SHORT_BUILDUP" if is_bear else "LONG_BUILDUP"
+    secondary_flow = "LONG_UNWINDING" if is_bear else "SHORT_COVERING"
+
+    if oi_20d == primary_flow:
         oi_score += 20
-    elif "COVERING" in oi_20d or "UNWINDING" in oi_20d:
+    elif oi_20d == secondary_flow:
         oi_score += 10
+    if oi_5d in (primary_flow, secondary_flow):
+        oi_score += 5
     if float(f.get("vol_vs_avg", 1.0)) >= 1.2:
         oi_score += 10
     oi_score = min(30, oi_score)
@@ -314,6 +327,43 @@ def _check_spread_ok(
     return False, f"WIDE_SPREAD ({spread_pct:.3f}% > {max_spread_pct:.3f}%, {spread_r_pct:.1f}% of SL)"
 
 
+def _check_hygiene_and_regime(
+    row: WatchRow,
+    ban_list: Optional[Set[str]] = None,
+    events_dict: Optional[Dict[str, List[str]]] = None,
+    current_regime: Optional[str] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """Check ban list, events blackout, and Bias x Regime matrix permission."""
+    sym_upper = row.symbol.upper()
+    if ban_list and sym_upper in ban_list:
+        return "IN_BAN_LIST"
+    if events_dict and events_dict.get(sym_upper):
+        return "EVENT_BLACKOUT"
+    if current_regime:
+        side_upper = row.side.upper()
+        reg = current_regime.upper()
+        perm = matrix_permission(row.bias, reg, cfg=cfg)
+        if not perm or perm[0] != side_upper or row.score < perm[1]:
+            return f"REGIME_FLIPPED ({row.bias}x{reg})"
+    return None
+
+
+def _check_live_rr(row: WatchRow, ltp: float, min_r_multiple: float) -> Optional[str]:
+    """Validate live reward-to-risk against original SL and T1."""
+    if min_r_multiple <= 0:
+        return None
+    is_long = row.side.upper() in ("LONG", "BUY")
+    sl_dist = (ltp - row.sl) if is_long else (row.sl - ltp)
+    if sl_dist <= 0:
+        return f"SL_BREACHED_AT_OPEN ({ltp:.2f})"
+    reward = (row.t1 - ltp) if is_long else (ltp - row.t1)
+    live_r = reward / sl_dist
+    if reward <= 0 or live_r < min_r_multiple:
+        return f"REWARD_RISK_INSUFFICIENT ({live_r:.2f}R < {min_r_multiple:.2f}R)"
+    return None
+
+
 def open_check(
     row: WatchRow,
     quote: Dict[str, Any],
@@ -322,12 +372,17 @@ def open_check(
     max_spread_pct: float = 0.05,
     hard_max_spread_pct: float = 0.20,
     max_spread_sl_ratio: float = 0.10,
+    min_r_multiple: float = 0.0,
+    ban_list: Optional[Set[str]] = None,
+    events_dict: Optional[Dict[str, List[str]]] = None,
+    current_regime: Optional[str] = None,
+    cfg: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, str]:
     """
     09:30 Morning Gate Check.
-    - Price within 0.3x ATR of planned trigger price.
-    - SL unbreached at live price.
-    - Spread within limit.
+    - Ban list, event blackout, and Bias x Regime matrix permission.
+    - SL unbreached at live price, drift within ATR limit, live R:R >= min_r_multiple.
+    - Risk-adjusted bid-ask spread within limit.
     """
     if not quote:
         return False, "MISSING_QUOTE"
@@ -341,6 +396,12 @@ def open_check(
     if ltp <= 0:
         return False, "INVALID_LTP"
 
+    hygiene_err = _check_hygiene_and_regime(
+        row, ban_list=ban_list, events_dict=events_dict, current_regime=current_regime, cfg=cfg
+    )
+    if hygiene_err:
+        return False, hygiene_err
+
     # 1. SL breach check (checked first so a gap breaching SL is flagged as SL breach, not general drift)
     if row.side == "LONG" and ltp <= row.sl:
         return False, f"SL_BREACHED_AT_OPEN ({ltp:.2f} <= {row.sl:.2f})"
@@ -352,7 +413,12 @@ def open_check(
     if drift > max_drift_atr * atr:
         return False, f"PRICE_DRIFT_EXCEEDED ({drift:.2f} > {max_drift_atr * atr:.2f})"
 
-    # 3. Spread check
+    # 3. Live Reward-to-Risk check
+    rr_err = _check_live_rr(row, ltp=ltp, min_r_multiple=min_r_multiple)
+    if rr_err:
+        return False, rr_err
+
+    # 4. Spread check
     return _check_spread_ok(
         bid=bid,
         ask=ask,
@@ -393,20 +459,14 @@ def midday_recheck(
     if ltp <= 0:
         return False, "INVALID_LTP"
 
-    sym_upper = row.symbol.upper()
-    if ban_list and sym_upper in ban_list:
-        return False, "IN_BAN_LIST"
-    if events_dict and events_dict.get(sym_upper):
-        return False, "EVENT_BLACKOUT"
+    hygiene_err = _check_hygiene_and_regime(
+        row, ban_list=ban_list, events_dict=events_dict, current_regime=current_regime, cfg=cfg
+    )
+    if hygiene_err:
+        return False, hygiene_err
 
     side_upper = row.side.upper()
     is_long = side_upper in ("LONG", "BUY")
-
-    if current_regime:
-        reg = current_regime.upper()
-        perm = matrix_permission(row.bias, reg, cfg=cfg)
-        if not perm or perm[0] != side_upper or row.score < perm[1]:
-            return False, f"REGIME_FLIPPED ({row.bias}x{reg})"
 
     ohlc = quote.get("ohlc") or {}
     day_low = float(ohlc.get("low") or ltp)

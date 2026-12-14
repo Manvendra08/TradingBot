@@ -5,6 +5,7 @@ from src.stockfut.setups import (
     stock_bias,
     bias_label,
     matrix_permission,
+    calculate_setup_score,
     is_daily_reversal,
     open_check,
     midday_recheck,
@@ -328,3 +329,78 @@ def test_risk_adjusted_spread_gate():
         max_drift_atr=0.6, max_spread_pct=0.10, hard_max_spread_pct=0.20, max_spread_sl_ratio=0.10,
     )
     assert ok_hard is False and "WIDE_SPREAD" in reason_hard
+
+
+def test_setup_score_directional_oi():
+    base = {
+        "adx14": 25.0,
+        "ema20_slope": 0.5,
+        "rs_rank_index": 75.0,
+        "rs_rank_sector": 72.0,
+        "vol_vs_avg": 1.0,
+    }
+    bull_long_oi = calculate_setup_score({**base, "oi_flow_20d": "LONG_BUILDUP", "oi_flow_5d": "LONG_BUILDUP"}, "STRONG_BULL", "RISK_ON")
+    bull_short_oi = calculate_setup_score({**base, "oi_flow_20d": "SHORT_BUILDUP", "oi_flow_5d": "SHORT_BUILDUP"}, "STRONG_BULL", "RISK_ON")
+    assert bull_long_oi - bull_short_oi >= 20
+
+    bull_covering_no_5d = calculate_setup_score({**base, "oi_flow_20d": "SHORT_COVERING", "oi_flow_5d": "NONE"}, "STRONG_BULL", "RISK_ON")
+    bull_covering_with_5d = calculate_setup_score({**base, "oi_flow_20d": "SHORT_COVERING", "oi_flow_5d": "LONG_BUILDUP"}, "STRONG_BULL", "RISK_ON")
+    assert bull_covering_with_5d > bull_covering_no_5d
+
+    bear_short_oi = calculate_setup_score({**base, "rs_rank_index": 25.0, "rs_rank_sector": 25.0, "oi_flow_20d": "SHORT_BUILDUP", "oi_flow_5d": "SHORT_BUILDUP"}, "STRONG_BEAR", "RISK_OFF")
+    bear_long_oi = calculate_setup_score({**base, "rs_rank_index": 25.0, "rs_rank_sector": 25.0, "oi_flow_20d": "LONG_BUILDUP", "oi_flow_5d": "LONG_BUILDUP"}, "STRONG_BEAR", "RISK_OFF")
+    assert bear_short_oi - bear_long_oi >= 20
+
+
+def test_stock_bias_missing_sector_no_double_vote():
+    # Without sector data, NIFTY RS=75 should give +1 (RS criterion), NOT +2 (Sector RS criterion stays 0)
+    f_no_sector = {
+        "close": 1500.0,
+        "ema20": 1480.0,
+        "ema50": 1420.0,
+        "ema20_slope": 0.5,
+        "ema50_slope": 0.3,
+        "adx14": 25.0,
+        "rs_rank_index": 75.0,
+        "rs_rank_sector": 50.0,
+        "has_sector_rs": False,
+        "oi_flow_20d": "LONG_BUILDUP",
+    }
+    assert stock_bias(f_no_sector) == 3  # +1 trend, +1 RS, +1 OI, 0 sector
+
+
+def test_open_check_parity_hygiene_and_live_rr():
+    row = WatchRow(
+        scan_date="2026-12-11",
+        scan_time="19:30:00",
+        symbol="RELIANCE",
+        tradingsymbol="RELIANCE26DECFUT",
+        expiry="2026-12-31",
+        side="LONG",
+        bias="BULL",
+        score=78,
+        planned_entry=1000.0,
+        sl=980.0,
+        t1=1030.0,
+        t2=1050.0,
+        lots=2,
+        lot_size=250,
+        r_multiple=1.50,
+    )
+    q_ok = {"price": 1000.0, "bid": 999.8, "ask": 1000.2}
+
+    ok_ban, rsn_ban = open_check(row, q_ok, atr=25.0, ban_list={"RELIANCE"})
+    assert ok_ban is False and rsn_ban == "IN_BAN_LIST"
+
+    ok_evt, rsn_evt = open_check(row, q_ok, atr=25.0, events_dict={"RELIANCE": ["EARNINGS"]})
+    assert ok_evt is False and rsn_evt == "EVENT_BLACKOUT"
+
+    ok_reg, rsn_reg = open_check(row, q_ok, atr=25.0, current_regime="RISK_OFF")
+    assert ok_reg is False and "REGIME_FLIPPED" in rsn_reg
+
+    # Gap up to 1010 within 0.6*ATR (15) drift shrinks R:R to (1030-1010)/(1010-980) = 0.67R < 1.25R
+    ok_rr, rsn_rr = open_check(
+        row, {"price": 1010.0, "bid": 1009.8, "ask": 1010.2}, atr=25.0,
+        max_drift_atr=0.6, min_r_multiple=1.25,
+    )
+    assert ok_rr is False and "REWARD_RISK_INSUFFICIENT" in rsn_rr

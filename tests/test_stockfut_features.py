@@ -5,6 +5,7 @@ from src.stockfut.features import (
     compute_atr,
     compute_features,
     market_regime,
+    merge_combined_oi,
 )
 
 
@@ -80,3 +81,32 @@ def test_market_regime_classification():
         vix_change_pct=10.0,
     )
     assert regime_off == "RISK_OFF"
+
+
+def test_missing_sector_does_not_copy_nifty_rs():
+    daily = [{"open": 100 + i * 2, "high": 102 + i * 2, "low": 99 + i * 2, "close": 100 + i * 2, "volume": 100000} for i in range(30)]
+    nifty = [{"close": 100.0} for _ in range(30)]  # flat NIFTY -> stock strongly outperforms
+    f = compute_features("TEST", daily, index_daily=nifty, sector_daily=None)
+    assert f is not None
+    assert f["rs_rank_index"] == 70.0
+    assert f["rs_rank_sector"] == 50.0
+    assert f["has_sector_rs"] is False
+
+
+def test_merge_combined_oi_aligns_near_and_next_by_date():
+    daily = [
+        {"date": "2026-12-01", "close": 100.0},
+        {"date": "2026-12-02", "close": 101.0},
+        {"date": "2026-12-03", "close": 102.0},
+    ]
+    near = [
+        {"date": "2026-12-01", "oi": 1000},
+        {"date": "2026-12-02", "oi": 900},
+        {"date": "2026-12-03", "oi": 700},
+    ]
+    next_m = [
+        {"date": "2026-12-02", "oi": 200},
+        {"date": "2026-12-03", "oi": 500},
+    ]
+    merged = merge_combined_oi(daily, [near, next_m])
+    assert merged == [1000, 1100, 1200]

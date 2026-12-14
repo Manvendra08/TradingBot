@@ -45,7 +45,7 @@ from src.models.schema import (
 )
 from src.stockfut.executor import LiveExecutor, PaperExecutor
 from src.stockfut.exits import evaluate_future_exit, resolve_trade_atr
-from src.stockfut.features import compute_atr, compute_features, market_regime
+from src.stockfut.features import compute_atr, compute_features, market_regime, merge_combined_oi
 from src.stockfut.levels import build_zones, nearest_zone
 from src.stockfut.portfolio_risk import check_entry
 from src.stockfut.reconcile import (
@@ -305,6 +305,23 @@ def _execute_candidate_entry(
     return paper_tid, live_tid, paper_reason, live_reason
 
 
+def _load_live_hygiene(
+    client: Any,
+    cfg: Dict[str, Any],
+) -> Tuple[Set[str], Dict[str, List[str]], str]:
+    """Fetch refreshed ban list, upcoming event blackouts, and live market regime."""
+    try:
+        ban_list = fetch_ban_list()
+    except Exception:
+        ban_list = set()
+    try:
+        events_dict = fetch_events(days=int(cfg.get("events_blackout_sessions", 7)))
+    except Exception:
+        events_dict = {}
+    current_regime = _compute_live_regime(client)
+    return ban_list, events_dict, current_regime
+
+
 def job_stockfut_morning_execution() -> None:
     """
     09:30 IST: Sequential Morning Routine:
@@ -488,6 +505,7 @@ def _run_morning_execution_locked() -> None:
     log.info("[STOCKFUT 09:30] Evaluating %d ARMED setups...", len(armed_rows))
     armed_contracts = [r["tradingsymbol"] for r in armed_rows]
     live_quotes = client.get_futures_quotes(armed_contracts)
+    ban_list, events_dict, current_regime = _load_live_hygiene(client, cfg)
 
     fills: List[Dict[str, Any]] = []
     rejections: List[Dict[str, Any]] = []
@@ -519,6 +537,11 @@ def _run_morning_execution_locked() -> None:
             max_spread_pct=float(cfg.get("max_spread_pct", 0.10)),
             hard_max_spread_pct=float(cfg.get("hard_max_spread_pct", 0.20)),
             max_spread_sl_ratio=float(cfg.get("max_spread_sl_ratio", 0.10)),
+            min_r_multiple=float(cfg.get("open_min_r_multiple", cfg.get("midday_min_r_multiple", 1.25))),
+            ban_list=ban_list,
+            events_dict=events_dict,
+            current_regime=current_regime,
+            cfg=cfg,
         )
         if not passed_open:
             next_status = "RETRY" if is_retryable_skip(open_reason) else "SKIPPED"
@@ -691,15 +714,7 @@ def _run_midday_retry_locked() -> None:
     equity = float(cfg.get("capital_reference", 10000000.0))
 
     live_quotes = client.get_futures_quotes([r["tradingsymbol"] for r in retry_rows])
-    try:
-        ban_list = fetch_ban_list()
-    except Exception:
-        ban_list = set()
-    try:
-        events_dict = fetch_events(days=int(cfg.get("events_blackout_sessions", 7)))
-    except Exception:
-        events_dict = {}
-    current_regime = _compute_live_regime(client)
+    ban_list, events_dict, current_regime = _load_live_hygiene(client, cfg)
 
     ctx = _load_execution_contexts(client=client, live_on=live_on, rt_cfg=rt_cfg)
     fills: List[Dict[str, Any]] = []
@@ -807,8 +822,15 @@ def _run_eod_scan_pipeline(
     equity = float(cfg.get("capital_reference", 10000000.0))
 
     futures_quotes_map: Dict[str, Dict[str, Any]] = {}
+    fut_by_sym: Dict[str, List[Dict[str, Any]]] = {}
     try:
         all_fut = client.list_stock_futures()
+        for c in all_fut:
+            s = str(c.get("symbol") or "").upper()
+            if s:
+                fut_by_sym.setdefault(s, []).append(c)
+        for s in fut_by_sym:
+            fut_by_sym[s].sort(key=lambda c: str(c.get("expiry") or ""))
         tsyms = [c["tradingsymbol"] for c in all_fut if c.get("tradingsymbol")]
         for idx in range(0, len(tsyms), 200):
             batch = client.get_futures_quotes(tsyms[idx:idx + 200])
@@ -836,9 +858,10 @@ def _run_eod_scan_pipeline(
     nifty_tok = client.resolve_instrument_token("NIFTY") or 256265
     nifty_daily = client.get_historical_candles(nifty_tok, interval="day", from_date=from_date, to_date=now_dt)
 
-    # Pass 1: Collect cash candles, futures OI series, and 20-day returns across universe
+    # Pass 1: Collect cash candles, combined near+next futures OI series, basis, and 20-day returns
     raw_stock_data: Dict[str, Dict[str, Any]] = {}
     universe_20d_returns: List[float] = []
+    live_basis_map: Dict[str, float] = {}
 
     for contract in universe:
         sym = contract.symbol
@@ -855,13 +878,34 @@ def _run_eod_scan_pipeline(
             if not daily or len(daily) < 25:
                 continue
 
-            f_candles = client.get_historical_candles(
-                instrument_token=contract.token,
-                interval="day",
-                from_date=from_date,
-                to_date=now_dt,
-            ) if contract.token else []
-            oi_series = [b.get("oi", 0) for b in f_candles] if f_candles else []
+            sym_contracts = [c for c in fut_by_sym.get(sym.upper(), []) if c.get("token")]
+            if not sym_contracts and contract.token:
+                sym_contracts = [{"token": contract.token}]
+            contract_candle_lists: List[List[Dict[str, Any]]] = []
+            chosen_candles: List[Dict[str, Any]] = []
+            for fc in sym_contracts[:2]:
+                fc_tok = fc.get("token")
+                if not fc_tok:
+                    continue
+                fc_bars = client.get_historical_candles(
+                    instrument_token=fc_tok,
+                    interval="day",
+                    from_date=from_date,
+                    to_date=now_dt,
+                )
+                if fc_bars:
+                    contract_candle_lists.append(fc_bars)
+                    if fc_tok == contract.token:
+                        chosen_candles = fc_bars
+            oi_series = merge_combined_oi(daily, contract_candle_lists)
+
+            cash_close = float(daily[-1].get("close") or 0.0)
+            q_fut = futures_quotes_map.get(contract.tradingsymbol) or {}
+            fut_px = float(q_fut.get("price") or 0.0)
+            if fut_px <= 0 and chosen_candles:
+                fut_px = float(chosen_candles[-1].get("close") or 0.0)
+            if fut_px > 0 and cash_close > 0:
+                live_basis_map[sym] = round(fut_px - cash_close, 2)
 
             closes = [float(b["close"]) for b in daily]
             ret_20d = (closes[-1] - closes[-20]) / closes[-20] * 100.0 if len(closes) >= 20 and closes[-20] > 0 else 0.0
@@ -907,6 +951,7 @@ def _run_eod_scan_pipeline(
         cfg=cfg,
         capital=equity,
         daily_candles_map=candles_map,
+        live_basis_map=live_basis_map,
         exclude_symbols=open_symbols,
         persist=persist,
         drop_reasons=drop_reasons,

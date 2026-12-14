@@ -453,6 +453,7 @@ class ReplayEngine:
                     max_spread_pct=float(self.cfg.get("max_spread_pct", 0.10)),
                     hard_max_spread_pct=float(self.cfg.get("hard_max_spread_pct", 0.20)),
                     max_spread_sl_ratio=float(self.cfg.get("max_spread_sl_ratio", 0.10)),
+                    min_r_multiple=float(self.cfg.get("open_min_r_multiple", self.cfg.get("midday_min_r_multiple", 1.25))),
                 )
                 if not passed_open:
                     continue
