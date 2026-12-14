@@ -2905,7 +2905,12 @@ def sync_direct_kite_positions() -> None:
 
     try:
         positions = kite.positions()
-        net_positions = positions.get("net", [])
+        net_positions = positions.get("net", []) if isinstance(positions, dict) else []
+        if not net_positions:
+            import time as _time
+            _time.sleep(1.0)
+            positions = kite.positions()
+            net_positions = positions.get("net", []) if isinstance(positions, dict) else []
     except Exception as e:
         log.error("Failed to fetch Kite positions for direct sync: %s", e)
         clear_kite_client_cache()
@@ -3005,8 +3010,18 @@ def sync_direct_kite_positions() -> None:
                 active_kite_exp_specs[f"{base_sym}:{option_type}:{int(strike)}:{side}:{exp_str}"] = abs_qty
             active_kite_symbols[ts] = abs_qty
 
+        # Safety guard: if Kite returned an empty net_positions list, do NOT mass-close
+        # open DB trades/books unless we can confirm actual opposite-side COMPLETE exit orders.
+        allow_reconcile_close = bool(net_positions)
+        if not allow_reconcile_close and (db_trades or conn.execute(
+            "SELECT 1 FROM multi_leg_trades WHERE status='OPEN' AND COALESCE(trade_mode,'PAPER')='LIVE' LIMIT 1"
+        ).fetchone()):
+            log.warning(
+                "[reconcile] kite.positions() returned empty net list after retry — skipping DB auto-close to prevent false reconciliation"
+            )
+
         # 1. Auto-close stale rows across EVERY setup type if position is flat on Kite
-        for dt in db_trades:
+        for dt in (db_trades if allow_reconcile_close else []):
             # Only reconcile trades that were actually sent to broker (not shadow trades)
             if dt.get("trade_status") == "SHADOW" or dt.get("broker_status") == "SHADOW":
                 continue
@@ -3091,16 +3106,28 @@ def sync_direct_kite_positions() -> None:
 
         # 2. Auto-close stale LIVE multileg legs/books when flat on Kite (expiry-aware).
         # PAPER/SHADOW books never touch Kite, so they must never be reconciled here.
-        open_books = [
-            dict(r)
-            for r in conn.execute(
-                "SELECT id, book_id, symbol, structure, expiry FROM multi_leg_trades "
-                "WHERE status='OPEN' AND COALESCE(trade_mode,'PAPER')='LIVE'"
-            ).fetchall()
-        ]
+        open_books = (
+            [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, book_id, symbol, structure, expiry, opened_at FROM multi_leg_trades "
+                    "WHERE status='OPEN' AND COALESCE(trade_mode,'PAPER')='LIVE'"
+                ).fetchall()
+            ]
+            if allow_reconcile_close
+            else []
+        )
         books_to_close: list[tuple[str, list[dict]]] = []
         orders_cache: list[dict] | None = None
         for book in open_books:
+            opened_at_str = book.get("opened_at")
+            if opened_at_str:
+                try:
+                    dt_opened = datetime.fromisoformat(str(opened_at_str).replace("Z", "+00:00"))
+                    if (datetime.now(timezone.utc) - dt_opened).total_seconds() < 180:
+                        continue
+                except Exception:
+                    pass
             legs = [
                 dict(r)
                 for r in conn.execute(
@@ -3145,11 +3172,15 @@ def sync_direct_kite_positions() -> None:
 
                 # This individual leg is flat on Kite — lookup exit price and close leg in DB
                 leg_exit_prem = None
+                exit_txn_type = "SELL" if str(leg.get("side") or "").upper() == "BUY" else "BUY"
                 try:
                     if orders_cache is None:
                         orders_cache = kite.orders() or []
                     for o in reversed(orders_cache):
                         if o.get("status") == "COMPLETE":
+                            o_txn = str(o.get("transaction_type") or "").upper()
+                            if o_txn and o_txn != exit_txn_type:
+                                continue
                             o_ts = o.get("tradingsymbol", "")
                             if (leg_ts and o_ts == leg_ts) or (
                                 not leg_ts
