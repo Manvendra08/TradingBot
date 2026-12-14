@@ -943,18 +943,70 @@ def place_kite_gtt(
         raise e
 
 
-def cancel_kite_gtt(kite, gtt_id: str, shadow_mode: bool) -> None:
+def cancel_kite_gtt(kite, gtt_id: str, shadow_mode: bool) -> bool:
     if shadow_mode:
         log.info("[SHADOW] Suppressed GTT cancellation for ID: %s", gtt_id)
-        return
+        return True
     try:
         gid = int(gtt_id) if str(gtt_id).isdigit() else gtt_id
         if hasattr(kite, "delete_gtt"):
             kite.delete_gtt(gid)
         elif hasattr(kite, "cancel_gtt"):
             kite.cancel_gtt(gid)
+        return True
     except Exception as e:
+        err_l = str(e).lower()
+        if any(tok in err_l for tok in ("not found", "invalid gtt", "already", "cancelled", "inactive", "triggered")):
+            log.info("Kite GTT %s already inactive/closed on broker: %s", gtt_id, e)
+            return True
         log.warning("Kite GTT cancellation failed for ID %s: %s", gtt_id, e)
+        return False
+
+
+def _is_shadow_live_trade(trade: dict) -> bool:
+    """Return True iff the trade row originated as a SHADOW trade (persisted origin)."""
+    tm = str(trade.get("trade_mode") or "").upper()
+    ts = str(trade.get("trade_status") or "").upper()
+    bs = str(trade.get("broker_status") or "").upper()
+    oid = str(trade.get("broker_order_id") or "")
+    return tm == "SHADOW" or ts == "SHADOW" or bs == "SHADOW" or oid.startswith("sh-")
+
+
+def is_valid_positions_snapshot(
+    positions: Any,
+    has_open_db_positions: bool = True,
+    kite: Any = None,
+    sleep_s: float = 1.0,
+) -> tuple[bool, str]:
+    """Validate a Kite positions() response before letting reconciliation close DB exposure.
+
+    An empty, malformed, or incomplete broker snapshot must never independently
+    establish that open broker positions are closed.
+    """
+    if not isinstance(positions, dict):
+        return False, "positions_not_dict"
+    net = positions.get("net")
+    if not isinstance(net, list):
+        return False, "positions_net_not_list"
+    if not net and has_open_db_positions:
+        if kite is not None:
+            try:
+                if sleep_s > 0:
+                    time.sleep(sleep_s)
+                retry_pos = kite.positions()
+                if isinstance(retry_pos, dict) and isinstance(retry_pos.get("net"), list) and retry_pos["net"]:
+                    positions["net"] = retry_pos["net"]
+                    if "day" in retry_pos:
+                        positions["day"] = retry_pos["day"]
+                    net = positions["net"]
+            except Exception as e:
+                return False, f"positions_retry_failed:{e}"
+        if not net:
+            return False, "empty_net_positions_with_open_db_trades"
+    for item in net:
+        if not isinstance(item, dict) or not item.get("tradingsymbol"):
+            return False, "malformed_position_row"
+    return True, "OK"
 
 
 def _get_base_symbol(symbol: str) -> str:
@@ -1003,10 +1055,21 @@ def _exit_open_live_trade(
     shadow_mode: bool,
     now_iso: str,
 ) -> dict:
-    # ── Fail-closed broker gate: every live exit MUST be authorized ─────────
-    # CMP-poll exits, Friday sweeps, expiry sweeps, reversal exits and
-    # pipeline-managed exits all funnel through here, so the gate is enforced
-    # at this single choke point. Shadow exits skip the gate (no real orders).
+    # ── Persisted trade origin & fail-closed broker gate ───────────────────
+    # Exit execution MUST follow the trade's persisted origin (SHADOW vs LIVE),
+    # never the current global shadow toggle. A shadow trade must never place a
+    # real order; a real trade denied broker access must stay OPEN with alert.
+    effective_shadow = _is_shadow_live_trade(trade)
+    if effective_shadow != shadow_mode:
+        log.warning(
+            "%s: Trade #%s origin (%s) overrides caller shadow_mode=%s",
+            symbol,
+            trade.get("id"),
+            "SHADOW" if effective_shadow else "LIVE",
+            shadow_mode,
+        )
+    shadow_mode = effective_shadow
+
     if not shadow_mode:
         from src.engine.broker_gate import authorize_broker_execution
         exit_scan_ctx = (
@@ -1016,9 +1079,19 @@ def _exit_open_live_trade(
             symbol, operation="EXIT", scan_context=exit_scan_ctx
         )
         if not exit_auth.is_authorized:
+            try:
+                from src.alerts.telegram_dispatcher import send_text
+                send_text(
+                    f"🚨 **[LIVE EXIT BLOCKED]** `{symbol}` trade #{trade.get('id')} needs exit ({reason}) "
+                    f"but broker gate refused: {exit_auth.reason}. Real position kept OPEN."
+                )
+            except Exception:
+                pass
             raise RuntimeError(
                 f"Exit blocked by broker gate: {exit_auth.reason}"
             )
+        if not kite:
+            raise RuntimeError("Exit blocked: Kite client unavailable for real live trade")
 
     # ── Atomic exit claim (double-exit race guard) ───────────────────────────
     # Concurrent callers (scheduler CMP poll + main pipeline) must not both
@@ -1038,6 +1111,7 @@ def _exit_open_live_trade(
                 f"Exit race lost for live trade #{trade_id}: status no longer OPEN"
             )
 
+    keep_exit_pending_on_error = False
     try:
         exit_side = "SELL" if trade.get("side") == "BUY" else "BUY"
         exchange = _get_exchange(symbol)
@@ -1057,23 +1131,28 @@ def _exit_open_live_trade(
         )
         quantity = _resolve_trade_quantity(symbol, int(trade.get("lots") or 1), resolved)
 
-        # Check if already flat on Kite (Finding B3)
+        # Check if already flat on Kite (Finding B3) — only on explicit qty==0 match
         if not shadow_mode and kite:
             try:
-                positions = (kite.positions() or {}).get("net", [])
-                net_pos = next((p for p in positions if p.get("tradingsymbol") == tradingsymbol), None)
-                if net_pos and int(net_pos.get("quantity") or 0) == 0:
-                    log.info("%s: Position %s already flat on Kite (qty=0). Closing in DB without new order.", symbol, tradingsymbol)
-                    if trade.get("gtt_order_id"):
-                        cancel_kite_gtt(kite, trade["gtt_order_id"], shadow_mode)
-                    return close_live_trade(
-                        trade["id"],
-                        now_iso,
-                        underlying,
-                        exit_premium,
-                        status="CLOSED_MANUAL",
-                        reason="Position already flat on Kite",
-                    )
+                pos_raw = kite.positions()
+                valid_snap, _ = is_valid_positions_snapshot(
+                    pos_raw, has_open_db_positions=True, kite=None, sleep_s=0.0
+                )
+                if valid_snap:
+                    positions = pos_raw.get("net", [])
+                    net_pos = next((p for p in positions if p.get("tradingsymbol") == tradingsymbol), None)
+                    if net_pos and int(net_pos.get("quantity") or 0) == 0:
+                        log.info("%s: Position %s already flat on Kite (qty=0). Closing in DB without new order.", symbol, tradingsymbol)
+                        if trade.get("gtt_order_id"):
+                            cancel_kite_gtt(kite, trade["gtt_order_id"], shadow_mode)
+                        return close_live_trade(
+                            trade["id"],
+                            now_iso,
+                            underlying,
+                            exit_premium,
+                            status="CLOSED_MANUAL",
+                            reason="Position already flat on Kite",
+                        )
             except Exception as pe:
                 log.warning("%s: Failed checking Kite net positions before exit: %s", symbol, pe)
 
@@ -1094,8 +1173,12 @@ def _exit_open_live_trade(
                             reason="GTT stop/target triggered and filled",
                         )
                 except Exception as gtt_chk_err:
-                    log.warning("%s: GTT status check failed: %s", symbol, gtt_chk_err)
-            cancel_kite_gtt(kite, gtt_id, shadow_mode)
+                    raise RuntimeError(f"GTT {gtt_id} status check failed before exit: {gtt_chk_err}")
+                gtt_cancelled = cancel_kite_gtt(kite, gtt_id, shadow_mode)
+                if not gtt_cancelled:
+                    raise RuntimeError(f"Failed to cancel active GTT {gtt_id} before manual exit")
+            else:
+                cancel_kite_gtt(kite, gtt_id, shadow_mode)
 
         order_id = place_kite_order(
             kite,
@@ -1108,57 +1191,91 @@ def _exit_open_live_trade(
             expected_price=exit_premium or 0.0,
             tick_size=resolved.get("tick_size", 0.05) if resolved else 0.05,
         )
-
-        broker_status, broker_message = confirm_order_fill(kite, order_id, shadow_mode)
-        if broker_status in ("REJECTED", "CANCELLED"):
-            raise RuntimeError(f"Exit order {broker_status.lower()}: {broker_message}")
-
-        # Finding B2: Unfilled exit LIMIT must be cancelled and filled quantity checked
-        if not shadow_mode and broker_status != "COMPLETE":
-            log.warning(
-                "%s: Exit order %s is %s (not COMPLETE). Attempting cancel to prevent reversed position...",
-                symbol, order_id, broker_status,
-            )
-            try:
-                kite.cancel_order(variety=kite.VARIETY_REGULAR, order_id=order_id)
-            except Exception as ce:
-                log.warning("%s: Cancel order %s failed: %s", symbol, order_id, ce)
-
-            from src.engine.multileg_live_trading import _filled_qty
-            filled_qty = _filled_qty(kite, order_id)
-            if filled_qty >= quantity:
-                broker_status = "COMPLETE"
-                broker_message = "Order filled prior to cancel"
-            elif filled_qty > 0:
-                from config.settings import LOT_SIZES
-                lot_size_val = LOT_SIZES.get(symbol, 1)
-                remaining_lots = max(0, int(trade.get("lots") or 1) - (filled_qty // max(lot_size_val, 1)))
-                with get_conn() as conn:
-                    conn.execute("UPDATE live_trades SET lots=?, status='OPEN', exit_claimed_at=NULL WHERE id=?", (remaining_lots, trade_id))
-                raise RuntimeError(
-                    f"Exit order partially filled ({filled_qty}/{quantity}). Remaining {remaining_lots} lot(s) left OPEN."
-                )
-            else:
-                raise RuntimeError(
-                    f"Exit order not filled (status={broker_status}): {broker_message}. "
-                    f"Cancelled working order and reverted trade to OPEN."
-                )
-    except Exception:
-        # The revert must never mask the original exit failure. If the DB write
-        # itself fails, exit_claimed_at lets recover_stale_exit_pending() reclaim
-        # the row later instead of leaving it stuck in EXIT_PENDING forever.
+        # Persist exit_order_id immediately so crash recovery checks the exit order (not entry order)
         try:
             with get_conn() as conn:
-                conn.execute(
-                    "UPDATE live_trades SET status='OPEN', exit_claimed_at=NULL WHERE id=? AND status='EXIT_PENDING'",
-                    (trade_id,),
+                conn.execute("UPDATE live_trades SET exit_order_id=? WHERE id=?", (str(order_id), trade_id))
+        except Exception as eoid_err:
+            log.warning("%s: failed to persist exit_order_id %s on trade #%d: %s", symbol, order_id, trade_id, eoid_err)
+
+        try:
+            broker_status, broker_message = confirm_order_fill(kite, order_id, shadow_mode)
+        except Exception as fill_err:
+            # Uncertain fill state after placing exit order — stay EXIT_PENDING for recovery
+            keep_exit_pending_on_error = True
+            raise RuntimeError(f"Exit order {order_id} fill confirmation failed: {fill_err}") from fill_err
+
+        # Reconcile partial fills across ALL non-COMPLETE terminal or working states
+        if not shadow_mode and broker_status != "COMPLETE":
+            from config.settings import LOT_SIZES
+            from src.engine.multileg_live_trading import _filled_qty, _cancel_pending_order
+
+            if broker_status not in ("REJECTED", "CANCELLED"):
+                log.warning(
+                    "%s: Exit order %s is %s (not COMPLETE). Cancelling and checking filled qty...",
+                    symbol, order_id, broker_status,
                 )
-        except Exception:
-            log.critical(
-                "%s: failed to revert EXIT_PENDING claim for live trade #%s — "
-                "recover_stale_exit_pending() will reclaim it",
-                symbol, trade_id, exc_info=True,
-            )
+                try:
+                    broker_status, filled_qty = _cancel_pending_order(kite, str(order_id))
+                except Exception as ce:
+                    keep_exit_pending_on_error = True
+                    raise RuntimeError(f"Exit order {order_id} cancel/reconcile failed: {ce}") from ce
+            else:
+                try:
+                    filled_qty = _filled_qty(kite, str(order_id))
+                except Exception as fq_err:
+                    keep_exit_pending_on_error = True
+                    raise RuntimeError(f"Exit order {order_id} ({broker_status}) fill check failed: {fq_err}") from fq_err
+
+            if broker_status == "COMPLETE" or filled_qty >= quantity:
+                broker_status = "COMPLETE"
+                broker_message = "Order filled"
+            elif filled_qty > 0:
+                lot_size_val = int(trade.get("lot_size") or 0) or LOT_SIZES.get(_get_base_symbol(symbol), 1)
+                filled_lots = filled_qty // max(lot_size_val, 1)
+                remaining_lots = max(0, int(trade.get("lots") or 1) - filled_lots)
+                if remaining_lots == 0:
+                    broker_status = "COMPLETE"
+                    broker_message = "Order filled all lots"
+                else:
+                    if broker_status in ("REJECTED", "CANCELLED"):
+                        with get_conn() as conn:
+                            conn.execute(
+                                "UPDATE live_trades SET lots=?, status='OPEN', exit_claimed_at=NULL, exit_order_id=NULL WHERE id=?",
+                                (remaining_lots, trade_id),
+                            )
+                        raise RuntimeError(
+                            f"Exit order {broker_status} with partial fill ({filled_qty}/{quantity}). Remaining {remaining_lots} lot(s) left OPEN."
+                        )
+                    else:
+                        keep_exit_pending_on_error = True
+                        with get_conn() as conn:
+                            conn.execute("UPDATE live_trades SET lots=? WHERE id=?", (remaining_lots, trade_id))
+                        raise RuntimeError(
+                            f"Exit order {order_id} remains {broker_status} with partial fill ({filled_qty}/{quantity}); kept EXIT_PENDING."
+                        )
+            elif broker_status not in ("REJECTED", "CANCELLED"):
+                keep_exit_pending_on_error = True
+                raise RuntimeError(
+                    f"Exit order {order_id} status uncertain ({broker_status}: {broker_message}); kept EXIT_PENDING for recovery."
+                )
+            else:
+                raise RuntimeError(f"Exit order {broker_status.lower()}: {broker_message}")
+    except Exception:
+        # Only revert EXIT_PENDING -> OPEN when no exit order could still be live/unknown at Kite.
+        if not keep_exit_pending_on_error:
+            try:
+                with get_conn() as conn:
+                    conn.execute(
+                        "UPDATE live_trades SET status='OPEN', exit_claimed_at=NULL, exit_order_id=NULL WHERE id=? AND status='EXIT_PENDING'",
+                        (trade_id,),
+                    )
+            except Exception:
+                log.critical(
+                    "%s: failed to revert EXIT_PENDING claim for live trade #%s — "
+                    "recover_stale_exit_pending() will reclaim it",
+                    symbol, trade_id, exc_info=True,
+                )
         raise
 
     close_live_trade(
@@ -1618,6 +1735,7 @@ def run_live_trading(
         "reason": f"auto-live | {decision['reason']}",
         "digest_id": digest_id,
         "trade_status": decision["status"] if not shadow_mode else "SHADOW",
+        "trade_mode": "SHADOW" if shadow_mode else "LIVE",
         "setup_type": decision["setup_type"],
         "decision_reason": decision["reason"],
         "confidence_score": scores.get("confidence"),
@@ -2377,6 +2495,7 @@ def run_live_timeframe_strategy(
         "reason": tf_reason,
         "digest_id": digest_id,
         "trade_status": "LIVE" if not shadow_mode else "SHADOW",
+        "trade_mode": "SHADOW" if shadow_mode else "LIVE",
         "setup_type": "TIMEFRAME",
         "decision_reason": f"3H {entry_mode.lower()} + OI confirmation ({direction})",
         "signal_key": signal_key,
@@ -2770,6 +2889,8 @@ def execute_panic_shutdown() -> str:
     cancelled_gtts = 0
     square_off_orders = []
     failed_orders = []
+    confirmed_flat_symbols: set[str] = set()
+    positions_verified = False
 
     kite = get_kite_client()
     if kite:
@@ -2791,79 +2912,137 @@ def execute_panic_shutdown() -> str:
             log.warning("[PANIC] Failed to fetch GTTs: %s", ge)
 
         try:
-            positions = kite.positions().get("net", [])
-            for p in positions:
-                qty = int(p.get("quantity", 0) or 0)
-                ts = p.get("tradingsymbol", "")
-                exch = p.get("exchange", "NFO")
-                prod = p.get("product", kite.PRODUCT_NRML)
-                if qty != 0 and ts:
-                    trans_type = kite.TRANSACTION_TYPE_SELL if qty > 0 else kite.TRANSACTION_TYPE_BUY
-                    try:
-                        order_id = kite.place_order(
-                            variety=kite.VARIETY_REGULAR,
-                            exchange=exch,
-                            tradingsymbol=ts,
-                            transaction_type=trans_type,
-                            quantity=abs(qty),
-                            product=prod,
-                            order_type=kite.ORDER_TYPE_MARKET,
-                        )
-                        square_off_orders.append(f"{ts} ({trans_type} {abs(qty)}) [order: {order_id}]")
-                        log.critical("[PANIC] Placed market square-off order for %s: %s", ts, order_id)
-                    except Exception as oe:
-                        err_msg = f"{ts} ({trans_type} {abs(qty)}): {oe}"
-                        failed_orders.append(err_msg)
-                        log.critical("[PANIC] Failed to square off %s: %s", ts, oe)
+            pos_raw = kite.positions()
+            if not isinstance(pos_raw, dict) or not isinstance(pos_raw.get("net"), list):
+                failed_orders.append("Kite positions() returned malformed payload")
+            else:
+                positions_verified = True
+                positions = pos_raw.get("net", [])
+                for p in positions:
+                    qty = int(p.get("quantity", 0) or 0)
+                    ts = p.get("tradingsymbol", "")
+                    exch = p.get("exchange", "NFO")
+                    prod = p.get("product", kite.PRODUCT_NRML)
+                    if qty == 0 and ts:
+                        confirmed_flat_symbols.add(ts)
+                        continue
+                    if qty != 0 and ts:
+                        trans_type = kite.TRANSACTION_TYPE_SELL if qty > 0 else kite.TRANSACTION_TYPE_BUY
+                        try:
+                            order_id = kite.place_order(
+                                variety=kite.VARIETY_REGULAR,
+                                exchange=exch,
+                                tradingsymbol=ts,
+                                transaction_type=trans_type,
+                                quantity=abs(qty),
+                                product=prod,
+                                order_type=kite.ORDER_TYPE_MARKET,
+                            )
+                            b_status, b_msg = confirm_order_fill(kite, str(order_id), shadow_mode=False)
+                            if b_status == "COMPLETE":
+                                confirmed_flat_symbols.add(ts)
+                                square_off_orders.append(f"{ts} ({trans_type} {abs(qty)}) [order: {order_id}]")
+                                log.critical("[PANIC] Confirmed square-off fill for %s: %s", ts, order_id)
+                            else:
+                                err_msg = f"{ts} ({trans_type} {abs(qty)}): order {order_id} {b_status} ({b_msg})"
+                                failed_orders.append(err_msg)
+                                log.critical("[PANIC] Square-off order NOT COMPLETE for %s: %s", ts, err_msg)
+                        except Exception as oe:
+                            err_msg = f"{ts} ({trans_type} {abs(qty)}): {oe}"
+                            failed_orders.append(err_msg)
+                            log.critical("[PANIC] Failed to square off %s: %s", ts, oe)
         except Exception as pe:
-            log.error("[PANIC] Failed to fetch Kite positions: %s", pe)
+            err_msg = f"Failed to fetch Kite positions: {pe}"
+            failed_orders.append(err_msg)
+            log.error("[PANIC] %s", err_msg)
     else:
+        failed_orders.append("Kite client unavailable — broker positions NOT squared off")
         log.warning("[PANIC] Kite client unavailable — unable to send market orders to broker directly")
 
     now_iso = datetime.now(timezone.utc).isoformat()
-    # M3 FIX: Do NOT unconditionally mark every open row CLOSED when some
-    # broker square-off orders FAILED. Phantom-closing a row whose position is
-    # still live at the broker hides the exposure (no monitoring, no alerts).
-    # When any square-off failed we keep rows OPEN and raise a critical alert so
-    # the operator reconciles manually; the normal reconciliation path
-    # (sync_direct_kite_positions / orphan-GTT sweep) will clear genuinely-flat
-    # rows on the next cycle.
-    if failed_orders:
+    closed_single = 0
+    closed_books = 0
+
+    if positions_verified and not failed_orders:
+        # All active broker positions confirmed flat — close ONLY LIVE DB rows (never PAPER or SHADOW)
+        with get_conn() as conn:
+            closed_single = conn.execute(
+                "UPDATE live_trades SET status='CLOSED_MANUAL', closed_at=?, reason='Panic emergency square-off', exit_claimed_at=NULL "
+                "WHERE status IN ('OPEN','EXIT_PENDING') "
+                "AND COALESCE(trade_mode,'LIVE')='LIVE' "
+                "AND COALESCE(trade_status,'')!='SHADOW' "
+                "AND COALESCE(broker_status,'')!='SHADOW' "
+                "AND COALESCE(broker_order_id,'') NOT LIKE 'sh-%'",
+                (now_iso,),
+            ).rowcount
+            live_book_ids = [
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM multi_leg_trades WHERE status IN ('OPEN','EXIT_PENDING') AND COALESCE(trade_mode,'PAPER')='LIVE'"
+                ).fetchall()
+            ]
+            if live_book_ids:
+                placeholders = ",".join("?" for _ in live_book_ids)
+                conn.execute(
+                    f"UPDATE multi_leg_legs SET status='CLOSED', closed_at=?, exit_reason='Panic emergency square-off' "
+                    f"WHERE trade_id IN ({placeholders}) AND status='OPEN'",
+                    (now_iso, *live_book_ids),
+                )
+                closed_books = conn.execute(
+                    f"UPDATE multi_leg_trades SET status='CLOSED', closed_at=?, exit_reason='Panic emergency square-off', reason='Panic emergency square-off' "
+                    f"WHERE id IN ({placeholders})",
+                    (now_iso, *live_book_ids),
+                ).rowcount
+    else:
+        # Partial or unverified panic: only close per-instrument LIVE legs/trades explicitly confirmed flat; keep everything else OPEN
+        if positions_verified and confirmed_flat_symbols:
+            with get_conn() as conn:
+                open_single = conn.execute(
+                    "SELECT id, symbol, expiry, strike, option_type FROM live_trades "
+                    "WHERE status IN ('OPEN','EXIT_PENDING') "
+                    "AND COALESCE(trade_mode,'LIVE')='LIVE' "
+                    "AND COALESCE(trade_status,'')!='SHADOW' "
+                    "AND COALESCE(broker_status,'')!='SHADOW' "
+                    "AND COALESCE(broker_order_id,'') NOT LIKE 'sh-%'"
+                ).fetchall()
+                for row in open_single:
+                    try:
+                        res = resolve_instrument(
+                            str(row["symbol"] or ""),
+                            str(row["expiry"] or ""),
+                            float(row["strike"] or 0.0),
+                            str(row["option_type"] or "FUT"),
+                        )
+                        ts_r = (res or {}).get("tradingsymbol")
+                        if ts_r and ts_r in confirmed_flat_symbols:
+                            closed_single += conn.execute(
+                                "UPDATE live_trades SET status='CLOSED_MANUAL', closed_at=?, reason='Panic emergency square-off', exit_claimed_at=NULL WHERE id=?",
+                                (now_iso, row["id"]),
+                            ).rowcount
+                    except Exception:
+                        pass
         log.critical(
-            "[PANIC] %d square-off order(s) FAILED — leaving live_trades/multi_leg_trades OPEN "
-            "to avoid phantom-closing live broker exposure. Manual reconciliation required: %s",
-            len(failed_orders),
+            "[PANIC] Square-off incomplete/unverified (%s) — left unresolved LIVE trades/books OPEN to avoid phantom-closing exposure.",
             failed_orders,
         )
-        closed_single = 0
-        closed_books = 0
         try:
             from src.alerts.telegram_dispatcher import send_text
 
             send_text(
-                "🚨 **[PANIC] PARTIAL SQUARE-OFF** — some broker orders failed. DB rows left OPEN "
-                "for the failed positions. Reconcile manually in Kite.\n"
-                f"Failed: {failed_orders}"
+                "🚨 **[PANIC] PARTIAL / UNVERIFIED SQUARE-OFF** — unresolved LIVE DB rows left OPEN. "
+                "Reconcile manually in Kite.\n"
+                f"Issues: {failed_orders}"
             )
         except Exception:
             pass
-    else:
-        with get_conn() as conn:
-            closed_single = conn.execute(
-                "UPDATE live_trades SET status='CLOSED_MANUAL', closed_at=?, reason='Panic emergency square-off' WHERE status='OPEN'",
-                (now_iso,),
-            ).rowcount
-            closed_books = conn.execute(
-                "UPDATE multi_leg_trades SET status='CLOSED', closed_at=?, reason='Panic emergency square-off' WHERE status='OPEN'",
-                (now_iso,),
-            ).rowcount
 
+    header = "🚨 **PANIC SHUTDOWN COMPLETE** 🚨" if not failed_orders else "🚨 **PANIC SHUTDOWN PARTIAL — EXPOSURE REMAINS** 🚨"
     summary_lines = [
-        "🚨 **PANIC SHUTDOWN COMPLETE** 🚨",
+        header,
         "• **Trading Paused:** `TRUE`",
         "• **Broker Disabled:** `TRUE`",
         f"• **Cancelled GTTs:** {cancelled_gtts}",
-        f"• **Broker Square-offs Sent:** {len(square_off_orders)}",
+        f"• **Confirmed Square-offs:** {len(square_off_orders)}",
     ]
     for s in square_off_orders:
         summary_lines.append(f"   ✓ {s}")
@@ -2905,12 +3084,6 @@ def sync_direct_kite_positions() -> None:
 
     try:
         positions = kite.positions()
-        net_positions = positions.get("net", []) if isinstance(positions, dict) else []
-        if not net_positions:
-            import time as _time
-            _time.sleep(1.0)
-            positions = kite.positions()
-            net_positions = positions.get("net", []) if isinstance(positions, dict) else []
     except Exception as e:
         log.error("Failed to fetch Kite positions for direct sync: %s", e)
         clear_kite_client_cache()
@@ -2934,9 +3107,30 @@ def sync_direct_kite_positions() -> None:
         db_trades = [
             dict(r)
             for r in conn.execute(
-                "SELECT id, symbol, option_type, strike, side, lots, lot_size, setup_type, reason, gtt_order_id, trade_status, broker_status, opened_at FROM live_trades WHERE status='OPEN'"
+                "SELECT id, symbol, expiry, option_type, strike, side, lots, lot_size, setup_type, reason, gtt_order_id, trade_mode, trade_status, broker_status, broker_order_id, opened_at FROM live_trades WHERE status='OPEN'"
             ).fetchall()
         ]
+        has_open_live_books = bool(
+            conn.execute(
+                "SELECT 1 FROM multi_leg_trades WHERE status='OPEN' AND COALESCE(trade_mode,'PAPER')='LIVE' LIMIT 1"
+            ).fetchone()
+        )
+        has_open_real_single = any(
+            not _is_shadow_live_trade(dt) and dt.get("broker_status") == "COMPLETE"
+            for dt in db_trades
+        )
+        snap_ok, snap_reason = is_valid_positions_snapshot(
+            positions,
+            has_open_db_positions=(has_open_real_single or has_open_live_books),
+            kite=kite,
+        )
+        net_positions = positions.get("net", []) if isinstance(positions, dict) and isinstance(positions.get("net"), list) else []
+        if not snap_ok:
+            log.warning(
+                "[reconcile] Invalid/unreliable Kite positions snapshot (%s) — skipping DB auto-close reconciliation",
+                snap_reason,
+            )
+
         open_db_signatures = []
         open_db_specs: dict[str, list[dict]] = {}
         for dt in db_trades:
@@ -3010,20 +3204,13 @@ def sync_direct_kite_positions() -> None:
                 active_kite_exp_specs[f"{base_sym}:{option_type}:{int(strike)}:{side}:{exp_str}"] = abs_qty
             active_kite_symbols[ts] = abs_qty
 
-        # Safety guard: if Kite returned an empty net_positions list, do NOT mass-close
-        # open DB trades/books unless we can confirm actual opposite-side COMPLETE exit orders.
-        allow_reconcile_close = bool(net_positions)
-        if not allow_reconcile_close and (db_trades or conn.execute(
-            "SELECT 1 FROM multi_leg_trades WHERE status='OPEN' AND COALESCE(trade_mode,'PAPER')='LIVE' LIMIT 1"
-        ).fetchone()):
-            log.warning(
-                "[reconcile] kite.positions() returned empty net list after retry — skipping DB auto-close to prevent false reconciliation"
-            )
+        # Safety guard: only allow auto-close reconciliation when positions snapshot is valid.
+        allow_reconcile_close = bool(snap_ok and net_positions)
 
-        # 1. Auto-close stale rows across EVERY setup type if position is flat on Kite
+        # 1. Auto-close stale rows across EVERY setup type if position is flat on Kite (expiry-aware)
         for dt in (db_trades if allow_reconcile_close else []):
             # Only reconcile trades that were actually sent to broker (not shadow trades)
-            if dt.get("trade_status") == "SHADOW" or dt.get("broker_status") == "SHADOW":
+            if _is_shadow_live_trade(dt):
                 continue
             # Finding B10: Skip trades whose broker order has not completed, or opened < 2 minutes ago
             if dt.get("broker_status") != "COMPLETE":
@@ -3039,28 +3226,61 @@ def sync_direct_kite_positions() -> None:
 
             sym = dt["symbol"]
             ot = dt["option_type"]
-            stk = int(dt["strike"] or 0)
+            stk = float(dt.get("strike") or 0.0)
+            stk_int = int(stk)
             sd = dt["side"]
-            spec = f"{sym}:{ot}:{stk}:{sd}"
+            dt_exp = str(dt.get("expiry") or "")[:10]
+            spec = f"{sym}:{ot}:{stk_int}:{sd}"
+            exp_spec = f"{sym}:{ot}:{stk_int}:{sd}:{dt_exp}" if dt_exp else ""
             trade_lots = int(dt.get("lots") or 1)
             trade_lot_size = int(dt.get("lot_size") or 0) or LOT_SIZES.get(sym, 1)
             trade_qty = trade_lots * trade_lot_size
 
-            if spec not in active_kite_specs:
+            dt_ts = ""
+            try:
+                resolved_dt = resolve_instrument(sym, dt_exp, stk, str(ot or "FUT"))
+                if resolved_dt and resolved_dt.get("tradingsymbol"):
+                    dt_ts = resolved_dt["tradingsymbol"]
+            except Exception:
+                dt_ts = ""
+
+            if dt_ts:
+                is_active = dt_ts in active_kite_symbols
+                active_qty = active_kite_symbols.get(dt_ts, 0)
+            elif exp_spec and active_kite_exp_specs:
+                is_active = exp_spec in active_kite_exp_specs
+                active_qty = active_kite_exp_specs.get(exp_spec, 0)
+            elif dt_exp:
+                # Expiry was specified on the trade, yet could not resolve tradingsymbol or match expiry — fallback to spec ONLY if no other expiry active
+                is_active = spec in active_kite_specs
+                active_qty = active_kite_specs.get(spec, 0)
+            else:
+                is_active = spec in active_kite_specs
+                active_qty = active_kite_specs.get(spec, 0)
+
+            if not is_active:
                 log.info(
-                    "Auto-closing reconciled %s trade ID %s (%s) no longer active on Kite",
+                    "Auto-closing reconciled %s trade ID %s (%s %s) no longer active on Kite",
                     dt.get("setup_type"),
                     dt["id"],
-                    spec,
+                    dt_ts or exp_spec or spec,
+                    dt_exp,
                 )
-                # Finding B4: Reconciled closes record true fill price from GTT/order history if available
+                # Finding B4: Reconciled closes record true opposite-side fill price from order history if available
                 exit_prem = None
+                exit_txn_type = "SELL" if str(sd or "").upper() == "BUY" else "BUY"
                 try:
                     orders = kite.orders() or []
                     for o in reversed(orders):
                         if o.get("status") == "COMPLETE":
+                            o_txn = str(o.get("transaction_type") or "").upper()
+                            if o_txn and o_txn != exit_txn_type:
+                                continue
                             o_ts = o.get("tradingsymbol", "")
-                            if (ot in ("CE", "PE") and str(int(stk)) in o_ts and ot in o_ts) or (ot == "FUT" and sym in o_ts):
+                            if (dt_ts and o_ts == dt_ts) or (
+                                not dt_ts
+                                and ((ot in ("CE", "PE") and str(stk_int) in o_ts and ot in o_ts) or (ot == "FUT" and sym in o_ts))
+                            ):
                                 avg_p = float(o.get("average_price") or 0.0)
                                 if avg_p > 0:
                                     exit_prem = avg_p
@@ -3084,20 +3304,20 @@ def sync_direct_kite_positions() -> None:
                     from src.alerts.telegram_dispatcher import send_text
 
                     send_text(
-                        f"🔄 **[RECONCILIATION]** Trade #{dt['id']} ({sym} {ot} {stk} {sd}) closed on Kite. Auto-closed DB record & cancelled GTT."
+                        f"🔄 **[RECONCILIATION]** Trade #{dt['id']} ({sym} {ot} {stk_int} {sd}) closed on Kite. Auto-closed DB record & cancelled GTT."
                     )
                 except Exception:
                     pass
             else:
                 # Position is active on Kite — verify quantity alignment
-                kite_qty = active_kite_specs[spec]
+                kite_qty = active_qty
                 if kite_qty != trade_qty:
                     new_lots = max(1, kite_qty // trade_lot_size)
                     log.info(
                         "Reconciliation: Updating lots for %s trade #%s (%s): DB had %d, Kite has %d. New lots: %d",
                         dt.get("setup_type"),
                         dt["id"],
-                        spec,
+                        dt_ts or exp_spec or spec,
                         trade_qty,
                         kite_qty,
                         new_lots,
@@ -3455,7 +3675,8 @@ def sync_direct_kite_positions() -> None:
                     "status": "OPEN",
                     "reason": "Direct Kite Manual Entry",
                     "digest_id": "manual",
-                    "trade_status": "LIVE" if not shadow_mode else "SHADOW",
+                    "trade_status": "LIVE",
+                    "trade_mode": "LIVE",
                     "setup_type": "DIRECT_KITE",
                     "decision_reason": f"Adopted {ts} from Kite",
                     "signal_key": f"kite_direct_{ts}",

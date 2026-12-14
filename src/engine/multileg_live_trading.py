@@ -86,16 +86,30 @@ def _cancel_pending_order(kite, order_id: str) -> tuple[str, int]:
     return status, _filled_qty(kite, order_id)
 
 
-def _gtt_already_filled(kite, gtt_id: str) -> bool:
-    """True when the leg's SL/target GTT fired and its order filled (position flat)."""
-    try:
-        g = kite.get_gtt(gtt_id) or {}
-        if str(g.get("status", "")).lower() != "triggered":
-            return False
+def _check_gtt_state(kite, gtt_id: str) -> tuple[str, float]:
+    """Inspect a Kite GTT and return (state, fill_price) without failing silently.
+
+    state is one of: 'FILLED', 'ACTIVE', 'INACTIVE'. Raises on API/network errors.
+    """
+    g = kite.get_gtt(gtt_id) or {}
+    st = str(g.get("status") or "").lower()
+    if st == "triggered":
         for o in g.get("orders") or []:
             oid = (((o or {}).get("result") or {}).get("order_result") or {}).get("order_id")
             if oid and confirm_order_fill(kite, oid, shadow_mode=False)[0] == "COMPLETE":
-                return True
+                avg_p, _ = get_order_execution_details(kite, oid)
+                return "FILLED", avg_p
+        return "ACTIVE", 0.0
+    if st in ("active", ""):
+        return "ACTIVE", 0.0
+    return "INACTIVE", 0.0
+
+
+def _gtt_already_filled(kite, gtt_id: str) -> bool:
+    """True when the leg's SL/target GTT fired and its order filled (position flat)."""
+    try:
+        state, _ = _check_gtt_state(kite, gtt_id)
+        return state == "FILLED"
     except Exception as e:
         log.warning("[multileg-live] GTT %s status check failed: %s", gtt_id, e)
     return False
@@ -1121,6 +1135,7 @@ def _close_live_book(
     exit_results = []
     leg_exits = []
     unfilled_leg_ids: list[int] = []
+    keep_exit_pending = False
     # Finding C4: Close existing SELL (short) legs first to flatten short liability before closing BUY (hedge) wings.
     # If any SELL leg fails to close, abort before touching BUY hedge wings so we never create naked short risk.
     from src.engine.exit_evaluator import order_legs_for_exit
@@ -1192,22 +1207,24 @@ def _close_live_book(
             already_flat = False
             flat_reason = "GTT filled"
             gtt_fill_price = 0.0
+            gtt_state = "INACTIVE"
             if kite:
-                if gtt_id and _gtt_already_filled(kite, gtt_id):
-                    already_flat = True
-                    flat_reason = f"GTT {gtt_id} filled"
+                if gtt_id:
                     try:
-                        g_data = kite.get_gtt(gtt_id) or {}
-                        for o in g_data.get("orders") or []:
-                            oid_g = (((o or {}).get("result") or {}).get("order_result") or {}).get("order_id")
-                            if oid_g:
-                                gp, _ = get_order_execution_details(kite, oid_g)
-                                if gp > 0:
-                                    gtt_fill_price = gp
-                                    break
-                    except Exception:
-                        pass
-                elif resolved and _broker_position_is_flat(kite, resolved["tradingsymbol"]):
+                        gtt_state, gtt_fill_price = _check_gtt_state(kite, gtt_id)
+                    except Exception as gtt_err:
+                        log.error(
+                            "[multileg-live] %s: cannot verify GTT %s state for leg %d (%s) — keeping leg OPEN for safety",
+                            symbol, gtt_id, leg_id, gtt_err,
+                        )
+                        exit_results.append({"leg_id": leg_id, "status": "GTT_CHECK_FAILED", "error": str(gtt_err)})
+                        unfilled_leg_ids.append(leg_id)
+                        continue
+                    if gtt_state == "FILLED":
+                        already_flat = True
+                        flat_reason = f"GTT {gtt_id} filled"
+
+                if not already_flat and resolved and _broker_position_is_flat(kite, resolved["tradingsymbol"]):
                     already_flat = True
                     flat_reason = f"Position flat at broker ({resolved['tradingsymbol']})"
 
@@ -1219,6 +1236,9 @@ def _close_live_book(
                         ts_target = resolved["tradingsymbol"]
                         for o in reversed(orders_cache):
                             if o.get("status") == "COMPLETE" and o.get("tradingsymbol") == ts_target:
+                                o_txn = str(o.get("transaction_type") or "").upper()
+                                if o_txn and o_txn != exit_transaction:
+                                    continue
                                 avg_p = float(o.get("average_price") or 0.0)
                                 if avg_p > 0:
                                     gtt_fill_price = avg_p
@@ -1236,13 +1256,17 @@ def _close_live_book(
             leg_fill_verified = False
             if kite and resolved:
                 try:
-                    # Cancel protective GTT BEFORE placing exit order to prevent GTT/exit double-fill race
-                    if gtt_id:
-                        try:
-                            from src.engine.live_trading import cancel_kite_gtt
-                            cancel_kite_gtt(kite, gtt_id, shadow_mode=False)
-                        except Exception as gtt_cancel_err:
-                            log.warning("[multileg-live] %s: pre-exit GTT %s cancel warning: %s", symbol, gtt_id, gtt_cancel_err)
+                    # Cancel active protective GTT BEFORE placing exit order to prevent GTT/exit double-fill race
+                    if gtt_id and gtt_state == "ACTIVE":
+                        from src.engine.live_trading import cancel_kite_gtt
+                        if not cancel_kite_gtt(kite, gtt_id, shadow_mode=False):
+                            log.error(
+                                "[multileg-live] %s: failed to cancel active GTT %s for leg %d — aborting leg exit to prevent double-fill",
+                                symbol, gtt_id, leg_id,
+                            )
+                            exit_results.append({"leg_id": leg_id, "status": "GTT_CANCEL_FAILED"})
+                            unfilled_leg_ids.append(leg_id)
+                            continue
 
                     lot_size = LOT_SIZES.get(symbol, LOT_SIZES.get(base_sym, 1))
                     quantity = lots * lot_size
@@ -1263,19 +1287,38 @@ def _close_live_book(
                         dte=_dte_from_expiry(leg_expiry or book_expiry),
                         marketable=True,
                     )
-                    # C1 FIX: verify the exit order actually filled before closing
-                    # the leg in DB. A REJECTED/PENDING exit order must NOT mark the
-                    # leg closed — the broker position would remain open untracked.
-                    broker_status, broker_message = confirm_order_fill(
-                        kite, order_id, shadow_mode=False
-                    )
-                    if broker_status not in ("COMPLETE", "REJECTED", "CANCELLED"):
-                        # Never leave a working exit order behind: cancel, then re-check.
-                        broker_status, filled = _cancel_pending_order(kite, order_id)
-                        if filled >= quantity:
+                    # Persist exit_order_id immediately so startup recovery checks the exit order
+                    try:
+                        with get_conn() as _eoid_conn:
+                            _eoid_conn.execute(
+                                "UPDATE multi_leg_legs SET exit_order_id=? WHERE id=?",
+                                (str(order_id), leg_id),
+                            )
+                    except Exception:
+                        log.warning("[multileg-live] %s: failed persisting exit_order_id %s for leg %d", symbol, order_id, leg_id)
+
+                    try:
+                        broker_status, broker_message = confirm_order_fill(
+                            kite, order_id, shadow_mode=False
+                        )
+                    except Exception as fill_err:
+                        keep_exit_pending = True
+                        log.error("[multileg-live] %s: confirm_order_fill failed for leg %d order %s: %s — keeping EXIT_PENDING", symbol, leg_id, order_id, fill_err)
+                        exit_results.append({"leg_id": leg_id, "status": "FILL_UNCERTAIN", "order_id": order_id, "error": str(fill_err)})
+                        unfilled_leg_ids.append(leg_id)
+                        continue
+
+                    if broker_status != "COMPLETE":
+                        if broker_status not in ("REJECTED", "CANCELLED"):
+                            # Never leave a working exit order behind: cancel, then re-check.
+                            broker_status, filled = _cancel_pending_order(kite, order_id)
+                        else:
+                            filled = _filled_qty(kite, order_id)
+
+                        if broker_status == "COMPLETE" or filled >= quantity:
                             broker_status = "COMPLETE"
-                            broker_message = "Order filled prior to cancel"
-                        elif broker_status != "COMPLETE" and filled > 0:
+                            broker_message = "Order filled"
+                        elif filled > 0:
                             remaining_lots = max(lots - filled // max(lot_size, 1), 0)
                             if remaining_lots <= 0:
                                 broker_status = "COMPLETE"
@@ -1284,14 +1327,28 @@ def _close_live_book(
                                 leg["lots"] = remaining_lots  # Finding C5: update in-memory leg dict
                                 try:
                                     with get_conn() as _c:
-                                        _c.execute("UPDATE multi_leg_legs SET lots=? WHERE id=?", (remaining_lots, leg_id))
+                                        if broker_status in ("REJECTED", "CANCELLED"):
+                                            _c.execute("UPDATE multi_leg_legs SET lots=?, exit_order_id=NULL WHERE id=?", (remaining_lots, leg_id))
+                                        else:
+                                            _c.execute("UPDATE multi_leg_legs SET lots=? WHERE id=?", (remaining_lots, leg_id))
                                 except Exception:
                                     log.exception("[multileg-live] %s: could not record partial exit for leg %d", symbol, leg_id)
+                                if broker_status not in ("REJECTED", "CANCELLED"):
+                                    keep_exit_pending = True
                                 _alert(
                                     f"partial-exit:{leg_id}",
                                     f"⚠️ **[MULTILEG LIVE]** `{symbol}` leg {leg_id} exit partially filled "
-                                    f"({filled}/{quantity}); {remaining_lots} lot(s) remain — will retry.",
+                                    f"({filled}/{quantity}); {remaining_lots} lot(s) remain ({broker_status}).",
                                 )
+                        elif broker_status in ("REJECTED", "CANCELLED"):
+                            try:
+                                with get_conn() as _c:
+                                    _c.execute("UPDATE multi_leg_legs SET exit_order_id=NULL WHERE id=?", (leg_id,))
+                            except Exception:
+                                pass
+                        else:
+                            keep_exit_pending = True
+
                     if broker_status == "COMPLETE":
                         leg_fill_verified = True
                         log.info(
@@ -1361,7 +1418,13 @@ def _close_live_book(
                     if kite and order_id and not str(order_id).startswith("sh-"):
                         avg_price, _ = get_order_execution_details(kite, order_id)
                     leg_exit_premium = avg_price if avg_price > 0 else (leg.get("current_premium") or leg.get("entry_premium"))
-                    close_leg(leg_id, closed_at, leg_exit_premium, reason)
+                    close_leg(
+                        leg_id,
+                        closed_at,
+                        leg_exit_premium,
+                        reason,
+                        exit_order_id=str(order_id) if order_id else None,
+                    )
                     leg_exits.append({"id": leg_id, "exit_premium": leg_exit_premium})
                 except Exception as e:
                     log.error(
@@ -1374,18 +1437,23 @@ def _close_live_book(
 
     # ── Close the book record ──────────────────────────────────────────
     if unfilled_leg_ids and not db_only_close:
-        _revert_exit_claim()
-        # C1 FIX: some legs could not be verified as squared off. Keep the book
-        # OPEN so monitoring retries the remaining legs next cycle; only the
-        # verified legs are closed in DB.
-        log.error(
-            "[multileg-live] %s: CRITICAL — book %s NOT closed: %d/%d leg(s) unverified at broker %s. Will retry next cycle.",
-            symbol,
-            book_id,
-            len(unfilled_leg_ids),
-            len(legs),
-            unfilled_leg_ids,
-        )
+        if not keep_exit_pending:
+            _revert_exit_claim()
+            log.error(
+                "[multileg-live] %s: CRITICAL — book %s NOT closed: %d/%d leg(s) unverified at broker %s. Will retry next cycle.",
+                symbol,
+                book_id,
+                len(unfilled_leg_ids),
+                len(legs),
+                unfilled_leg_ids,
+            )
+        else:
+            log.error(
+                "[multileg-live] %s: CRITICAL — book %s kept in EXIT_PENDING due to uncertain/working exit order(s) on legs %s.",
+                symbol,
+                book_id,
+                unfilled_leg_ids,
+            )
         try:
             from src.alerts.telegram_dispatcher import send_text
 
@@ -2227,10 +2295,10 @@ def _attempt_new_live_entry(
                 or ((bm.get("final") or {}).get("total"))
                 or 0.0
             )
-            if net_avail > 0 and req_margin > net_avail:
-                shortfall = req_margin - net_avail
+            if net_avail <= 0 or req_margin <= 0 or req_margin > net_avail:
+                shortfall = max(0.0, req_margin - net_avail)
                 log.warning(
-                    "[multileg-live] %s: pre-flight Kite margin insufficient — required ₹%.2f > available ₹%.2f (shortfall ₹%.2f); aborting before Leg 1",
+                    "[multileg-live] %s: pre-flight Kite margin failed/insufficient — required ₹%.2f, available ₹%.2f (shortfall ₹%.2f); aborting before Leg 1",
                     symbol,
                     req_margin,
                     net_avail,
@@ -2239,14 +2307,18 @@ def _attempt_new_live_entry(
                 _alert(
                     f"margin-blocked:{symbol}",
                     f"⚠️ **[MULTILEG LIVE]** `{symbol}` {strategy_type} blocked before Leg 1: "
-                    f"Kite margin shortfall ₹{shortfall:,.0f} (required ₹{req_margin:,.0f}, available ₹{net_avail:,.0f}).",
+                    f"Kite margin check failed/insufficient (required ₹{req_margin:,.0f}, available ₹{net_avail:,.0f}).",
                 )
                 return {
                     "action": "BLOCKED_MARGIN",
-                    "reason": f"Insufficient Kite margin for basket (required ₹{req_margin:,.0f}, available ₹{net_avail:,.0f})",
+                    "reason": f"Insufficient/invalid Kite margin for basket (required ₹{req_margin:,.0f}, available ₹{net_avail:,.0f})",
                 }
         except Exception as m_err:
-            log.debug("[multileg-live] %s: pre-flight Kite basket margin check skipped: %s", symbol, m_err)
+            log.error("[multileg-live] %s: pre-flight Kite basket margin check failed (fail-closed): %s", symbol, m_err)
+            return {
+                "action": "BLOCKED_MARGIN",
+                "reason": f"Pre-flight Kite basket margin check failed (fail-closed): {m_err}",
+            }
 
     for i, leg in enumerate(sorted_legs):
         strike = float(leg.get("strike") or 0.0)

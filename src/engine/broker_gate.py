@@ -64,6 +64,7 @@ def authorize_broker_execution(
         )
 
     # ── 2. Database Broker Kill Switch ─────────────────────────────────────
+    is_protective_op = operation in ("EXIT", "GTT_PROTECTION", "PROTECTIVE_GTT", "RECONCILE")
     try:
         from src.models.schema import get_conn
         with get_conn(read_only=True) as conn:
@@ -81,12 +82,20 @@ def authorize_broker_execution(
                 )
     except Exception as e:
         log.warning("[broker-gate] Could not check broker_configs kill_switch: %s", e)
+        if not is_protective_op:
+            return ExecutionAuthorization(
+                is_authorized=False,
+                is_shadow=False,
+                symbol=symbol,
+                operation=operation,
+                reason=f"Broker kill switch check failed (fail-closed): {e}",
+                config_snapshot=config,
+            )
 
     # ── 3. Global Trading Pause Gate ───────────────────────────────────────
     # When trading is paused, new entries are blocked (both real and shadow).
     # Protective exits, protective GTT placements, and read-only startup reconciliation
     # bypass this gate to avoid trapping open risk on the broker.
-    is_protective_op = operation in ("EXIT", "GTT_PROTECTION", "PROTECTIVE_GTT", "RECONCILE")
     if not is_protective_op and config.get("trading_paused", True):
         return ExecutionAuthorization(
             is_authorized=False,
@@ -205,14 +214,11 @@ def authorize_broker_execution(
                 ).fetchone()
                 multileg_realized = float(r2["total"]) if r2 else 0.0
 
-                try:
-                    r3 = conn.execute(
-                        "SELECT COALESCE(SUM(pnl), 0) AS total FROM stockfut_trades WHERE exit_time >= ? AND mode = 'LIVE'",
-                        (today_start_utc,)
-                    ).fetchone()
-                    stockfut_realized = float(r3["total"]) if r3 else 0.0
-                except Exception:
-                    stockfut_realized = 0.0
+                r3 = conn.execute(
+                    "SELECT COALESCE(SUM(pnl), 0) AS total FROM stockfut_trades WHERE exit_time >= ? AND mode = 'LIVE'",
+                    (today_start_utc,)
+                ).fetchone()
+                stockfut_realized = float(r3["total"]) if r3 else 0.0
 
                 total_realized_loss = single_realized + multileg_realized + stockfut_realized
 

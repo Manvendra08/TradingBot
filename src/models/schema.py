@@ -231,11 +231,13 @@ CREATE TABLE IF NOT EXISTS live_trades (
     pyramid_level       INTEGER DEFAULT 1,
     max_favorable_r     REAL DEFAULT 0,
     broker_order_id     TEXT,
+    exit_order_id       TEXT,
     gtt_order_id        TEXT,
     broker_status       TEXT,               -- OPEN, REJECTED, COMPLETE, CANCELLED
     broker_message      TEXT,
     exit_mode           TEXT,               -- GTT | POLL
     trade_status        TEXT DEFAULT 'TRIGGERED_CORE',
+    trade_mode          TEXT DEFAULT 'LIVE', -- LIVE | SHADOW
     setup_type          TEXT,
     decision_reason     TEXT,
     confidence_score    INTEGER,
@@ -433,6 +435,7 @@ CREATE TABLE IF NOT EXISTS multi_leg_legs (
     closed_at TEXT,
     exit_reason TEXT,
     broker_order_id TEXT,
+    exit_order_id TEXT,
     current_premium REAL,
     gtt_order_id TEXT,
     book_id TEXT,
@@ -892,6 +895,11 @@ _MIGRATIONS = [
     ("M161_idx_stockfut_watchlist_unique", "CREATE UNIQUE INDEX IF NOT EXISTS uq_stockfut_watchlist_date_symbol ON stockfut_watchlist (scan_date, symbol)"),
     ("M162_add_atr_to_stockfut_watchlist", "ALTER TABLE stockfut_watchlist ADD COLUMN atr REAL"),
     ("M163_add_regime_to_stockfut_watchlist", "ALTER TABLE stockfut_watchlist ADD COLUMN regime TEXT DEFAULT 'NEUTRAL'"),
+    # M164-M167: PR1 exit_order_id persistence + persisted trade_mode origin for live_trades
+    ("M164_add_exit_order_id_to_live_trades", "ALTER TABLE live_trades ADD COLUMN exit_order_id TEXT"),
+    ("M165_add_exit_order_id_to_mll", "ALTER TABLE multi_leg_legs ADD COLUMN exit_order_id TEXT"),
+    ("M166_add_trade_mode_to_live_trades", "ALTER TABLE live_trades ADD COLUMN trade_mode TEXT DEFAULT 'LIVE'"),
+    ("M167_backfill_live_trades_trade_mode", "UPDATE live_trades SET trade_mode = CASE WHEN UPPER(COALESCE(trade_status,''))='SHADOW' OR UPPER(COALESCE(broker_status,''))='SHADOW' OR COALESCE(broker_order_id,'') LIKE 'sh-%' THEN 'SHADOW' ELSE 'LIVE' END"),
 ]
 
 
@@ -2080,10 +2088,10 @@ def insert_live_trade(trade: dict, conn: sqlite3.Connection | None = None) -> in
             (opened_at, symbol, expiry, verdict_label, side, option_type, strike, entry_underlying,
              entry_premium, sl_underlying, sl_premium, target_underlying, target_premium,
              lots, lot_size, status, reason, digest_id,
-             trade_status, setup_type, decision_reason,
+             trade_status, trade_mode, setup_type, decision_reason,
              confidence_score, entry_quality_score, trend_alignment_score, regime_score,
              signal_key, pyramid_level, max_favorable_r,
-             broker_order_id, gtt_order_id, broker_status, broker_message, exit_mode,
+             broker_order_id, exit_order_id, gtt_order_id, broker_status, broker_message, exit_mode,
              price_change_pct, pcr, ce_oi_change, pe_oi_change, underlying,
              support, resistance, max_pain, days_to_expiry, chart_conflict,
               rsi_1h, rsi_3h, regime, entry_dev_pct, leg_group_id, tranche_index, snapshot_id, ai_model_name, initial_sl_underlying, config_version)
@@ -2091,18 +2099,28 @@ def insert_live_trade(trade: dict, conn: sqlite3.Connection | None = None) -> in
             (:opened_at, :symbol, :expiry, :verdict_label, :side, :option_type, :strike, :entry_underlying,
              :entry_premium, :sl_underlying, :sl_premium, :target_underlying, :target_premium,
              :lots, :lot_size, :status, :reason, :digest_id,
-             :trade_status, :setup_type, :decision_reason,
+             :trade_status, :trade_mode, :setup_type, :decision_reason,
              :confidence_score, :entry_quality_score, :trend_alignment_score, :regime_score,
              :signal_key, :pyramid_level, :max_favorable_r,
-             :broker_order_id, :gtt_order_id, :broker_status, :broker_message, :exit_mode,
+             :broker_order_id, :exit_order_id, :gtt_order_id, :broker_status, :broker_message, :exit_mode,
              :price_change_pct, :pcr, :ce_oi_change, :pe_oi_change, :underlying,
              :support, :resistance, :max_pain, :days_to_expiry, :chart_conflict,
              :rsi_1h, :rsi_3h, :regime, :entry_dev_pct, :leg_group_id, :tranche_index, :snapshot_id, :ai_model_name, :initial_sl_underlying, :config_version)
         RETURNING id
     """
+    _inferred_mode = (
+        "SHADOW"
+        if (
+            str(trade.get("trade_status") or "").upper() == "SHADOW"
+            or str(trade.get("broker_status") or "").upper() == "SHADOW"
+            or str(trade.get("broker_order_id") or "").startswith("sh-")
+        )
+        else "LIVE"
+    )
     row_data = {
         "side": trade.get("side", "BUY"),
         "trade_status": trade.get("trade_status", "TRIGGERED_CORE"),
+        "trade_mode": str(trade.get("trade_mode") or _inferred_mode).upper(),
         "setup_type": trade.get("setup_type"),
         "decision_reason": trade.get("decision_reason"),
         "confidence_score": trade.get("confidence_score"),
@@ -2113,6 +2131,7 @@ def insert_live_trade(trade: dict, conn: sqlite3.Connection | None = None) -> in
         "pyramid_level": trade.get("pyramid_level", 1),
         "max_favorable_r": trade.get("max_favorable_r", 0.0),
         "broker_order_id": trade.get("broker_order_id"),
+        "exit_order_id": trade.get("exit_order_id"),
         "gtt_order_id": trade.get("gtt_order_id"),
         "broker_status": trade.get("broker_status", "OPEN"),
         "broker_message": trade.get("broker_message"),
@@ -2195,6 +2214,7 @@ def update_live_trade_entry(
     trade_id: int,
     *,
     broker_order_id: str | None = None,
+    exit_order_id: str | None = None,
     gtt_order_id: str | None = None,
     broker_status: str | None = None,
     broker_message: str | None = None,
@@ -2221,6 +2241,7 @@ def update_live_trade_entry(
 
     for column, value in (
         ("broker_order_id", _clean_val(broker_order_id)),
+        ("exit_order_id", _clean_val(exit_order_id)),
         ("gtt_order_id", _clean_val(gtt_order_id)),
         ("broker_status", _clean_val(broker_status)),
         ("broker_message", _clean_val(broker_message)),
@@ -2418,64 +2439,168 @@ def recover_stale_exit_pending(max_age_minutes: int = 10) -> int:
     the true fill price instead of being resurrected into a double-exit risk.
     """
     from datetime import datetime, timedelta, timezone
+    from config.settings import LOT_SIZES
 
     cutoff = (datetime.now(timezone.utc) - timedelta(minutes=max_age_minutes)).isoformat()
     recovered: list[int] = []
-    with get_conn() as conn:
+    with get_conn(read_only=True) as conn:
         rows = conn.execute(
             """
-            SELECT id, symbol, broker_order_id, broker_status, lots, side, strike, option_type, expiry, exit_premium, entry_underlying, entry_premium
+            SELECT id, symbol, trade_mode, trade_status, broker_order_id, exit_order_id,
+                   broker_status, lots, lot_size, side, strike, option_type, expiry,
+                   exit_premium, entry_underlying, entry_premium, exit_claimed_at
             FROM live_trades
             WHERE status='EXIT_PENDING'
               AND (exit_claimed_at IS NULL OR exit_claimed_at < ?)
             """,
             (cutoff,),
         ).fetchall()
-        for row in rows:
+    for raw_row in rows:
+            row = dict(raw_row)
             trade_id = int(row["id"])
-            broker_order_id = row["broker_order_id"]
-            broker_status = str(row["broker_status"] or "").upper()
-            order_filled = False
-            fill_price = None
-
-            # If broker order was placed (not shadow mode), verify actual broker state
-            if broker_order_id and broker_status not in ("SHADOW", "SIMULATED"):
-                try:
-                    from src.services.zerodha_auth import get_kite_client
-                    kite = get_kite_client()
-                    if kite:
-                        history = kite.order_history(broker_order_id)
-                        if history and isinstance(history, list):
-                            last_state = history[-1]
-                            if last_state.get("status") == "COMPLETE":
-                                order_filled = True
-                                fill_price = float(last_state.get("average_price") or 0.0)
-                except Exception as ex:
-                    log.debug("recover_stale_exit_pending: failed to verify broker order %s: %s", broker_order_id, ex)
-
-            if order_filled:
-                # Order confirmed filled at broker! Close trade record to reflect true broker position
-                from src.models.schema import close_live_trade
-                close_prem = fill_price or float(row.get("exit_premium") or row.get("entry_premium") or 0.0)
-                close_live_trade(
-                    trade_id=trade_id,
-                    closed_at=datetime.now(timezone.utc).isoformat(),
-                    exit_underlying=float(row.get("entry_underlying") or 0.0),
-                    exit_premium=close_prem,
-                    status="CLOSED_RECOVERED_FILL",
-                    reason="Exit order confirmed filled at broker during EXIT_PENDING recovery",
-                )
-                log.info(
-                    "recover_stale_exit_pending: trade #%d exit order %s confirmed COMPLETE at broker — marked closed",
-                    trade_id,
-                    broker_order_id,
-                )
-                continue
-
-            cur = conn.execute(
-                "UPDATE live_trades SET status='OPEN', exit_claimed_at=NULL WHERE id=? AND status='EXIT_PENDING'",
-                (trade_id,),
+            broker_order_id = str(row.get("broker_order_id") or "")
+            exit_order_id = str(row.get("exit_order_id") or "").strip()
+            broker_status = str(row.get("broker_status") or "").upper()
+            trade_mode = str(row.get("trade_mode") or "").upper()
+            trade_status = str(row.get("trade_status") or "").upper()
+            is_shadow = (
+                trade_mode == "SHADOW"
+                or trade_status == "SHADOW"
+                or broker_status == "SHADOW"
+                or broker_order_id.startswith("sh-")
             )
+
+            # For real broker trades, never reopen EXIT_PENDING without verifying exit order / position state
+            if not is_shadow:
+                try:
+                    from src.engine.live_trading import get_kite_client, is_valid_positions_snapshot
+                    kite = get_kite_client()
+                except Exception as ex:
+                    log.warning("recover_stale_exit_pending: cannot load Kite client for trade #%d: %s", trade_id, ex)
+                    continue
+
+                if not kite:
+                    log.warning(
+                        "recover_stale_exit_pending: Kite client unavailable for real EXIT_PENDING trade #%d — keeping EXIT_PENDING to prevent duplicate exit",
+                        trade_id,
+                    )
+                    continue
+
+                if exit_order_id and not exit_order_id.startswith("sh-"):
+                    try:
+                        history = kite.order_history(exit_order_id)
+                    except Exception as ex:
+                        log.warning(
+                            "recover_stale_exit_pending: failed to verify exit_order_id %s for trade #%d: %s — keeping EXIT_PENDING",
+                            exit_order_id, trade_id, ex,
+                        )
+                        continue
+
+                    if not history or not isinstance(history, list):
+                        continue
+
+                    last_state = history[-1] or {}
+                    o_status = str(last_state.get("status") or "").upper()
+                    filled_qty = int(last_state.get("filled_quantity") or 0)
+                    fill_price = float(last_state.get("average_price") or 0.0)
+
+                    if o_status == "COMPLETE":
+                        close_prem = fill_price or float(row.get("exit_premium") or row.get("entry_premium") or 0.0)
+                        close_live_trade(
+                            trade_id=trade_id,
+                            closed_at=datetime.now(timezone.utc).isoformat(),
+                            exit_underlying=float(row.get("entry_underlying") or 0.0),
+                            exit_premium=close_prem,
+                            status="CLOSED_RECOVERED_FILL",
+                            reason="Exit order confirmed filled at broker during EXIT_PENDING recovery",
+                        )
+                        log.info(
+                            "recover_stale_exit_pending: trade #%d exit order %s confirmed COMPLETE at broker — marked closed",
+                            trade_id, exit_order_id,
+                        )
+                        continue
+
+                    if o_status in ("REJECTED", "CANCELLED"):
+                        base_sym = str(row.get("symbol") or "").upper().split()[0]
+                        lot_sz = int(row.get("lot_size") or 0) or LOT_SIZES.get(base_sym, 1)
+                        cur_lots = int(row.get("lots") or 1)
+                        filled_lots = filled_qty // max(lot_sz, 1) if filled_qty > 0 else 0
+                        rem_lots = max(0, cur_lots - filled_lots)
+                        if filled_lots > 0 and rem_lots == 0:
+                            close_prem = fill_price or float(row.get("exit_premium") or row.get("entry_premium") or 0.0)
+                            close_live_trade(
+                                trade_id=trade_id,
+                                closed_at=datetime.now(timezone.utc).isoformat(),
+                                exit_underlying=float(row.get("entry_underlying") or 0.0),
+                                exit_premium=close_prem,
+                                status="CLOSED_RECOVERED_FILL",
+                                reason=f"Exit order {o_status} after full {filled_qty} qty fill",
+                            )
+                            continue
+                        if filled_lots > 0:
+                            with get_conn() as wconn:
+                                cur = wconn.execute(
+                                    "UPDATE live_trades SET lots=?, status='OPEN', exit_claimed_at=NULL, exit_order_id=NULL WHERE id=? AND status='EXIT_PENDING'",
+                                    (rem_lots, trade_id),
+                                )
+                            if cur.rowcount == 1:
+                                recovered.append(trade_id)
+                            continue
+                        # Zero filled & terminal REJECTED/CANCELLED — safe to revert to OPEN
+                    else:
+                        # Still working/open at broker — do NOT reopen
+                        log.info(
+                            "recover_stale_exit_pending: trade #%d exit order %s still %s at broker — keeping EXIT_PENDING",
+                            trade_id, exit_order_id, o_status,
+                        )
+                        continue
+                else:
+                    # Crashed before exit_order_id was saved — verify position via broker snapshot before reopening
+                    try:
+                        from src.engine.symbol_resolver import resolve_instrument
+                        pos_raw = kite.positions()
+                        valid_snap, snap_reason = is_valid_positions_snapshot(
+                            pos_raw, has_open_db_positions=True, kite=kite, sleep_s=0.0
+                        )
+                        if not valid_snap:
+                            log.warning(
+                                "recover_stale_exit_pending: invalid positions snapshot (%s) for trade #%d with no exit_order_id — keeping EXIT_PENDING",
+                                snap_reason, trade_id,
+                            )
+                            continue
+                        resolved = resolve_instrument(
+                            str(row.get("symbol") or ""),
+                            str(row.get("expiry") or ""),
+                            float(row.get("strike") or 0.0),
+                            str(row.get("option_type") or "FUT"),
+                        )
+                        ts = (resolved or {}).get("tradingsymbol")
+                        net_list = pos_raw.get("net", [])
+                        if ts:
+                            matched = next((p for p in net_list if p.get("tradingsymbol") == ts), None)
+                            if matched and int(matched.get("quantity") or 0) == 0:
+                                close_prem = float(row.get("exit_premium") or row.get("entry_premium") or 0.0)
+                                close_live_trade(
+                                    trade_id=trade_id,
+                                    closed_at=datetime.now(timezone.utc).isoformat(),
+                                    exit_underlying=float(row.get("entry_underlying") or 0.0),
+                                    exit_premium=close_prem,
+                                    status="CLOSED_RECOVERED_FILL",
+                                    reason="Position confirmed flat at broker during EXIT_PENDING recovery",
+                                )
+                                continue
+                    except Exception as ex:
+                        log.warning(
+                            "recover_stale_exit_pending: broker verification failed for trade #%d: %s — keeping EXIT_PENDING",
+                            trade_id, ex,
+                        )
+                        continue
+
+            with get_conn() as wconn:
+                cur = wconn.execute(
+                    "UPDATE live_trades SET status='OPEN', exit_claimed_at=NULL, exit_order_id=NULL WHERE id=? AND status='EXIT_PENDING'",
+                    (trade_id,),
+                )
             if cur.rowcount == 1:
                 recovered.append(trade_id)
 
@@ -3090,11 +3215,25 @@ def close_book(
             log.warning("close_book: failed to dispatch exit alert for %s: %s", book_id, _te)
 
 
-def close_leg(leg_id: int, closed_at: str, exit_premium: float, exit_reason: str) -> None:
+def close_leg(
+    leg_id: int,
+    closed_at: str,
+    exit_premium: float,
+    exit_reason: str,
+    exit_order_id: str | None = None,
+) -> None:
     """Close a single leg in a multi-leg book."""
-    sql = "UPDATE multi_leg_legs SET status='CLOSED', closed_at=?, exit_premium=?, exit_reason=? WHERE id=?"
     with get_conn() as conn:
-        conn.execute(sql, (closed_at, exit_premium, exit_reason, leg_id))
+        if exit_order_id is not None:
+            conn.execute(
+                "UPDATE multi_leg_legs SET status='CLOSED', closed_at=?, exit_premium=?, exit_reason=?, exit_order_id=? WHERE id=?",
+                (closed_at, exit_premium, exit_reason, exit_order_id, leg_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE multi_leg_legs SET status='CLOSED', closed_at=?, exit_premium=?, exit_reason=? WHERE id=?",
+                (closed_at, exit_premium, exit_reason, leg_id),
+            )
 
 
 def update_multi_leg_trade_pnl(book_id: str, total_pnl: float) -> None:
