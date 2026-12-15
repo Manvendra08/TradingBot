@@ -217,3 +217,18 @@ def nearest_zone(
     else:
         # Closest above price has minimum z.low
         return min(candidates, key=lambda z: z.low)
+
+
+def prior_thesis_level(daily: List[Dict[str, Any]], side: str, atr: float) -> Optional[float]:
+    """Pick a cash-market level using only bars preceding the candle under evaluation."""
+    if len(daily) < 2:
+        return None
+    prior = daily[:-1]
+    is_long = side.upper() in ("BUY", "LONG")
+    zone = nearest_zone(
+        build_zones(prior, atr), price=float(prior[-1]["close"]),
+        side="SUPPORT" if is_long else "RESISTANCE",
+    )
+    if zone is None:
+        return None
+    return zone.low if is_long else zone.high

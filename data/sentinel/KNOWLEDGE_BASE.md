@@ -741,6 +741,9 @@ Pre-open session uses a call auction mechanism to discover a single equilibrium 
      - Every 15 min: Periodic reconciliation + portfolio risk monitor.
   4. **Portfolio Risk Limits (`portfolio_risk.py`)**: Maximum 5 concurrent open positions, sector concentration limits, margin utilization thresholds, and GTT stop loss management.
   5. **Cockpit & Alerts**: Real-time management via `/futures` (`futures.html`) and structured Telegram digests (`futures_digest.py`).
+- `RECOVERY_PENDING` in `stockfut_order_intents` identifies unresolved broker orders. Reconciliation looks up the saved order ID or broker tag and applies confirmed fills before evaluating positions. A missing contract in the position snapshot does not establish closure.
+- `ENTRY_HYGIENE_UNAVAILABLE`, `MISSING_OPEN_POSITION_MARK`, and `STALE_OR_UNKNOWN_QUOTE_TIME` identify missing live entry inputs. MWPL can use the last published NSE session report. A daily report does not contain intraday utilization.
+- The 15-minute stop monitor evaluates the current quote. Session highs and lows can precede the entry.
 
 ### F161: Timeframe Separation & Dual 3H Entry Paths (P1-HIGH)
 - **Status:** RESOLVED & VERIFIED in `decision_pipeline.py` and `AGENTS.md`.

@@ -352,8 +352,10 @@ def _check_hygiene_and_regime(
             sess = count_trading_sessions(asof, parse_date(row.expiry))
             if sess < min_sessions_near:
                 return f"NEAR_EXPIRY ({sess} < {min_sessions_near})"
-        except Exception:
-            pass
+        except (ValueError, TypeError):
+            return "INVALID_EXPIRY"
+    elif asof is not None:
+        return "INVALID_EXPIRY"
     if current_regime:
         side_upper = row.side.upper()
         reg = current_regime.upper()
@@ -363,16 +365,28 @@ def _check_hygiene_and_regime(
     return None
 
 
+def estimated_trade_cost(row: WatchRow, entry: float, exit_price: float) -> float:
+    from src.engine.accounting import calculate_transaction_costs
+
+    return float(calculate_transaction_costs(
+        option_type="FUT", side=row.side, entry_underlying=entry, exit_underlying=exit_price,
+        entry_premium=0.0, exit_premium=0.0, lot_size=row.lot_size, lots=row.lots, symbol=row.symbol,
+    ))
+
+
 def _check_live_rr(row: WatchRow, ltp: float, min_r_multiple: float) -> Optional[str]:
-    """Validate live reward-to-risk against original SL and T1."""
+    """Validate reward-to-risk net of estimated round-trip charges."""
     if min_r_multiple <= 0:
         return None
     is_long = row.side.upper() in ("LONG", "BUY")
     sl_dist = (ltp - row.sl) if is_long else (row.sl - ltp)
     if sl_dist <= 0:
         return f"SL_BREACHED_AT_OPEN ({ltp:.2f})"
-    reward = (row.t1 - ltp) if is_long else (ltp - row.t1)
-    live_r = reward / sl_dist
+    quantity = row.lot_size * row.lots
+    reward = ((row.t1 - ltp) if is_long else (ltp - row.t1)) * quantity
+    reward -= estimated_trade_cost(row, ltp, row.t1)
+    risk = sl_dist * quantity + estimated_trade_cost(row, ltp, row.sl)
+    live_r = reward / risk
     if reward <= 0 or live_r < min_r_multiple:
         return f"REWARD_RISK_INSUFFICIENT ({live_r:.2f}R < {min_r_multiple:.2f}R)"
     return None
@@ -414,6 +428,8 @@ def open_check(
 
     if ltp <= 0:
         return False, "INVALID_LTP"
+    if require_depth and min(int(quote.get("bid_qty") or 0), int(quote.get("ask_qty") or 0)) < row.lot_size * row.lots:
+        return False, "MISSING_OR_INVALID_DEPTH"
 
     hygiene_err = _check_hygiene_and_regime(
         row,
@@ -441,7 +457,10 @@ def open_check(
         return False, f"PRICE_DRIFT_EXCEEDED ({drift:.2f} > {max_drift_atr * atr:.2f})"
 
     # 3. Live Reward-to-Risk check
-    rr_err = _check_live_rr(row, ltp=ltp, min_r_multiple=min_r_multiple)
+    rr_err = _check_live_rr(
+        row, ltp=(ask if row.side.upper() in ("LONG", "BUY") else bid) or ltp,
+        min_r_multiple=min_r_multiple,
+    )
     if rr_err:
         return False, rr_err
 
@@ -490,6 +509,8 @@ def midday_recheck(
     ltp = float(quote.get("price") or 0.0)
     if ltp <= 0:
         return False, "INVALID_LTP"
+    if require_depth and min(int(quote.get("bid_qty") or 0), int(quote.get("ask_qty") or 0)) < row.lot_size * row.lots:
+        return False, "MISSING_OR_INVALID_DEPTH"
 
     hygiene_err = _check_hygiene_and_regime(
         row,
@@ -526,10 +547,10 @@ def midday_recheck(
         return False, f"TOO_CLOSE_TO_SL ({sl_dist:.2f} < {min_sl_atr * atr:.2f})"
 
     # 3. Live Reward-to-Risk check against original SL and T1
-    reward = (row.t1 - ltp) if is_long else (ltp - row.t1)
-    live_r = reward / sl_dist
-    if reward <= 0 or live_r < min_r_multiple:
-        return False, f"REWARD_RISK_INSUFFICIENT ({live_r:.2f}R < {min_r_multiple:.2f}R)"
+    executable = float(quote.get("ask" if is_long else "bid") or ltp)
+    rr_err = _check_live_rr(row, ltp=executable, min_r_multiple=min_r_multiple)
+    if rr_err:
+        return False, rr_err
 
     # 4. Spread check
     raw_bid = quote.get("bid")

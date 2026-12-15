@@ -36,6 +36,7 @@ from src.alerts.futures_digest import (
     send_trade_event_alert,
 )
 from src.models.schema import (
+    get_pending_stockfut_orders,
     get_latest_stockfut_decision,
     get_latest_stockfut_watchlist,
     get_open_stockfut_trades,
@@ -46,7 +47,7 @@ from src.models.schema import (
 from src.stockfut.executor import LiveExecutor, PaperExecutor
 from src.stockfut.exits import evaluate_future_exit, resolve_trade_atr
 from src.stockfut.features import compute_atr, compute_features, market_regime, merge_combined_oi
-from src.stockfut.levels import build_zones, nearest_zone
+from src.stockfut.levels import build_zones, prior_thesis_level
 from src.stockfut.portfolio_risk import check_entry
 from src.stockfut.reconcile import (
     base_symbol_from_fut,
@@ -55,6 +56,7 @@ from src.stockfut.reconcile import (
     reconcile_startup,
 )
 from src.stockfut.setups import (
+    estimated_trade_cost,
     bias_label,
     build_watchlist,
     is_daily_reversal,
@@ -145,15 +147,15 @@ def _load_execution_contexts(client: Any, live_on: bool, rt_cfg: Dict[str, Any])
     """Load separated PAPER and LIVE/Broker risk & dedupe contexts."""
     all_open = get_open_stockfut_trades()
     paper_open = [t for t in all_open if str(t.get("mode", "")).upper() == "PAPER"]
-    live_open = [t for t in all_open if str(t.get("mode", "")).upper() in ("LIVE", "SHADOW")]
+    is_shadow = bool(rt_cfg.get("live_shadow_mode", True))
+    live_mode = "SHADOW" if is_shadow else "LIVE"
+    live_open = [t for t in all_open if str(t.get("mode", "")).upper() == live_mode]
     open_paper_symbols: Set[str] = {str(t["symbol"]).upper() for t in paper_open}
     open_live_symbols: Set[str] = {str(t["symbol"]).upper() for t in live_open}
     live_risk_positions: List[Dict[str, Any]] = list(live_open)
 
     broker_sync_ok = True
     free_margin_pct: Optional[float] = None
-    is_shadow = bool(rt_cfg.get("live_shadow_mode", False))
-
     if live_on and not is_shadow:
         kite = getattr(client, "kite", None) if client else None
         if not kite or not hasattr(kite, "positions"):
@@ -161,9 +163,20 @@ def _load_execution_contexts(client: Any, live_on: bool, rt_cfg: Dict[str, Any])
             log.warning("[STOCKFUT] Kite client unavailable for broker position sync; blocking live entries (fail-closed)")
         else:
             try:
-                net_positions = (kite.positions() or {}).get("net", [])
+                from src.engine.live_trading import is_valid_positions_snapshot
+
+                snapshot = kite.positions()
+                valid, reason = is_valid_positions_snapshot(snapshot, has_open_db_positions=bool(live_open))
+                if not valid:
+                    raise ValueError(reason)
+                net_positions = snapshot["net"]
                 broker_fut_map = extract_nfo_stockfut_positions(net_positions)
                 db_live_tsyms = {str(t.get("tradingsymbol", "")).upper() for t in live_open}
+                for position in live_open:
+                    b_pos = broker_fut_map.get(str(position.get("tradingsymbol", "")).upper(), {})
+                    sign = 1 if position["side"] == "LONG" else -1
+                    if b_pos.get("product") != "NRML" or int(b_pos.get("quantity", 0)) != sign * int(position["remaining_qty"]):
+                        broker_sync_ok = False
                 for tsym, b_pos in broker_fut_map.items():
                     b_sym = base_symbol_from_fut(tsym)
                     open_live_symbols.add(b_sym)
@@ -172,10 +185,10 @@ def _load_execution_contexts(client: Any, live_on: bool, rt_cfg: Dict[str, Any])
                         px = float(b_pos.get("average_price") or b_pos.get("last_price") or 0.0)
                         live_risk_positions.append({
                             "symbol": b_sym,
-                            "tradingsymbol": tsym,
                             "side": "LONG" if qty > 0 else "SHORT",
                             "remaining_qty": abs(qty),
                             "entry_price": px,
+                            "tradingsymbol": tsym,
                         })
             except Exception as e:
                 broker_sync_ok = False
@@ -191,11 +204,9 @@ def _load_execution_contexts(client: Any, live_on: bool, rt_cfg: Dict[str, Any])
             except Exception as e:
                 log.warning("[STOCKFUT] Kite margin fetch failed: %s", e)
 
-    live_unrealized_pnl = 0.0
-    paper_unrealized_pnl = 0.0
     all_open_tsyms = sorted({
         str(t.get("tradingsymbol") or "")
-        for t in (paper_open + live_open)
+        for t in (paper_open + live_risk_positions)
         if t.get("tradingsymbol")
     })
     open_quotes: Dict[str, Dict[str, Any]] = {}
@@ -205,25 +216,29 @@ def _load_execution_contexts(client: Any, live_on: bool, rt_cfg: Dict[str, Any])
         except Exception:
             open_quotes = {}
 
-    def _calc_unrealized(trades: List[Dict[str, Any]]) -> float:
+    def _calc_unrealized(trades: List[Dict[str, Any]]) -> Optional[float]:
         total = 0.0
         for t in trades:
             ts = str(t.get("tradingsymbol") or "")
             q = open_quotes.get(ts) or {}
+            if not _is_current_futures_quote(q):
+                return None
             px = float(q.get("price") or 0.0)
             ep = float(t.get("entry_price") or 0.0)
             rem = int(t.get("remaining_qty") or 0)
-            if px > 0 and ep > 0 and rem > 0:
-                is_l = str(t.get("side", "LONG")).upper() in ("LONG", "BUY")
-                total += (px - ep) * rem if is_l else (ep - px) * rem
+            if px <= 0 or ep <= 0 or rem <= 0:
+                return None
+            is_l = str(t.get("side", "LONG")).upper() in ("LONG", "BUY")
+            total += (px - ep) * rem if is_l else (ep - px) * rem
         return round(total, 2)
 
     paper_unrealized_pnl = _calc_unrealized(paper_open)
-    live_unrealized_pnl = _calc_unrealized(live_open)
+    live_unrealized_pnl = _calc_unrealized(live_risk_positions)
 
     return {
         "paper_open": paper_open,
         "live_open": live_open,
+        "live_mode": live_mode,
         "open_paper_symbols": open_paper_symbols,
         "open_live_symbols": open_live_symbols,
         "live_risk_positions": live_risk_positions,
@@ -232,6 +247,19 @@ def _load_execution_contexts(client: Any, live_on: bool, rt_cfg: Dict[str, Any])
         "live_unrealized_pnl": live_unrealized_pnl,
         "paper_unrealized_pnl": paper_unrealized_pnl,
     }
+
+
+def _is_current_futures_quote(quote: Dict[str, Any]) -> bool:
+    stamp = quote.get("timestamp")
+    if not stamp:
+        return False
+    try:
+        asof = datetime.fromisoformat(str(stamp))
+    except (TypeError, ValueError):
+        return False
+    if asof.tzinfo is None:
+        asof = asof.replace(tzinfo=IST)
+    return -5 <= (datetime.now(IST) - asof).total_seconds() <= 60
 
 
 def _execute_candidate_entry(
@@ -248,13 +276,13 @@ def _execute_candidate_entry(
     window_tag: str,
 ) -> Tuple[Optional[int], Optional[int], str, str]:
     """Evaluate per-mode risk checks and execute LIVE first; trigger PAPER only if LIVE is off or fails."""
-    from src.stockfut.portfolio_risk import check_entry, check_mode_loss_limits
+    from src.stockfut.portfolio_risk import check_mode_loss_limits
 
     sym_upper = row.symbol.upper()
     is_long = row.side.upper() in ("LONG", "BUY")
     exec_px = float(quote.get("ask") or quote["price"]) if is_long else float(quote.get("bid") or quote["price"])
     exec_sl_dist = (exec_px - row.sl) if is_long else (row.sl - exec_px)
-    exec_risk = exec_sl_dist * row.lots * row.lot_size
+    exec_risk = exec_sl_dist * row.lots * row.lot_size + estimated_trade_cost(row, exec_px, row.sl)
     hard_risk_cap = (
         equity
         * (float(cfg.get("risk_budget_pct", 0.75)) / 100.0)
@@ -275,14 +303,19 @@ def _execute_candidate_entry(
     live_tid: Optional[int] = None
     live_reason = ""
     if live_on:
-        if not ctx["broker_sync_ok"]:
+        live_mode = ctx.get("live_mode", "LIVE")
+        mwpl = ctx.get("entry_mwpl")
+        if live_mode == "LIVE" and "entry_mwpl" in ctx and (mwpl is None or sym_upper not in mwpl):
+            live_reason = "ENTRY_HYGIENE_UNAVAILABLE"
+        elif live_mode == "LIVE" and "entry_mwpl" in ctx and not _is_current_futures_quote(quote):
+            live_reason = "STALE_OR_UNKNOWN_QUOTE_TIME"
+        elif not ctx["broker_sync_ok"]:
             live_reason = "BROKER_SYNC_FAILED"
         elif sym_upper in ctx["open_live_symbols"]:
             live_reason = "ALREADY_OPEN_BROKER_OR_DB"
         else:
-            live_mode = "SHADOW" if load_runtime_config().get("live_shadow_mode", False) else "LIVE"
             ok_loss, rsn_loss = check_mode_loss_limits(
-                live_mode, equity=equity, cfg=cfg, unrealized_pnl=float(ctx.get("live_unrealized_pnl", 0.0))
+                live_mode, equity=equity, cfg=cfg, unrealized_pnl=ctx.get("live_unrealized_pnl", 0.0)
             )
             if not ok_loss:
                 live_reason = rsn_loss
@@ -311,6 +344,10 @@ def _execute_candidate_entry(
                         })
                     else:
                         live_reason = "LIVE_ORDER_OR_GATE_BLOCKED"
+                        if live_mode == "LIVE" and any(
+                            o["symbol"] == sym_upper for o in get_pending_stockfut_orders()
+                        ):
+                            live_reason = "LIVE_ORDER_RECOVERY_PENDING"
                 else:
                     live_reason = rsn_l
 
@@ -325,12 +362,12 @@ def _execute_candidate_entry(
 
     paper_tid: Optional[int] = None
     paper_reason = ""
-    if paper_on and not live_tid:
+    if paper_on and not live_tid and live_reason != "LIVE_ORDER_RECOVERY_PENDING":
         if sym_upper in ctx["open_paper_symbols"]:
             paper_reason = "ALREADY_OPEN"
         else:
             ok_p_loss, rsn_p_loss = check_mode_loss_limits(
-                "PAPER", equity=equity, cfg=cfg, unrealized_pnl=float(ctx.get("paper_unrealized_pnl", 0.0))
+                "PAPER", equity=equity, cfg=cfg, unrealized_pnl=ctx.get("paper_unrealized_pnl", 0.0)
             )
             if not ok_p_loss:
                 paper_reason = rsn_p_loss
@@ -359,22 +396,30 @@ def _execute_candidate_entry(
 def _load_live_hygiene(
     client: Any,
     cfg: Dict[str, Any],
-) -> Tuple[Set[str], Dict[str, List[str]], str, Dict[str, float]]:
+) -> Tuple[Set[str], Dict[str, List[str]], str, Optional[Dict[str, float]]]:
     """Fetch refreshed ban list, event blackouts, live market regime, and MWPL."""
+    available = True
     try:
-        ban_list = fetch_ban_list()
+        ban_list = fetch_ban_list(require_current=True)
     except Exception:
         ban_list = set()
+        available = False
     try:
-        events_dict = fetch_events(days=int(cfg.get("events_blackout_sessions", 7)))
+        events_dict = fetch_events(days=int(cfg.get("events_blackout_sessions", 7)), require_current=True)
     except Exception:
         events_dict = {}
+        available = False
     try:
-        mwpl_dict = fetch_mwpl()
+        mwpl_dict = fetch_mwpl(require_current=True)
     except Exception:
-        mwpl_dict = {}
-    current_regime = _compute_live_regime(client)
-    return ban_list, events_dict, current_regime, mwpl_dict
+        mwpl_dict = None
+    try:
+        current_regime = _compute_live_regime(client, require_current=True)
+    except (TypeError, ValueError):
+        current_regime = ""
+        available = False
+    return ban_list, events_dict, current_regime, mwpl_dict if available else None
+
 
 
 def job_stockfut_morning_execution() -> None:
@@ -476,15 +521,8 @@ def _run_morning_execution_locked() -> None:
                         completed_daily.append(b)
                     if completed_daily:
                         last_daily_bar = completed_daily[-1]
-                        prior_bars = completed_daily[:-1] if len(completed_daily) >= 2 else completed_daily
-                        bar_atr = compute_atr(prior_bars, 14) or est_atr
-                        zones = build_zones(prior_bars, atr=bar_atr)
-                        side_u = str(trade.get("side", "LONG")).upper()
-                        zone_side = "SUPPORT" if side_u in ("LONG", "BUY") else "RESISTANCE"
-                        ref_px = float(trade.get("entry_price") or last_daily_bar.get("close") or ltp)
-                        nz = nearest_zone(zones, price=ref_px, side=zone_side)
-                        if nz:
-                            daily_support_level = nz.low if zone_side == "SUPPORT" else nz.high
+                        bar_atr = compute_atr(completed_daily[:-1], 14) or est_atr
+                        daily_support_level = prior_thesis_level(completed_daily, str(trade["side"]), bar_atr)
             except Exception as bar_exc:
                 log.debug("[STOCKFUT 09:30] Daily context lookup skipped for %s: %s", sym, bar_exc)
 
@@ -562,6 +600,7 @@ def _run_morning_execution_locked() -> None:
     armed_contracts = [r["tradingsymbol"] for r in armed_rows]
     live_quotes = client.get_futures_quotes(armed_contracts)
     ban_list, events_dict, current_regime, mwpl_dict = _load_live_hygiene(client, cfg)
+    ctx["entry_mwpl"] = mwpl_dict
 
     fills: List[Dict[str, Any]] = []
     rejections: List[Dict[str, Any]] = []
@@ -598,6 +637,7 @@ def _run_morning_execution_locked() -> None:
             events_dict=events_dict,
             current_regime=current_regime,
             cfg=cfg,
+            require_depth=True,
             mwpl_dict=mwpl_dict,
             mwpl_max=float(cfg.get("mwpl_max_pct", 80.0)),
             asof=today_date,
@@ -682,6 +722,8 @@ def _compute_live_regime(
     client: Any,
     nifty_daily: Optional[List[Dict[str, Any]]] = None,
     features_map: Optional[Dict[str, Dict[str, Any]]] = None,
+    *,
+    require_current: bool = False,
 ) -> str:
     """Compute current RISK_ON | NEUTRAL | RISK_OFF regime from Nifty, breadth, and India VIX."""
     now_dt = datetime.now(IST)
@@ -704,11 +746,12 @@ def _compute_live_regime(
 
     vix_val: Optional[float] = None
     vix_chg: Optional[float] = None
+    vix_daily: List[Dict[str, Any]] = []
     try:
         vix_tok = client.resolve_instrument_token("INDIAVIX") or 264969
         vix_daily = client.get_historical_candles(
             vix_tok, interval="day", from_date=now_dt - timedelta(days=10), to_date=now_dt
-        )
+        ) or []
         if vix_daily:
             vix_val = float(vix_daily[-1]["close"])
             if len(vix_daily) >= 2 and float(vix_daily[-2]["close"]) > 0:
@@ -717,6 +760,12 @@ def _compute_live_regime(
     except Exception as e:
         log.debug("Regime VIX fetch error: %s", e)
 
+    if require_current and (
+        len(nifty_daily or []) < 50 or not vix_daily or not vix_val or vix_val <= 0
+        or str(nifty_daily[-1].get("date") or "")[:10] != now_dt.date().isoformat()
+        or str(vix_daily[-1].get("date") or "")[:10] != now_dt.date().isoformat()
+    ):
+        raise ValueError("Missing current NIFTY or VIX regime data")
     return market_regime(
         index_daily=nifty_daily,
         universe_breadth_pct_above_ema50=breadth,
@@ -777,6 +826,7 @@ def _run_midday_retry_locked() -> None:
     ban_list, events_dict, current_regime, mwpl_dict = _load_live_hygiene(client, cfg)
 
     ctx = _load_execution_contexts(client=client, live_on=live_on, rt_cfg=rt_cfg)
+    ctx["entry_mwpl"] = mwpl_dict
     fills: List[Dict[str, Any]] = []
     rejections: List[Dict[str, Any]] = []
 
@@ -816,6 +866,7 @@ def _run_midday_retry_locked() -> None:
             cfg=cfg,
             hard_max_spread_pct=float(cfg.get("hard_max_spread_pct", 0.20)),
             max_spread_sl_ratio=float(cfg.get("max_spread_sl_ratio", 0.10)),
+            require_depth=True,
             mwpl_dict=mwpl_dict,
             mwpl_max=float(cfg.get("mwpl_max_pct", 80.0)),
             asof=today_date,
@@ -942,34 +993,36 @@ def _run_eod_scan_pipeline(
             if not daily or len(daily) < 25:
                 continue
 
-            sym_contracts = [c for c in fut_by_sym.get(sym.upper(), []) if c.get("token")]
-            if not sym_contracts and contract.token:
-                sym_contracts = [{"token": contract.token}]
-            contract_candle_lists: List[List[Dict[str, Any]]] = []
-            chosen_candles: List[Dict[str, Any]] = []
-            for fc in sym_contracts[:2]:
-                fc_tok = fc.get("token")
-                if not fc_tok:
-                    continue
-                fc_bars = client.get_historical_candles(
-                    instrument_token=fc_tok,
-                    interval="day",
-                    from_date=from_date,
-                    to_date=now_dt,
-                )
-                if fc_bars:
-                    contract_candle_lists.append(fc_bars)
-                    if fc_tok == contract.token:
-                        chosen_candles = fc_bars
-            oi_series = merge_combined_oi(daily, contract_candle_lists)
-
+            sym_contracts = [
+                c for c in fut_by_sym.get(sym.upper(), [])
+                if c.get("token") and c.get("expiry") and parse_date(c["expiry"]) >= asof
+            ][:2]
+            contract_candle_lists = [
+                client.get_historical_candles(
+                    instrument_token=c["token"], interval="day", from_date=from_date, to_date=now_dt,
+                ) or []
+                for c in sym_contracts
+            ]
+            oi_series = merge_combined_oi(daily, contract_candle_lists) if len(sym_contracts) == 2 else [None] * len(daily)
+            chosen_candles = next(
+                (bars for c, bars in zip(sym_contracts, contract_candle_lists) if c["token"] == contract.token),
+                [],
+            )
+            if not chosen_candles and contract.token:
+                chosen_candles = client.get_historical_candles(
+                    instrument_token=contract.token, interval="day", from_date=from_date, to_date=now_dt,
+                ) or []
             cash_close = float(daily[-1].get("close") or 0.0)
-            q_fut = futures_quotes_map.get(contract.tradingsymbol) or {}
-            fut_px = float(q_fut.get("price") or 0.0)
-            if fut_px <= 0 and chosen_candles:
-                fut_px = float(chosen_candles[-1].get("close") or 0.0)
-            if fut_px > 0 and cash_close > 0:
-                live_basis_map[sym] = round(fut_px - cash_close, 2)
+            signal_day = str(daily[-1].get("date") or "")[:10]
+            fut_close = next(
+                (float(b["close"]) for b in reversed(chosen_candles) if str(b.get("date") or "")[:10] == signal_day),
+                0.0,
+            )
+            if signal_day != asof_str or fut_close <= 0 or cash_close <= 0:
+                if drop_reasons is not None:
+                    drop_reasons[sym] = "MISSING_ALIGNED_BASIS"
+                continue
+            live_basis_map[sym] = round(fut_close - cash_close, 2)
 
             closes = [float(b["close"]) for b in daily]
             ret_20d = (closes[-1] - closes[-20]) / closes[-20] * 100.0 if len(closes) >= 20 and closes[-20] > 0 else 0.0
@@ -1175,13 +1228,9 @@ def _evaluate_intraday_paper_exits(now_dt: Optional[datetime] = None) -> None:
             continue
 
         ltp = float(q["price"])
-        ohlc = q.get("ohlc") or {}
         est_atr = _resolve_trade_atr(trade)
         intraday_market = {
             "price": ltp,
-            "open": float(ohlc.get("open") or ltp),
-            "high": float(ohlc.get("high") or ltp),
-            "low": float(ohlc.get("low") or ltp),
             "bid": float(q.get("bid") or ltp),
             "ask": float(q.get("ask") or ltp),
             "atr": est_atr,

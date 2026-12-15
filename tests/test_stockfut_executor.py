@@ -5,10 +5,27 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from src.models.schema import get_stockfut_trade_by_id, init_db
 from src.stockfut.executor import LiveExecutor
 from src.stockfut.exits import ExitDecision
 from src.stockfut.setups import WatchRow
+
+
+
+@pytest.fixture(autouse=True)
+def isolated_execution_db(tmp_path, monkeypatch):
+    monkeypatch.setattr("src.models.schema.DB_PATH", str(tmp_path / "executor.db"))
+    init_db()
+
+
+def _broker_position(kite, quantity=1100):
+    kite.positions.return_value = {"net": [{
+        "exchange": "NFO", "product": "NRML", "tradingsymbol": _sample_row().tradingsymbol,
+        "quantity": quantity,
+    }]}
+    kite.get_gtt.return_value = {"status": "active"}
 
 
 def _sample_row() -> WatchRow:
@@ -42,11 +59,111 @@ def test_live_executor_blocks_when_broker_gate_denies():
     assert tid is None
 
 
+def test_entry_timeout_recovers_late_partial_fill_without_resubmission(monkeypatch):
+    from datetime import datetime
+    from src.models.schema import get_open_stockfut_trades, get_pending_stockfut_orders
+    from src.stockfut.executor import IST
+
+    kite = MagicMock()
+    _broker_position(kite, 550)
+    kite.order_history.return_value = [{"status": "OPEN", "filled_quantity": 0, "average_price": 0}]
+    monkeypatch.setattr("src.stockfut.executor.authorize_broker_execution", lambda *a, **k:
+                        SimpleNamespace(is_authorized=True, is_shadow=False, reason="OK"))
+    place = MagicMock(return_value="LATE_ENTRY")
+    monkeypatch.setattr("src.engine.live_trading.place_kite_order", place)
+    monkeypatch.setattr("src.engine.live_trading.confirm_order_fill", lambda *a, **k: ("PENDING", "timeout"))
+    monkeypatch.setattr("src.engine.live_trading.place_kite_gtt", MagicMock(return_value="LATE_GTT"))
+    executor = LiveExecutor(kite_client=SimpleNamespace(kite=kite))
+    row = _sample_row()
+    assert executor.enter(row, {"price": 1125.0}) is None
+    assert get_pending_stockfut_orders()[0]["broker_order_id"] == "LATE_ENTRY"
+    assert executor.enter(row, {"price": 1125.0}) is None
+    place.assert_called_once()
+
+    kite.order_history.return_value = [{"status": "CANCELLED", "filled_quantity": 550, "average_price": 1125.0}]
+    executor.recover_orders(kite, datetime.now(IST))
+    executor.recover_orders(kite, datetime.now(IST))
+    assert not get_pending_stockfut_orders()
+    trades = get_open_stockfut_trades(mode="LIVE")
+    assert len(trades) == 1
+    assert trades[0]["remaining_qty"] == 550
+    assert "LATE_GTT" in trades[0]["gtt_ids"]
+    place.assert_called_once()
+
+
+def test_lost_entry_acknowledgement_is_recovered_by_broker_tag(monkeypatch):
+    from datetime import datetime
+    from src.models.schema import get_open_stockfut_trades, get_pending_stockfut_orders
+    from src.stockfut.executor import IST
+
+    kite = MagicMock()
+    _broker_position(kite)
+    monkeypatch.setattr("src.stockfut.executor.authorize_broker_execution", lambda *a, **k:
+                        SimpleNamespace(is_authorized=True, is_shadow=False, reason="OK"))
+    place = MagicMock(side_effect=TimeoutError("response lost"))
+    monkeypatch.setattr("src.engine.live_trading.place_kite_order", place)
+    monkeypatch.setattr("src.engine.live_trading.place_kite_gtt", MagicMock(side_effect=["GTT1", "GTT2"]))
+    executor = LiveExecutor(kite_client=SimpleNamespace(kite=kite))
+    row = _sample_row()
+    assert executor.enter(row, {"price": 1125.0}) is None
+    tag = place.call_args.kwargs["stockfut_order_tag"]
+    assert get_pending_stockfut_orders()[0]["intent_id"] == tag
+    kite.orders.return_value = [{
+        "tag": tag, "order_id": "RECOVERED", "exchange": "NFO", "product": "NRML",
+        "tradingsymbol": row.tradingsymbol, "transaction_type": "BUY",
+    }]
+    kite.order_history.return_value = [{"status": "COMPLETE", "filled_quantity": 1100, "average_price": 1125}]
+    assert not executor.recover_orders(kite, datetime.now(IST))
+    assert len(get_open_stockfut_trades(mode="LIVE")) == 1
+    place.assert_called_once()
+
+
+def test_exit_waits_for_gtt_cancel_and_accounts_for_late_fill_once(monkeypatch):
+    from datetime import datetime
+    from src.models.schema import get_pending_stockfut_orders
+    from src.stockfut.executor import IST
+
+    kite = MagicMock()
+    _broker_position(kite)
+    kite.order_history.return_value = [{"status": "COMPLETE", "filled_quantity": 1100, "average_price": 1125.0}]
+    monkeypatch.setattr("src.stockfut.executor.authorize_broker_execution", lambda *a, **k:
+                        SimpleNamespace(is_authorized=True, is_shadow=False, reason="OK"))
+    place = MagicMock(side_effect=["ENTRY", "EXIT"])
+    confirmation = MagicMock(side_effect=[("COMPLETE", ""), ("PENDING", ""), ("PENDING", "")])
+    cancel = MagicMock(return_value=False)
+    monkeypatch.setattr("src.engine.live_trading.place_kite_order", place)
+    monkeypatch.setattr("src.engine.live_trading.confirm_order_fill", confirmation)
+    monkeypatch.setattr("src.engine.live_trading.place_kite_gtt", MagicMock(side_effect=["GTT1", "GTT2"]))
+    monkeypatch.setattr("src.engine.live_trading.cancel_kite_gtt", cancel)
+    executor = LiveExecutor(kite_client=SimpleNamespace(kite=kite))
+    trade_id = executor.enter(_sample_row(), {"price": 1125.0})
+    dec = ExitDecision("HARD_STOP", "EXIT_ALL", 2)
+    assert not executor.apply_exit(trade_id, dec, {"price": 1099.0})
+    place.assert_called_once()
+    cancel.return_value = True
+    kite.order_history.return_value = [{"status": "OPEN", "filled_quantity": 0, "average_price": 0}]
+    assert not executor.apply_exit(trade_id, dec, {"price": 1099.0})
+    assert get_pending_stockfut_orders()[0]["broker_order_id"] == "EXIT"
+    assert not executor.apply_exit(trade_id, dec, {"price": 1099.0})
+    assert place.call_count == 2
+
+    _broker_position(kite, 0)
+    kite.order_history.return_value = [{"status": "COMPLETE", "filled_quantity": 1100, "average_price": 1099.0}]
+    executor.recover_orders(kite, datetime.now(IST))
+    executor.recover_orders(kite, datetime.now(IST))
+    assert not get_pending_stockfut_orders()
+    final = get_stockfut_trade_by_id(trade_id)
+    assert final["status"] == "CLOSED"
+    assert final["exit_price"] == 1099.0
+    assert final["gross_pnl"] == (1099.0 - 1125.0) * 1100
+
+
 def test_live_executor_places_nrml_order_and_two_gtts():
     init_db()
     row = _sample_row()
     mock_kite = MagicMock()
-    mock_kite.order_history.return_value = [{"status": "COMPLETE", "average_price": 1125.1}]
+    _broker_position(mock_kite)
+    mock_kite.order_history.return_value = [{"status": "COMPLETE", "filled_quantity": 1100, "average_price": 1125.1}]
     mock_client = SimpleNamespace(kite=mock_kite)
     allowed = SimpleNamespace(is_authorized=True, is_shadow=False, reason="OK")
 
@@ -74,7 +191,8 @@ def test_live_executor_emergency_flattens_when_gtt_fails():
     init_db()
     row = _sample_row()
     mock_kite = MagicMock()
-    mock_kite.order_history.return_value = [{"status": "COMPLETE", "average_price": 1125.0}]
+    _broker_position(mock_kite)
+    mock_kite.order_history.return_value = [{"status": "COMPLETE", "filled_quantity": 1100, "average_price": 1125.0}]
     mock_client = SimpleNamespace(kite=mock_kite)
     allowed = SimpleNamespace(is_authorized=True, is_shadow=False, reason="OK")
 
@@ -96,7 +214,8 @@ def test_live_executor_apply_exit_cancels_gtts_and_closes():
     init_db()
     row = _sample_row()
     mock_kite = MagicMock()
-    mock_kite.order_history.return_value = [{"status": "COMPLETE", "average_price": 1125.0}]
+    _broker_position(mock_kite)
+    mock_kite.order_history.return_value = [{"status": "COMPLETE", "filled_quantity": 1100, "average_price": 1125.0}]
     mock_client = SimpleNamespace(kite=mock_kite)
     allowed = SimpleNamespace(is_authorized=True, is_shadow=False, reason="OK")
 
@@ -109,11 +228,11 @@ def test_live_executor_apply_exit_cancels_gtts_and_closes():
         ex = LiveExecutor(kite_client=mock_client)
         tid = ex.enter(row, quote={"price": 1125.0, "bid": 1124.8, "ask": 1125.2})
 
-    mock_kite.order_history.return_value = [{"status": "COMPLETE", "average_price": 1185.0}]
+    mock_kite.order_history.return_value = [{"status": "COMPLETE", "filled_quantity": 1100, "average_price": 1185.0}]
     dec = ExitDecision(rule="T2_HIT", action="EXIT_ALL", lots=2, reason="Target 2 reached")
     with (
         patch("src.stockfut.executor.authorize_broker_execution", return_value=allowed),
-        patch("src.engine.live_trading.cancel_kite_gtt") as mock_cancel,
+        patch("src.engine.live_trading.cancel_kite_gtt", return_value=True) as mock_cancel,
         patch("src.engine.live_trading.place_kite_order", return_value="ORD_EXIT"),
         patch("src.engine.live_trading.confirm_order_fill", return_value=("COMPLETE", "Filled")),
     ):
@@ -123,7 +242,7 @@ def test_live_executor_apply_exit_cancels_gtts_and_closes():
     closed = get_stockfut_trade_by_id(tid)
     assert closed["status"] == "CLOSED"
     assert closed["exit_price"] == 1185.0
-    assert closed["exit_reason"] == "RECONCILE_FLAT_T2_HIT"
+    assert closed["exit_reason"] == "T2_HIT"
 
 
 def test_execute_candidate_entry_skips_paper_when_live_succeeds_and_falls_back_on_failure():
@@ -131,7 +250,7 @@ def test_execute_candidate_entry_skips_paper_when_live_succeeds_and_falls_back_o
 
     row = _sample_row()
     quote = {"price": 1125.0, "bid": 1124.8, "ask": 1125.2}
-    cfg = {"max_positions": 5, "max_positions_per_sector": 2, "margin_headroom_min_pct": 5.0}
+    cfg = {"max_positions": 5, "max_positions_per_sector": 2, "margin_headroom_min_pct": 0.05}
     sector_map = {"TATACONSUM": "FMCG"}
     paper_exec = MagicMock()
     live_exec = MagicMock()
@@ -186,6 +305,7 @@ def test_partial_entry_fill_creates_managed_trade_and_protects_filled_qty():
     row = _sample_row()  # 2 lots * 550 = 1100 qty
     auth = SimpleNamespace(is_authorized=True, is_shadow=False, reason="OK")
     mock_kite = MagicMock()
+    _broker_position(mock_kite)
     mock_kite.instruments.return_value = [{"tradingsymbol": row.tradingsymbol, "tick_size": 0.05}]
     mock_kite.order_history.return_value = [
         {"status": "CANCELLED", "filled_quantity": 550, "average_price": 1126.0}
@@ -220,8 +340,9 @@ def test_split_gtt_second_leg_failure_cancels_first_and_verifies_flatten():
     row = _sample_row()
     auth = SimpleNamespace(is_authorized=True, is_shadow=False, reason="OK")
     mock_kite = MagicMock()
+    _broker_position(mock_kite)
     mock_kite.instruments.return_value = [{"tradingsymbol": row.tradingsymbol, "tick_size": 0.05}]
-    mock_kite.order_history.return_value = [{"status": "COMPLETE", "average_price": 1125.0}]
+    mock_kite.order_history.return_value = [{"status": "COMPLETE", "filled_quantity": 1100, "average_price": 1125.0}]
     mock_client = MagicMock()
     mock_client.kite = mock_kite
 
@@ -229,7 +350,7 @@ def test_split_gtt_second_leg_failure_cancels_first_and_verifies_flatten():
          patch("src.engine.live_trading.place_kite_order", side_effect=["ORD_ENT", "ORD_FLAT"]), \
          patch("src.engine.live_trading.confirm_order_fill", side_effect=[("COMPLETE", "ok"), ("COMPLETE", "flat_ok")]) as mock_conf, \
          patch("src.engine.live_trading.place_kite_gtt", side_effect=["GTT_1", RuntimeError("GTT2 down")]), \
-         patch("src.engine.live_trading.cancel_kite_gtt") as mock_cancel_gtt:
+         patch("src.engine.live_trading.cancel_kite_gtt", return_value=True) as mock_cancel_gtt:
         ex = LiveExecutor(kite_client=mock_client)
         tid = ex.enter(row, quote={"price": 1125.0, "bid": 1124.8, "ask": 1125.2})
 

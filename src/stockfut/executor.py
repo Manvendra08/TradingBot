@@ -10,8 +10,9 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from dataclasses import asdict
 from datetime import datetime, timezone, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from config.stockfut_loader import load_stockfut_config
 from src.engine.accounting import calculate_transaction_costs
@@ -20,6 +21,7 @@ from src.engine.capital_allocator import split_lots
 from src.fetchers.kite_fetcher import get_kite_data_client
 from src.models.schema import (
     close_stockfut_trade,
+    get_pending_stockfut_orders,
     get_stockfut_trade_by_id,
     insert_stockfut_order_intent,
     insert_stockfut_trade,
@@ -28,7 +30,7 @@ from src.models.schema import (
     update_stockfut_trade,
     update_stockfut_watchlist_status,
 )
-from src.stockfut.exits import ExitDecision
+from src.stockfut.exits import ExitDecision, resolve_trade_atr
 from src.stockfut.setups import WatchRow
 
 log = logging.getLogger("stockfut.executor")
@@ -209,7 +211,7 @@ class PaperExecutor:
             if decision.new_sl:
                 updates["sl"] = decision.new_sl
 
-            update_stockfut_trade(trade_id, updates)
+            update_stockfut_trade(trade_id, updates, asof=now_iso)
             log.info(
                 "[%s] Trade #%d T1 partial booked: %d lots @ ₹%.2f, new SL: ₹%.2f",
                 trade["symbol"], trade_id, booked_lots, exit_price, decision.new_sl or trade["sl"],
@@ -305,13 +307,15 @@ class LiveExecutor:
             if not isinstance(pos_data, dict) or not isinstance(pos_data.get("net"), list):
                 return None
             ts_upper = str(tradingsymbol or "").upper().strip()
+            quantities = []
             for p in pos_data["net"]:
                 if (
                     str(p.get("exchange", "")).upper() == "NFO"
                     and str(p.get("tradingsymbol", "")).upper() == ts_upper
+                    and str(p.get("product", "")).upper() == "NRML"
                 ):
-                    return int(p.get("quantity", 0) or 0)
-            return 0
+                    quantities.append(int(p["quantity"]))
+            return quantities[0] if len(quantities) == 1 else None
         except Exception as e:
             log.warning("Failed checking broker position qty for %s: %s", tradingsymbol, e)
             return None
@@ -367,13 +371,14 @@ class LiveExecutor:
         last_price: float,
         atr_est: float,
         shadow_mode: bool,
+        save_ids: Optional[Callable[[List[str]], None]] = None,
     ) -> List[str]:
         from src.engine.live_trading import place_kite_gtt
 
         gtt_auth = authorize_broker_execution(
             symbol, operation="GTT_PROTECTION", scan_context={"strategy": "STOCKFUT", "asset_class": "STOCKFUT"}
         )
-        if not gtt_auth.is_authorized and not gtt_auth.is_shadow:
+        if not gtt_auth.is_authorized and not shadow_mode:
             raise RuntimeError(f"GTT authorization denied: {gtt_auth.reason}")
         if gtt_auth.is_shadow:
             shadow_mode = True
@@ -404,6 +409,8 @@ class LiveExecutor:
                 )
                 if gid1:
                     gtt_ids.append(str(gid1))
+                    if save_ids:
+                        save_ids(gtt_ids)
                 elif not shadow_mode:
                     raise RuntimeError("T1 GTT placement returned empty ID")
 
@@ -423,11 +430,14 @@ class LiveExecutor:
                 )
                 if gid2:
                     gtt_ids.append(str(gid2))
+                    if save_ids:
+                        save_ids(gtt_ids)
                 elif not shadow_mode:
                     raise RuntimeError("T2 GTT placement returned empty ID")
         except Exception:
-            if gtt_ids:
-                self._cancel_gtts(kite, gtt_ids, shadow_mode=shadow_mode, symbol=symbol)
+            if gtt_ids and self._cancel_gtts(kite, gtt_ids, shadow_mode=shadow_mode, symbol=symbol):
+                if save_ids:
+                    save_ids([])
             raise
 
         if not gtt_ids and not shadow_mode:
@@ -499,568 +509,360 @@ class LiveExecutor:
         return round(fallback, 2)
 
     def _cancel_gtts(
-        self, kite: Any, gtt_ids: List[str], shadow_mode: bool, symbol: str = ""
-    ) -> None:
+        self, kite: Any, gtt_ids: List[str], shadow_mode: bool, symbol: str = "",
+        *, cancel_working: bool = False,
+    ) -> bool:
         from src.engine.live_trading import cancel_kite_gtt
 
+        if not gtt_ids:
+            return True
         cancel_auth = authorize_broker_execution(
             symbol or "STOCKFUT",
-            operation="GTT_CANCEL",
+            operation="GTT_PROTECTION",
             scan_context={"strategy": "STOCKFUT", "asset_class": "STOCKFUT"},
         )
-        if not cancel_auth.is_authorized and not cancel_auth.is_shadow:
+        if not cancel_auth.is_authorized and not shadow_mode:
             log.warning("[%s] GTT cancel blocked by broker_gate: %s", symbol or "STOCKFUT", cancel_auth.reason)
-            return
-        if cancel_auth.is_shadow:
-            shadow_mode = True
+            return False
 
+        cancelled = True
         for gid in gtt_ids:
+            if gid.startswith("sh-gtt-"):
+                continue
             try:
-                cancel_kite_gtt(kite, gid, shadow_mode=shadow_mode)
+                state = "active" if shadow_mode else self._gtt_cancel_state(kite, gid, cancel_working)
+                if state == "unknown" or (state == "active" and not cancel_kite_gtt(kite, gid, shadow_mode=shadow_mode)):
+                    cancelled = False
             except Exception as e:
                 log.warning("Failed cancelling GTT %s: %s", gid, e)
+                cancelled = False
+        return cancelled
 
-    def enter(
-        self,
-        row: WatchRow,
-        quote: Dict[str, Any],
-        asof: Optional[datetime] = None,
-        order_tag: Optional[str] = None,
-    ) -> Optional[int]:
-        """Place NRML futures entry order via broker_gate + attach OCO GTT SL/T1/T2."""
+    @classmethod
+    def _gtt_cancel_state(cls, kite: Any, gid: str, cancel_working: bool) -> str:
+        try:
+            record = kite.get_gtt(int(gid) if gid.isdigit() else gid)
+        except Exception as exc:
+            if getattr(exc, "code", None) in (404, 410):
+                return "done"
+            raise
+        if not isinstance(record, dict):
+            return "unknown"
+        state = str(record.get("status") or "").lower()
+        if state in ("active", "disabled", "expired", "cancelled", "rejected", "deleted"):
+            return "active" if state == "active" else "done"
+        if state != "triggered":
+            return "unknown"
+        matched = False
+        for order in record.get("orders") or []:
+            result = (order or {}).get("result") or {}
+            order_result = result.get("order_result") or {}
+            oid = order_result.get("order_id")
+            if oid:
+                matched = True
+                history = kite.order_history(oid)
+                if not history:
+                    return "unknown"
+                status = history[-1].get("status")
+                if cancel_working and status in ("OPEN", "TRIGGER PENDING", "VALIDATION PENDING"):
+                    status, _ = cls._cancel_pending_order(kite, oid, shadow_mode=False)
+                    latest = kite.order_history(oid)
+                    if not latest or latest[-1].get("filled_quantity") != 0:
+                        return "unknown"
+                if status not in ("COMPLETE", "CANCELLED", "REJECTED"):
+                    return "unknown"
+            elif order_result.get("status") == "failed":
+                matched = True
+            elif result:
+                return "unknown"
+        return "done" if matched else "unknown"
+
+    def _protect_trade(
+        self, kite: Any, trade: Dict[str, Any], last_price: float, shadow_mode: bool
+    ) -> bool:
+        trade_id = int(trade["id"])
+        lot_size = int(trade["lot_size"])
+        lots, remainder = divmod(int(trade["remaining_qty"]), lot_size)
+        if not lots or remainder:
+            log.critical("Cannot protect non-lot-aligned STOCKFUT position #%d", trade_id)
+            return False
+        t1_lots = min(lots, int(trade["t1_lots"])) if trade["status"] == "OPEN" else 0
+        try:
+            self._place_protection_gtts(
+                kite=kite, symbol=trade["symbol"], tradingsymbol=trade["tradingsymbol"],
+                exit_tx_type="SELL" if trade["side"] == "LONG" else "BUY",
+                sl=float(trade["sl"]), t1=float(trade["t1"]), t2=float(trade["t2"]),
+                t1_lots=t1_lots, t2_lots=lots - t1_lots, lot_size=lot_size,
+                last_price=last_price, atr_est=resolve_trade_atr(trade), shadow_mode=shadow_mode,
+                save_ids=lambda ids: update_stockfut_trade(trade_id, {"gtt_ids": ids}),
+            )
+        except Exception:
+            log.exception("Could not protect STOCKFUT trade #%d", trade_id)
+            return False
+        return True
+
+    def _submit(
+        self, kite: Any, *, symbol: str, tradingsymbol: str, side: str,
+        quantity: int, lot_size: int, price: float, shadow_mode: bool,
+        recovery: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
         from src.engine.live_trading import confirm_order_fill, place_kite_order
 
+        tag = "SF" + uuid.uuid4().hex[:18]
+        intent = {
+            "intent_id": tag, "order_tag": tag, "symbol": symbol,
+            "tradingsymbol": tradingsymbol, "side": side, "quantity": quantity,
+            "order_type": "LIMIT", "price": price,
+        }
+        if not shadow_mode and not insert_stockfut_order_intent({
+            **intent, "status": "RECOVERY_PENDING", "recovery": recovery,
+        }):
+            return None
+        try:
+            oid = place_kite_order(
+                kite, symbol=symbol, exchange="NFO", tradingsymbol=tradingsymbol,
+                transaction_type=side, quantity=quantity, shadow_mode=shadow_mode,
+                expected_price=price, tick_size=self._resolve_tick_size(tradingsymbol),
+                lot_size=lot_size, stockfut_order_tag=tag,
+                stockfut_entry_limit=price if recovery["kind"] == "ENTRY" else None,
+            )
+            if not shadow_mode:
+                update_stockfut_order_intent(tag, "RECOVERY_PENDING", broker_order_id=oid)
+            status, _ = confirm_order_fill(kite, oid, shadow_mode=shadow_mode)
+            if shadow_mode:
+                return {"order_id": oid, "qty": quantity, "price": price, "intent_id": None}
+            if status == "PENDING":
+                status, _ = self._cancel_pending_order(kite, oid, shadow_mode=False)
+            return self._read_terminal_order(kite, {**intent, "broker_order_id": oid}, status)
+        except Exception:
+            log.exception("[%s] STOCKFUT order %s requires reconciliation", symbol, tag)
+            return None
+
+    @staticmethod
+    def _read_terminal_order(
+        kite: Any, intent: Dict[str, Any], confirmed_status: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        oid = intent.get("broker_order_id")
+        tag = str(intent["intent_id"])
+        if not oid:
+            matches = [
+                o for o in kite.orders()
+                if o.get("tag") == tag and o.get("exchange") == "NFO"
+                and o.get("product") == "NRML" and o.get("tradingsymbol") == intent["tradingsymbol"]
+                and o.get("transaction_type") == intent["side"] and o.get("order_id")
+            ]
+            if len(matches) != 1:
+                return None
+            oid = str(matches[0]["order_id"])
+            update_stockfut_order_intent(tag, "RECOVERY_PENDING", broker_order_id=oid)
+        history = kite.order_history(oid) or []
+        if not history:
+            return None
+        last = history[-1]
+        status = last.get("status") or confirmed_status
+        if status not in ("COMPLETE", "CANCELLED", "REJECTED"):
+            return None
+        if "filled_quantity" not in last:
+            return None
+        qty = int(last["filled_quantity"])
+        price = float(last.get("average_price") or 0)
+        if qty < 0 or qty > int(intent["quantity"]) or (qty and price <= 0):
+            return None
+        if status == "COMPLETE" and qty != int(intent["quantity"]):
+            return None
+        if not qty:
+            update_stockfut_order_intent(tag, status)
+        fill_time = last.get("exchange_update_timestamp") or last.get("exchange_timestamp")
+        timestamp = datetime.fromisoformat(str(fill_time)) if fill_time else None
+        if timestamp and timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=IST)
+        return {"order_id": oid, "qty": qty, "price": price, "intent_id": tag, "time": timestamp}
+
+    def recover_orders(self, kite: Any, asof: datetime) -> Set[str]:
+        """Apply terminal fills before position reconciliation. Quarantine uncertain contracts."""
+        blocked: Set[str] = set()
+        for order in get_pending_stockfut_orders():
+            tsym = str(order["tradingsymbol"])
+            try:
+                fill = self._read_terminal_order(kite, order)
+                if fill is None:
+                    blocked.add(tsym)
+                    continue
+                if not fill["qty"]:
+                    continue
+                context = json.loads(order["recovery_json"])
+                if context["kind"] == "ENTRY":
+                    self._apply_entry_fill(
+                        kite, WatchRow(**context["row"]), fill, datetime.fromisoformat(context["time"]),
+                        context["order_tag"], shadow_mode=False,
+                    )
+                else:
+                    trade = get_stockfut_trade_by_id(context["trade_id"])
+                    if not trade or trade["status"] not in ("OPEN", "PARTIAL"):
+                        blocked.add(tsym)
+                        continue
+                    self._apply_exit_fill(
+                        kite, trade, ExitDecision(**context["decision"]), fill, fill.get("time") or asof,
+                        shadow_mode=False,
+                    )
+            except Exception:
+                blocked.add(tsym)
+                log.exception("[%s] STOCKFUT order %s recovery failed", tsym, order["intent_id"])
+        return blocked | {str(o["tradingsymbol"]) for o in get_pending_stockfut_orders()}
+
+    def enter(
+        self, row: WatchRow, quote: Dict[str, Any], asof: Optional[datetime] = None,
+        order_tag: Optional[str] = None,
+    ) -> Optional[int]:
         auth = authorize_broker_execution(
-            row.symbol,
-            operation="ENTRY",
+            row.symbol, operation="ENTRY",
             scan_context={"strategy": "STOCKFUT", "asset_class": "STOCKFUT", "expiry": row.expiry},
         )
         if not auth.is_authorized and not auth.is_shadow:
-            log.warning("[%s] LiveExecutor entry blocked by broker_gate: %s", row.symbol, auth.reason)
             return None
-
         shadow_mode = bool(auth.is_shadow)
         kite = self._get_kite()
-        if not kite and not shadow_mode:
-            log.error("[%s] Kite client unavailable for LiveExecutor entry; failing closed", row.symbol)
+        price = float(quote.get("ask" if row.side == "LONG" else "bid") or quote.get("price") or 0)
+        if price <= 0 or (not kite and not shadow_mode):
             return None
-
-        ltp = float(quote.get("price") or 0.0)
-        if ltp <= 0:
-            log.warning("[%s] Invalid LTP in LiveExecutor.enter; skipping", row.symbol)
-            return None
-
-        now_dt = asof or datetime.now(IST)
-        now_iso = now_dt.isoformat()
-        t1_lots, t2_lots = split_lots(row.lots)
-        total_qty = row.lots * row.lot_size
-        is_long = row.side.upper() == "LONG"
-        entry_tx = "BUY" if is_long else "SELL"
-        exit_tx = "SELL" if is_long else "BUY"
-        client_oid = f"SF_{row.symbol}_{uuid.uuid4().hex[:8]}"
-        tag = order_tag or f"SF_LIVE_{row.symbol}"
-
-        insert_stockfut_order_intent({
-            "intent_id": client_oid,
-            "order_tag": tag,
-            "symbol": row.symbol,
-            "tradingsymbol": row.tradingsymbol,
-            "side": entry_tx,
-            "quantity": total_qty,
-            "order_type": "LIMIT",
-            "price": ltp,
-            "status": "PENDING",
-        })
-
-        tick_size = self._resolve_tick_size(row.tradingsymbol)
-        try:
-            order_id = place_kite_order(
-                kite,
-                symbol=row.symbol,
-                exchange="NFO",
-                tradingsymbol=row.tradingsymbol,
-                transaction_type=entry_tx,
-                quantity=total_qty,
-                shadow_mode=shadow_mode,
-                expected_price=ltp,
-                tick_size=tick_size,
-                lot_size=row.lot_size,
-                best_bid=quote.get("bid"),
-                best_ask=quote.get("ask"),
-            )
-            b_status, b_msg = confirm_order_fill(kite, order_id, shadow_mode=shadow_mode)
-            if b_status == "PENDING" and not shadow_mode:
-                log.warning("[%s] LiveExecutor entry order %s timed out PENDING; cancelling to prevent orphan fill", row.symbol, order_id)
-                b_status, b_msg = self._cancel_pending_order(kite, order_id, shadow_mode=False)
-        except Exception as e:
-            update_stockfut_order_intent(client_oid, status="FAILED", rejection_reason=str(e))
-            log.error("[%s] LiveExecutor entry order failed: %s", row.symbol, e)
-            return None
-
-        actual_lots = row.lots
-        if b_status not in ("COMPLETE", "SHADOW"):
-            filled_qty, avg_px = self._get_order_fill_details(
-                kite, order_id, ltp, shadow_mode=shadow_mode
-            )
-            if not shadow_mode and filled_qty > 0:
-                actual_lots = max(1, filled_qty // max(1, row.lot_size))
-                t1_lots, t2_lots = split_lots(actual_lots)
-                total_qty = filled_qty
-                fill_price = avg_px
-                update_stockfut_order_intent(
-                    client_oid,
-                    status="PARTIAL",
-                    broker_order_id=order_id,
-                    rejection_reason=f"PARTIAL_FILL_{filled_qty}:{b_msg}",
-                )
-                log.warning(
-                    "[%s] Entry order %s partially filled %d/%d; managing & protecting filled qty",
-                    row.symbol, order_id, filled_qty, row.lots * row.lot_size,
-                )
-            else:
-                update_stockfut_order_intent(client_oid, status=b_status, broker_order_id=order_id, rejection_reason=b_msg)
-                log.warning("[%s] LiveExecutor entry order %s not filled (%s: %s)", row.symbol, order_id, b_status, b_msg)
-                return None
-        else:
-            fill_price = self._get_fill_price(kite, order_id, ltp, shadow_mode=shadow_mode)
-            update_stockfut_order_intent(client_oid, status=b_status, broker_order_id=order_id)
-
-        # Attach OCO GTT protection (SL/T1 + SL/T2); emergency flatten on failure
-        atr_est = float(row.atr or abs(row.planned_entry - row.sl) or 1.0)
-        try:
-            gtt_ids = self._place_protection_gtts(
-                kite=kite,
-                symbol=row.symbol,
-                tradingsymbol=row.tradingsymbol,
-                exit_tx_type=exit_tx,
-                sl=row.sl,
-                t1=row.t1,
-                t2=row.t2,
-                t1_lots=t1_lots,
-                t2_lots=t2_lots,
-                lot_size=row.lot_size,
-                last_price=fill_price,
-                atr_est=atr_est,
-                shadow_mode=shadow_mode,
-            )
-        except Exception as gtt_exc:
-            log.critical("[%s] GTT protection failed after fill (%s); triggering EMERGENCY FLATTEN!", row.symbol, gtt_exc)
-            if not shadow_mode:
-                try:
-                    flat_id = place_kite_order(
-                        kite,
-                        symbol=row.symbol,
-                        exchange="NFO",
-                        tradingsymbol=row.tradingsymbol,
-                        transaction_type=exit_tx,
-                        quantity=total_qty,
-                        shadow_mode=False,
-                        expected_price=fill_price,
-                        tick_size=tick_size,
-                        lot_size=row.lot_size,
-                    )
-                    flat_status, flat_msg = confirm_order_fill(kite, flat_id, shadow_mode=False)
-                    if flat_status == "PENDING":
-                        flat_status, flat_msg = self._cancel_pending_order(kite, flat_id, shadow_mode=False)
-                    if flat_status != "COMPLETE":
-                        update_stockfut_order_intent(
-                            client_oid,
-                            status="UNPROTECTED_FLATTEN_FAILED",
-                            rejection_reason=f"{flat_status}: {flat_msg}",
-                        )
-                        log.critical(
-                            "[%s] EMERGENCY FLATTEN NOT COMPLETE (%s: %s) for qty=%d!",
-                            row.symbol, flat_status, flat_msg, total_qty,
-                        )
-                except Exception as flat_exc:
-                    update_stockfut_order_intent(
-                        client_oid,
-                        status="UNPROTECTED_FLATTEN_FAILED",
-                        rejection_reason=str(flat_exc),
-                    )
-                    log.critical("[%s] EMERGENCY FLATTEN FAILED: %s", row.symbol, flat_exc)
-            return None
-
-        mode_label = "SHADOW" if shadow_mode else "LIVE"
-        tag = order_tag or f"SF_{mode_label}_{row.symbol}"
-        trade_data = {
-            "symbol": row.symbol,
-            "tradingsymbol": row.tradingsymbol,
-            "expiry": row.expiry,
-            "side": row.side,
-            "lots": actual_lots,
-            "lot_size": row.lot_size,
-            "entry_price": fill_price,
-            "entry_time": now_iso,
-            "sl": row.sl,
-            "initial_sl": row.sl,
-            "t1": row.t1,
-            "t2": row.t2,
-            "t1_lots": t1_lots,
-            "t2_lots": t2_lots,
-            "remaining_qty": total_qty,
-            "gtt_ids": gtt_ids,
-            "status": "OPEN",
-            "snapshot_id": row.snapshot_id,
-            "mode": mode_label,
-            "order_tag": tag,
-        }
-        trade_id = insert_stockfut_trade(trade_data)
-        log.info(
-            "[%s] %s trade #%d entered (%s): %s %d lots @ ₹%.2f | GTTs=%s",
-            row.symbol, mode_label, trade_id, tag, row.side, row.lots, fill_price, gtt_ids,
+        now = asof or datetime.now(IST)
+        fill = self._submit(
+            kite, symbol=row.symbol, tradingsymbol=row.tradingsymbol,
+            side="BUY" if row.side == "LONG" else "SELL", quantity=row.lots * row.lot_size,
+            lot_size=row.lot_size, price=price, shadow_mode=shadow_mode,
+            recovery={"kind": "ENTRY", "row": asdict(row), "time": now.isoformat(), "order_tag": order_tag},
         )
+        if not fill or not fill["qty"]:
+            return None
+        return self._apply_entry_fill(kite, row, fill, now, order_tag, shadow_mode)
+
+    def _apply_entry_fill(
+        self, kite: Any, row: WatchRow, fill: Dict[str, Any], now: datetime,
+        order_tag: Optional[str], shadow_mode: bool,
+    ) -> Optional[int]:
+        lots = fill["qty"] // row.lot_size
+        t1_lots, t2_lots = split_lots(lots)
+        mode = "SHADOW" if shadow_mode else "LIVE"
+        trade = {
+            "symbol": row.symbol, "tradingsymbol": row.tradingsymbol, "expiry": row.expiry,
+            "side": row.side, "lots": lots, "lot_size": row.lot_size,
+            "entry_price": fill["price"], "entry_time": (fill.get("time") or now).isoformat(), "sl": row.sl,
+            "initial_sl": row.sl, "t1": row.t1, "t2": row.t2, "t1_lots": t1_lots,
+            "t2_lots": t2_lots, "remaining_qty": fill["qty"], "gtt_ids": [],
+            "status": "OPEN", "snapshot_id": row.snapshot_id, "mode": mode,
+            "order_tag": order_tag or f"SF_{mode}_{row.symbol}",
+        }
+        trade_id = insert_stockfut_trade(trade, order_intent_id=fill["intent_id"])
+        trade["id"] = trade_id
+        if not self._protect_trade(kite, trade, fill["price"], shadow_mode):
+            log.critical("[%s] STOCKFUT protection failed for #%d", row.symbol, trade_id)
+            if not shadow_mode and self.apply_exit(
+                trade_id, ExitDecision("EMERGENCY_FLATTEN", "EXIT_ALL", lots), {"price": fill["price"]}, now,
+            ):
+                return None
         log_stockfut_decision(
-            kind=f"{mode_label}_ENTRY",
-            symbol=row.symbol,
-            payload={
-                "trade_id": trade_id,
-                "broker_order_id": order_id,
-                "fill_price": fill_price,
-                "lots": row.lots,
-                "gtt_ids": gtt_ids,
-                "order_tag": tag,
-            },
+            kind=f"{mode}_ENTRY", symbol=row.symbol,
+            payload={"trade_id": trade_id, "broker_order_id": fill["order_id"],
+                     "fill_price": fill["price"], "lots": lots, "order_tag": trade["order_tag"]},
             snapshot_id=row.snapshot_id,
         )
         return trade_id
 
     def apply_exit(
-        self,
-        trade_id: int,
-        decision: ExitDecision,
-        quote: Dict[str, Any],
+        self, trade_id: int, decision: ExitDecision, quote: Dict[str, Any],
         asof: Optional[datetime] = None,
     ) -> bool:
-        """Execute broker exit or GTT update for an open LIVE/SHADOW trade.
-        Returns True if the trade was updated or closed, False otherwise.
-        """
-        from src.engine.live_trading import confirm_order_fill, place_kite_order
-
         trade = get_stockfut_trade_by_id(trade_id)
-        if not trade or trade.get("status") not in ("OPEN", "PARTIAL"):
+        if not trade or trade["status"] not in ("OPEN", "PARTIAL"):
             return False
-
+        if decision.action not in ("TIGHTEN_SL", "PARTIAL_T1", "EXIT_ALL"):
+            return False
         symbol = str(trade["symbol"])
-        trade_mode = str(trade.get("mode") or "LIVE").upper()
-        shadow_mode = trade_mode == "SHADOW"
-
+        tsym = str(trade["tradingsymbol"])
+        shadow_mode = trade["mode"] == "SHADOW"
         if not shadow_mode:
             auth = authorize_broker_execution(
-                symbol, operation="EXIT", scan_context={"strategy": "STOCKFUT", "asset_class": "STOCKFUT"}
+                symbol, operation="EXIT",
+                scan_context={"strategy": "STOCKFUT", "asset_class": "STOCKFUT", "expiry": trade["expiry"]},
             )
-            if not auth.is_authorized:
-                log.warning("[%s] LiveExecutor exit blocked by broker_gate (%s); keeping real trade #%d OPEN", symbol, auth.reason, trade_id)
+            if not auth.is_authorized or any(o["symbol"] == symbol for o in get_pending_stockfut_orders()):
                 return False
         kite = self._get_kite()
-        if not kite and not shadow_mode:
-            log.error("[%s] Kite client unavailable for LiveExecutor.apply_exit #%d", symbol, trade_id)
-            return False
-
-        now_dt = asof or datetime.now(IST)
-        now_iso = now_dt.isoformat()
-        ltp = float(quote.get("price") or 0.0)
-        side = str(trade.get("side", "LONG")).upper()
-        exit_tx = "SELL" if side == "LONG" else "BUY"
-        entry_price = float(trade["entry_price"])
+        remaining = int(trade["remaining_qty"])
         lot_size = int(trade["lot_size"])
-        initial_sl = float(trade.get("initial_sl") or trade["sl"])
-        initial_risk_per_share = abs(entry_price - initial_sl)
-        old_gtts = self._parse_gtt_ids(trade.get("gtt_ids"))
-
-        if decision.action == "TIGHTEN_SL" and decision.new_sl:
-            self._cancel_gtts(kite, old_gtts, shadow_mode=shadow_mode)
-            rem_lots = max(1, int(trade["remaining_qty"]) // lot_size)
-            try:
-                new_gtts = self._place_protection_gtts(
-                    kite=kite,
-                    symbol=symbol,
-                    tradingsymbol=trade["tradingsymbol"],
-                    exit_tx_type=exit_tx,
-                    sl=decision.new_sl,
-                    t1=float(trade["t1"]) if trade.get("status") == "OPEN" else 0.0,
-                    t2=float(trade["t2"]),
-                    t1_lots=int(trade.get("t1_lots") or 0) if trade.get("status") == "OPEN" else 0,
-                    t2_lots=rem_lots if trade.get("status") == "PARTIAL" else int(trade.get("t2_lots") or rem_lots),
-                    lot_size=lot_size,
-                    last_price=ltp or entry_price,
-                    atr_est=initial_risk_per_share or 1.0,
-                    shadow_mode=shadow_mode,
-                )
-            except Exception as g_exc:
-                log.critical("[%s] Failed placing tightened SL GTT for #%d (%s)", symbol, trade_id, g_exc)
-                update_stockfut_trade(trade_id, {"sl": decision.new_sl, "gtt_ids": []})
+        side = "SELL" if trade["side"] == "LONG" else "BUY"
+        expected_qty = remaining if side == "SELL" else -remaining
+        if not shadow_mode and self._get_live_broker_position_qty(kite, tsym) != expected_qty:
+            return False
+        old_ids = self._parse_gtt_ids(trade.get("gtt_ids"))
+        if not self._cancel_gtts(kite, old_ids, shadow_mode, symbol, cancel_working=decision.action == "EXIT_ALL"):
+            return False
+        update_stockfut_trade(trade_id, {"gtt_ids": []})
+        if not shadow_mode and self._get_live_broker_position_qty(kite, tsym) != expected_qty:
+            return False
+        price = float(quote.get("bid" if side == "SELL" else "ask") or quote.get("price") or trade["entry_price"])
+        if decision.action == "TIGHTEN_SL":
+            tightened = {**trade, "sl": self._tighten_sl_monotonically(trade["side"], trade["sl"], decision.new_sl)}
+            if self._protect_trade(kite, tightened, price, shadow_mode):
+                update_stockfut_trade(trade_id, {"sl": tightened["sl"]})
                 return True
-            update_stockfut_trade(trade_id, {"sl": decision.new_sl, "gtt_ids": new_gtts})
-            return True
-
-        if decision.action not in ("PARTIAL_T1", "EXIT_ALL"):
             return False
-
-        qty_to_close = (decision.lots * lot_size) if decision.action == "PARTIAL_T1" else int(trade["remaining_qty"])
-        if qty_to_close <= 0:
+        quantity = min(remaining, decision.lots * lot_size) if decision.action == "PARTIAL_T1" else remaining
+        if quantity <= 0:
             return False
-
-        if not shadow_mode:
-            broker_qty = self._get_live_broker_position_qty(kite, str(trade["tradingsymbol"]))
-            if broker_qty is None:
-                log.warning(
-                    "[%s] LiveExecutor aborting %s for #%d: broker position qty unavailable",
-                    symbol, decision.rule, trade_id,
-                )
-                return False
-            if broker_qty is not None:
-                same_dir = (side == "LONG" and broker_qty > 0) or (side == "SHORT" and broker_qty < 0)
-                if broker_qty == 0 or not same_dir:
-                    log.warning(
-                        "[%s] LiveExecutor skipping %s for #%d: broker already flat/opposite (qty=%d); syncing DB",
-                        symbol, decision.rule, trade_id, broker_qty,
-                    )
-                    self._cancel_gtts(kite, old_gtts, shadow_mode=False)
-                    close_qty = int(trade["remaining_qty"])
-                    close_lots = max(1, close_qty // max(1, lot_size))
-                    resolved_exit_px = self._resolve_triggered_gtt_price(kite, old_gtts, ltp or entry_price)
-                    tx_costs = calculate_transaction_costs(
-                        option_type="FUT",
-                        side=side,
-                        entry_premium=0.0,
-                        entry_underlying=entry_price,
-                        exit_premium=0.0,
-                        exit_underlying=resolved_exit_px,
-                        lot_size=lot_size,
-                        lots=close_lots,
-                        symbol=symbol,
-                    ) if close_qty > 0 else 0.0
-                    gross = (
-                        (resolved_exit_px - entry_price) * close_qty
-                        if side == "LONG"
-                        else (entry_price - resolved_exit_px) * close_qty
-                    ) if close_qty > 0 else 0.0
-                    total_gross = float(trade.get("gross_pnl", 0.0)) + gross
-                    total_tx = float(trade.get("tx_costs", 0.0)) + tx_costs
-                    total_net = total_gross - total_tx
-                    total_initial_risk = initial_risk_per_share * int(trade["lots"]) * lot_size
-                    pnl_r = round(total_net / total_initial_risk, 2) if total_initial_risk > 0 else 0.0
-                    close_stockfut_trade(
-                        trade_id=trade_id,
-                        exit_price=resolved_exit_px,
-                        exit_time=now_iso,
-                        exit_reason=f"RECONCILE_FLAT_{decision.rule}",
-                        pnl=round(total_net, 2),
-                        pnl_r=pnl_r,
-                        gross_pnl=round(total_gross, 2),
-                        tx_costs=round(total_tx, 2),
-                    )
-                    return True
-
-                abs_b_qty = abs(broker_qty)
-                if decision.action == "PARTIAL_T1":
-                    t2_target_qty = max(0, int(trade.get("t2_lots") or 0) * lot_size)
-                    if t2_target_qty > 0 and abs_b_qty <= t2_target_qty:
-                        log.info(
-                            "[%s] LiveExecutor #%d T1 already booked on broker (rem=%d); updating runner SL GTT only",
-                            symbol, trade_id, abs_b_qty,
-                        )
-                        self._cancel_gtts(kite, old_gtts, shadow_mode=False)
-                        booked_qty = max(0, int(trade["remaining_qty"]) - abs_b_qty)
-                        booked_lots = max(1, booked_qty // max(1, lot_size)) if booked_qty > 0 else 0
-                        t1_px = self._resolve_triggered_gtt_price(kite, old_gtts, ltp or float(trade.get("t1") or entry_price))
-                        t1_tx = calculate_transaction_costs(
-                            option_type="FUT",
-                            side=side,
-                            entry_premium=0.0,
-                            entry_underlying=entry_price,
-                            exit_premium=0.0,
-                            exit_underlying=t1_px,
-                            lot_size=lot_size,
-                            lots=booked_lots,
-                            symbol=symbol,
-                        ) if booked_qty > 0 else 0.0
-                        t1_gross = (
-                            (t1_px - entry_price) * booked_qty
-                            if side == "LONG"
-                            else (entry_price - t1_px) * booked_qty
-                        ) if booked_qty > 0 else 0.0
-
-                        new_sl = self._tighten_sl_monotonically(side, float(trade["sl"]), decision.new_sl)
-                        rem_lots = max(0, abs_b_qty // lot_size)
-                        try:
-                            new_gtts = self._place_protection_gtts(
-                                kite=kite,
-                                symbol=symbol,
-                                tradingsymbol=trade["tradingsymbol"],
-                                exit_tx_type=exit_tx,
-                                sl=new_sl,
-                                t1=0.0,
-                                t2=float(trade["t2"]),
-                                t1_lots=0,
-                                t2_lots=rem_lots,
-                                lot_size=lot_size,
-                                last_price=ltp or entry_price,
-                                atr_est=initial_risk_per_share or 1.0,
-                                shadow_mode=False,
-                            ) if rem_lots > 0 else []
-                        except Exception as g_exc:
-                            log.critical("[%s] Runner GTT placement failed after broker T1 partial for #%d: %s", symbol, trade_id, g_exc)
-                            new_gtts = []
-                        total_gross = float(trade.get("gross_pnl", 0.0)) + t1_gross
-                        total_tx = float(trade.get("tx_costs", 0.0)) + t1_tx
-                        update_stockfut_trade(trade_id, {
-                            "remaining_qty": abs_b_qty,
-                            "status": "PARTIAL",
-                            "sl": new_sl,
-                            "gtt_ids": new_gtts,
-                            "gross_pnl": round(total_gross, 2),
-                            "tx_costs": round(total_tx, 2),
-                            "pnl": round(total_gross - total_tx, 2),
-                        })
-                        return True
-                qty_to_close = min(qty_to_close, abs_b_qty)
-
-        self._cancel_gtts(kite, old_gtts, shadow_mode=shadow_mode)
-        tick_size = self._resolve_tick_size(str(trade["tradingsymbol"]))
-
-        def _rearm_on_abort() -> None:
-            if shadow_mode:
-                return
-            try:
-                b_qty = self._get_live_broker_position_qty(kite, str(trade["tradingsymbol"]))
-                if b_qty is not None and b_qty != 0:
-                    rem_lots_cur = max(1, abs(b_qty) // max(1, lot_size))
-                    is_open_state = str(trade.get("status", "OPEN")).upper() == "OPEN"
-                    t1_l = min(int(trade.get("t1_lots") or 0), rem_lots_cur) if is_open_state else 0
-                    t2_l = max(0, rem_lots_cur - t1_l)
-                    rearmed = self._place_protection_gtts(
-                        kite=kite,
-                        symbol=symbol,
-                        tradingsymbol=trade["tradingsymbol"],
-                        exit_tx_type=exit_tx,
-                        sl=float(trade["sl"]),
-                        t1=float(trade["t1"]) if (is_open_state and t1_l > 0) else 0.0,
-                        t2=float(trade["t2"]),
-                        t1_lots=t1_l,
-                        t2_lots=t2_l,
-                        lot_size=lot_size,
-                        last_price=ltp or entry_price,
-                        atr_est=initial_risk_per_share or 1.0,
-                        shadow_mode=False,
-                    )
-                    update_stockfut_trade(trade_id, {"gtt_ids": rearmed})
-            except Exception as rearm_err:
-                log.critical("[%s] Failed re-arming GTT after aborted exit #%d: %s", symbol, trade_id, rearm_err)
-
-        try:
-            oid = place_kite_order(
-                kite,
-                symbol=symbol,
-                exchange="NFO",
-                tradingsymbol=trade["tradingsymbol"],
-                transaction_type=exit_tx,
-                quantity=qty_to_close,
-                shadow_mode=shadow_mode,
-                expected_price=ltp or entry_price,
-                tick_size=tick_size,
-                lot_size=lot_size,
-                best_bid=quote.get("bid"),
-                best_ask=quote.get("ask"),
-            )
-            b_status, b_msg = confirm_order_fill(kite, oid, shadow_mode=shadow_mode)
-            if b_status == "PENDING" and not shadow_mode:
-                log.warning("[%s] Exit order %s timed out PENDING; cancelling and rechecking", symbol, oid)
-                b_status, b_msg = self._cancel_pending_order(kite, oid, shadow_mode=False)
-        except Exception as e:
-            log.error("[%s] LiveExecutor exit order failed for #%d: %s", symbol, trade_id, e)
-            _rearm_on_abort()
-            return False
-
-        if b_status not in ("COMPLETE", "SHADOW"):
-            log.warning("[%s] LiveExecutor exit order %s not filled (%s: %s)", symbol, oid, b_status, b_msg)
-            _rearm_on_abort()
-            return False
-
-        exit_price = self._get_fill_price(kite, oid, ltp or entry_price, shadow_mode=shadow_mode)
-        close_lots = max(1, qty_to_close // lot_size)
-        tx_costs = calculate_transaction_costs(
-            option_type="FUT",
-            side=side,
-            entry_premium=0.0,
-            entry_underlying=entry_price,
-            exit_premium=0.0,
-            exit_underlying=exit_price,
-            lot_size=lot_size,
-            lots=close_lots,
-            symbol=symbol,
+        fill = self._submit(
+            kite, symbol=symbol, tradingsymbol=tsym, side=side, quantity=quantity,
+            lot_size=lot_size, price=price, shadow_mode=shadow_mode,
+            recovery={"kind": "EXIT", "trade_id": trade_id, "decision": asdict(decision)},
         )
-        gross = (exit_price - entry_price) * qty_to_close if side == "LONG" else (entry_price - exit_price) * qty_to_close
+        if not fill:
+            return False
+        if not fill["qty"]:
+            self._protect_trade(kite, trade, price, shadow_mode)
+            return False
+        return self._apply_exit_fill(kite, trade, decision, fill, fill.get("time") or asof or datetime.now(IST), shadow_mode)
 
-        if decision.action == "PARTIAL_T1":
-            new_rem_qty = max(0, int(trade["remaining_qty"]) - qty_to_close)
-            total_gross = float(trade.get("gross_pnl", 0.0)) + gross
-            total_tx = float(trade.get("tx_costs", 0.0)) + tx_costs
-            total_net = total_gross - total_tx
-            if new_rem_qty <= 0:
-                total_initial_risk = initial_risk_per_share * int(trade["lots"]) * lot_size
-                pnl_r = round(total_net / total_initial_risk, 2) if total_initial_risk > 0 else 0.0
-                close_stockfut_trade(
-                    trade_id=trade_id,
-                    exit_price=exit_price,
-                    exit_time=now_iso,
-                    exit_reason=decision.rule,
-                    pnl=round(total_net, 2),
-                    pnl_r=pnl_r,
-                    gross_pnl=round(total_gross, 2),
-                    tx_costs=round(total_tx, 2),
-                )
-                return True
-
-            new_sl = self._tighten_sl_monotonically(side, float(trade["sl"]), decision.new_sl)
-            rem_lots = max(0, new_rem_qty // lot_size)
-            try:
-                new_gtts = self._place_protection_gtts(
-                    kite=kite,
-                    symbol=symbol,
-                    tradingsymbol=trade["tradingsymbol"],
-                    exit_tx_type=exit_tx,
-                    sl=new_sl,
-                    t1=0.0,
-                    t2=float(trade["t2"]),
-                    t1_lots=0,
-                    t2_lots=rem_lots,
-                    lot_size=lot_size,
-                    last_price=exit_price,
-                    atr_est=initial_risk_per_share or 1.0,
-                    shadow_mode=shadow_mode,
-                ) if rem_lots > 0 else []
-            except Exception as g_exc:
-                log.critical("[%s] Runner GTT placement failed after T1 partial for #%d: %s", symbol, trade_id, g_exc)
-                new_gtts = []
-            update_stockfut_trade(trade_id, {
-                "remaining_qty": new_rem_qty,
-                "status": "PARTIAL",
-                "sl": new_sl,
-                "gtt_ids": new_gtts,
-                "gross_pnl": round(total_gross, 2),
-                "tx_costs": round(total_tx, 2),
-                "pnl": round(total_net, 2),
-            })
-            return True
-        else:
-            total_gross = float(trade.get("gross_pnl", 0.0)) + gross
-            total_tx = float(trade.get("tx_costs", 0.0)) + tx_costs
-            total_net = total_gross - total_tx
-            total_initial_risk = initial_risk_per_share * int(trade["lots"]) * lot_size
-            pnl_r = round(total_net / total_initial_risk, 2) if total_initial_risk > 0 else 0.0
+    def _apply_exit_fill(
+        self, kite: Any, trade: Dict[str, Any], decision: ExitDecision,
+        fill: Dict[str, Any], asof: datetime, shadow_mode: bool,
+    ) -> bool:
+        trade_id = int(trade["id"])
+        lot_size = int(trade["lot_size"])
+        quantity, exit_price = fill["qty"], fill["price"]
+        remaining = int(trade["remaining_qty"]) - quantity
+        if remaining < 0:
+            log.critical("Exit fill exceeds STOCKFUT trade #%d remaining quantity", trade_id)
+            return False
+        entry = float(trade["entry_price"])
+        side = str(trade["side"])
+        costs = calculate_transaction_costs(
+            option_type="FUT", side=side, entry_premium=0.0, exit_premium=0.0,
+            entry_underlying=entry, exit_underlying=exit_price, lot_size=lot_size,
+            lots=max(1, quantity // lot_size), symbol=trade["symbol"],
+        )
+        gross = float(trade.get("gross_pnl") or 0) + (exit_price - entry) * quantity * (1 if side == "LONG" else -1)
+        costs += float(trade.get("tx_costs") or 0)
+        net = gross - costs
+        risk = abs(entry - float(trade["initial_sl"])) * int(trade["lots"]) * lot_size
+        if not remaining:
             close_stockfut_trade(
-                trade_id=trade_id,
-                exit_price=exit_price,
-                exit_time=now_iso,
-                exit_reason=decision.rule,
-                pnl=round(total_net, 2),
-                pnl_r=pnl_r,
-                gross_pnl=round(total_gross, 2),
-                tx_costs=round(total_tx, 2),
+                trade_id, exit_price, asof.isoformat(), decision.rule, round(net, 2),
+                round(net / risk, 2) if risk else 0.0, round(gross, 2), round(costs, 2),
+                order_intent_id=fill["intent_id"],
             )
             return True
+        t1_completed = decision.action == "PARTIAL_T1" and quantity == decision.lots * lot_size
+        sl = self._tighten_sl_monotonically(side, float(trade["sl"]), decision.new_sl) if t1_completed else trade["sl"]
+        updates = {
+            "remaining_qty": remaining, "status": "PARTIAL" if t1_completed else trade["status"],
+            "sl": sl, "gtt_ids": [], "pnl": round(net, 2), "gross_pnl": round(gross, 2),
+            "tx_costs": round(costs, 2),
+        }
+        update_stockfut_trade(trade_id, updates, order_intent_id=fill["intent_id"], asof=asof.isoformat())
+        expected_qty = remaining if side == "LONG" else -remaining
+        if shadow_mode or self._get_live_broker_position_qty(kite, str(trade["tradingsymbol"])) == expected_qty:
+            self._protect_trade(kite, {**trade, **updates}, exit_price, shadow_mode)
+        return True
 
 
 def journal_row(row: WatchRow, outcome: str, reason: str = "") -> None:

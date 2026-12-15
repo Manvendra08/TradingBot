@@ -180,3 +180,38 @@ def test_intraday_sl_breach_triggers_hard_stop_without_open_price():
     assert dec is not None
     assert dec.rule == "HARD_STOP"
     assert dec.action == "EXIT_ALL"
+
+
+def test_intraday_monitor_ignores_full_day_extremes(monkeypatch):
+    from src.stockfut import jobs
+
+    now = datetime(2026, 12, 15, 10, 0, tzinfo=IST)
+    trade = {
+        "id": 42, "symbol": "INFY", "tradingsymbol": "INFY26DECFUT", "mode": "PAPER",
+        "side": "LONG", "entry_price": 1000, "sl": 975, "t1": 1030, "t2": 1050,
+        "entry_time": now.replace(minute=0, hour=9).isoformat(), "remaining_qty": 400, "lot_size": 400,
+    }
+    quote = {"price": 1000, "ohlc": {"open": 970, "high": 1060, "low": 970}}
+    applied = []
+
+    class Executor:
+        def __init__(self, **kwargs):
+            pass
+
+        def apply_exit(self, trade_id, decision, **kwargs):
+            applied.append(decision.rule)
+            return False
+
+    class Client:
+        def get_futures_quotes(self, symbols):
+            return {symbols[0]: quote}
+
+    monkeypatch.setattr(jobs, "get_open_stockfut_trades", lambda: [trade])
+    monkeypatch.setattr(jobs, "get_kite_data_client", Client)
+    monkeypatch.setattr(jobs, "PaperExecutor", Executor)
+    monkeypatch.setattr(jobs, "LiveExecutor", Executor)
+    jobs._evaluate_intraday_paper_exits(now)
+    assert applied == []
+    quote["price"] = 970
+    jobs._evaluate_intraday_paper_exits(now)
+    assert applied == ["HARD_STOP"]

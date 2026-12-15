@@ -23,6 +23,8 @@ from src.models.schema import (
     log_stockfut_decision,
     update_stockfut_trade,
 )
+from config.runtime_config import load_runtime_config
+from src.stockfut.executor import LiveExecutor
 from src.stockfut.exits import resolve_trade_atr
 
 log = logging.getLogger("stockfut.reconcile")
@@ -92,6 +94,7 @@ class StockfutReconciler:
         Compare database open positions against Kite net positions.
         """
         report = ReconcileReport()
+        auto_fix_db = auto_fix_db and not load_runtime_config().get("live_shadow_mode", True)
         k = self.kite_client.kite
         if not k:
             log.warning("Kite client unavailable for stockfut reconciliation; assuming clean")
@@ -99,8 +102,11 @@ class StockfutReconciler:
             return report
 
         try:
+            pending_contracts = (
+                LiveExecutor(kite_client=self.kite_client).recover_orders(k, datetime.now(IST))
+                if auto_fix_db else set()
+            )
             positions_data = k.positions()
-            net_positions = positions_data.get("net", []) if isinstance(positions_data, dict) else []
         except Exception as e:
             log.error("Failed fetching broker positions: %s", e)
             report.is_clean = False
@@ -124,12 +130,19 @@ class StockfutReconciler:
             report.summary = f"UNRELIABLE_SNAPSHOT: {snap_reason}"
             return report
         net_positions = positions_data.get("net", [])
+        if pending_contracts:
+            report.is_clean = False
+            log.warning("[RECONCILE] Unresolved STOCKFUT orders for %s", ", ".join(sorted(pending_contracts)))
 
         # Filter broker positions to NFO stock futures only
         broker_fut_map = extract_nfo_stockfut_positions(net_positions)
+        flat_contracts = {
+            str(p["tradingsymbol"]).upper() for p in net_positions
+            if p.get("exchange") == "NFO" and p.get("product") == "NRML"
+            and p.get("quantity") == 0
+        }
 
         # Case 1: DB says OPEN, but Broker is FLAT
-        from src.stockfut.executor import LiveExecutor
 
         # Snapshot Kite GTTs once when available to resolve fills and verify SL/target sync
         gtt_by_id: Dict[str, Dict[str, Any]] = {}
@@ -146,12 +159,20 @@ class StockfutReconciler:
                 log.warning("[RECONCILE] Failed fetching Kite GTT list: %s", g_list_exc)
 
         for tsym, trade in db_fut_map.items():
+            if tsym in pending_contracts:
+                report.is_clean = False
+                continue
             if tsym not in broker_fut_map:
                 report.db_open_broker_flat.append(trade)
                 report.is_clean = False
-                log.warning("[RECONCILE] DB trade #%d (%s) open but broker is FLAT", trade["id"], tsym)
-                if auto_fix_db:
+                log.warning("[RECONCILE] Open DB trade #%d (%s) missing from nonzero broker positions", trade["id"], tsym)
+                if auto_fix_db and tsym in flat_contracts:
+                    lex_flat = LiveExecutor(kite_client=self.kite_client)
+                    if lex_flat._get_live_broker_position_qty(k, tsym) != 0:
+                        continue
                     gids = LiveExecutor._parse_gtt_ids(trade.get("gtt_ids"))
+                    if not lex_flat._cancel_gtts(k, gids, shadow_mode=False, symbol=str(trade["symbol"])):
+                        continue
                     entry_px = float(trade.get("entry_price") or 0.0)
                     fallback_px = entry_px
                     try:
@@ -164,14 +185,6 @@ class StockfutReconciler:
                     exit_px = LiveExecutor._resolve_triggered_gtt_price(
                         k, gids, fallback_px, gtt_cache=gtt_by_id
                     )
-                    if gids:
-                        from src.engine.live_trading import cancel_kite_gtt
-                        for gid in gids:
-                            try:
-                                cancel_kite_gtt(k, str(gid), shadow_mode=False)
-                            except Exception as g_exc:
-                                log.debug("[RECONCILE] Failed cancelling orphan GTT %s: %s", gid, g_exc)
-
                     side = str(trade.get("side", "LONG")).upper()
                     lot_size = int(trade.get("lot_size") or 1)
                     rem_qty = int(trade.get("remaining_qty") or 0)
@@ -225,8 +238,14 @@ class StockfutReconciler:
         # Case 3: Both open — sync quantity, T1 partial fills, tightened runner SL, and GTT protection
         lex: Optional[LiveExecutor] = None
         for tsym in set(db_fut_map.keys()).intersection(broker_fut_map.keys()):
+            if tsym in pending_contracts:
+                report.is_clean = False
+                continue
             trade = db_fut_map[tsym]
             b_pos = broker_fut_map[tsym]
+            if b_pos.get("product") != "NRML":
+                report.is_clean = False
+                continue
 
             db_qty = int(trade.get("remaining_qty", 0))
             b_qty = abs(int(b_pos.get("quantity", 0)))
@@ -234,6 +253,10 @@ class StockfutReconciler:
             total_qty = int(trade.get("lots") or 1) * lot_size
             side = str(trade.get("side", "LONG")).upper()
             is_long = side in ("LONG", "BUY")
+            if (int(b_pos["quantity"]) > 0) != is_long:
+                report.is_clean = False
+                log.critical("[RECONCILE] Opposite broker position for %s", tsym)
+                continue
             entry_px = float(trade.get("entry_price") or 0.0)
             initial_sl = float(trade.get("initial_sl") or trade.get("sl") or entry_px)
             cur_sl = float(trade.get("sl") or initial_sl)
@@ -257,6 +280,10 @@ class StockfutReconciler:
                 log.warning("[RECONCILE] Quantity mismatch for %s: DB=%d, Broker=%d", tsym, db_qty, b_qty)
 
                 if auto_fix_db:
+                    if lex is None:
+                        lex = LiveExecutor(kite_client=self.kite_client)
+                    if lex._get_live_broker_position_qty(k, tsym) != int(b_pos["quantity"]):
+                        continue
                     updates: Dict[str, Any] = {"remaining_qty": b_qty}
                     eff_qty = b_qty
 
@@ -317,8 +344,6 @@ class StockfutReconciler:
                         needs_gtt_resync = True
 
                     if needs_gtt_resync:
-                        if lex is None:
-                            lex = LiveExecutor(kite_client=self.kite_client)
                         last_px = float(b_pos.get("last_price") or fill_px or entry_px)
                         new_gtts, gtt_err = self._rearm_trade_gtts(
                             lex=lex,
@@ -513,21 +538,11 @@ class StockfutReconciler:
     ) -> Tuple[List[str], Optional[str]]:
         """Cancel stale/orphaned GTTs for tsym and place fresh aligned OCO GTTs when bracket is valid."""
         to_cancel = list(dict.fromkeys(str(g) for g in gids if g))
-        for gid, g in gtt_by_id.items():
-            if (
-                str(g.get("status") or "").lower() == "active"
-                and str((g.get("condition") or {}).get("tradingsymbol") or "").upper() == tsym.upper()
-                and gid not in to_cancel
-            ):
-                to_cancel.append(gid)
         is_shadow = str(trade.get("mode") or "").upper() == "SHADOW"
-        if to_cancel:
-            lex._cancel_gtts(k, to_cancel, shadow_mode=is_shadow, symbol=str(trade.get("symbol") or ""))
-
         lot_size = int(trade.get("lot_size") or 1)
-        rem_lots = max(0, eff_qty // max(1, lot_size))
-        if rem_lots <= 0:
-            return [], None
+        rem_lots, odd_qty = divmod(eff_qty, lot_size)
+        if rem_lots <= 0 or odd_qty:
+            return gids, "INVALID_PROTECTION_QUANTITY"
 
         side = str(trade.get("side", "LONG")).upper()
         is_long = side in ("LONG", "BUY")
@@ -547,7 +562,7 @@ class StockfutReconciler:
                     "[RECONCILE] Skipping runner GTT for #%d (%s): last_px=%.2f outside [sl=%.2f, t2=%.2f]",
                     trade["id"], tsym, last_px, eff_sl, t2,
                 )
-                return [], "PRICE_OUTSIDE_RUNNER_GTT_BRACKET"
+                return gids, "PRICE_OUTSIDE_RUNNER_GTT_BRACKET"
             t1_arg, t2_arg, t1_l, t2_l = 0.0, t2, 0, rem_lots
         else:
             raw_t1_l = int(trade.get("t1_lots") or (rem_lots // 2))
@@ -558,8 +573,23 @@ class StockfutReconciler:
                     "[RECONCILE] Skipping OPEN GTT for #%d (%s): last_px=%.2f outside SL/target bracket (sl=%.2f, t1=%.2f, t2=%.2f)",
                     trade["id"], tsym, last_px, eff_sl, t1, t2,
                 )
-                return [], "PRICE_OUTSIDE_GTT_BRACKET"
+                return gids, "PRICE_OUTSIDE_GTT_BRACKET"
+            if t1_l + t2_l < rem_lots:
+                t1_l = rem_lots
             t1_arg, t2_arg = t1, t2
+
+        if to_cancel and not lex._cancel_gtts(
+            k, to_cancel, shadow_mode=is_shadow, symbol=str(trade.get("symbol") or "")
+        ):
+            return gids, "GTT_CANCEL_UNCONFIRMED"
+        update_stockfut_trade(trade["id"], {"gtt_ids": []})
+        if not is_shadow and lex._get_live_broker_position_qty(k, tsym) != (eff_qty if is_long else -eff_qty):
+            return [], "POSITION_CHANGED_AFTER_GTT_CANCEL"
+        saved_ids: List[str] = []
+
+        def save_ids(ids: List[str]) -> None:
+            saved_ids[:] = ids
+            update_stockfut_trade(trade["id"], {"gtt_ids": ids})
 
         try:
             new_gtts = lex._place_protection_gtts(
@@ -576,11 +606,12 @@ class StockfutReconciler:
                 last_price=last_px,
                 atr_est=atr_est,
                 shadow_mode=is_shadow,
+                save_ids=save_ids,
             )
             return new_gtts, None
         except Exception as g_exc:
             log.warning("[RECONCILE] Runner GTT update failed for #%d (%s): %s", trade["id"], tsym, g_exc)
-            return [], f"GTT_PLACE_FAILED:{g_exc}"
+            return saved_ids, f"GTT_PLACE_FAILED:{g_exc}"
 
 
 def reconcile_startup() -> ReconcileReport:

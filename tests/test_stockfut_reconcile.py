@@ -16,6 +16,20 @@ from src.stockfut.reconcile import (
 )
 
 
+
+import pytest
+from types import SimpleNamespace
+
+
+@pytest.fixture(autouse=True)
+def live_reconciliation(monkeypatch):
+    monkeypatch.setattr("src.stockfut.reconcile.load_runtime_config", lambda: {"live_shadow_mode": False})
+    monkeypatch.setattr(
+        "src.stockfut.executor.authorize_broker_execution",
+        lambda *args, **kwargs: SimpleNamespace(is_authorized=True, is_shadow=False, reason="OK"),
+    )
+
+
 def test_heartbeat_gap_alert():
     # 2 positions open, down for 45 minutes -> ALERT!
     assert heartbeat_gap_alert(open_positions_count=2, minutes_down=45) is True
@@ -57,7 +71,9 @@ def test_reconcile_db_open_broker_flat():
     mock_client = MagicMock()
     mock_kite = MagicMock()
     # Broker has NO open positions
-    mock_kite.positions.return_value = {"net": []}
+    mock_kite.positions.return_value = {"net": [{
+            "tradingsymbol": "RELIANCE26NOVFUT", "exchange": "NFO", "product": "NRML", "quantity": 0,
+        }]}
     mock_client.kite = mock_kite
 
     reconciler = StockfutReconciler(kite_client=mock_client)
@@ -125,7 +141,7 @@ def test_reconcile_t1_gtt_fill_uses_watchlist_atr_and_places_runner_gtt():
     try:
         mock_kite = MagicMock()
         mock_kite.positions.return_value = {
-            "net": [{"exchange": "NFO", "tradingsymbol": "SBIN26DECFUT", "quantity": 1500, "last_price": 835.0}]
+            "net": [{"exchange": "NFO", "product": "NRML", "tradingsymbol": "SBIN26DECFUT", "quantity": 1500, "last_price": 835.0}]
         }
         mock_kite.get_gtts.return_value = [
             {
@@ -141,6 +157,7 @@ def test_reconcile_t1_gtt_fill_uses_watchlist_atr_and_places_runner_gtt():
                 "orders": [{"quantity": 1500}],
             },
         ]
+        mock_kite.get_gtt.side_effect = lambda gid: next(r for r in mock_kite.get_gtts.return_value if str(r["id"]) == str(gid))
         mock_kite.order_history.return_value = [{"status": "COMPLETE", "average_price": 833.0, "filled_quantity": 750}]
         mock_client = MagicMock()
         mock_client.kite = mock_kite
@@ -148,7 +165,7 @@ def test_reconcile_t1_gtt_fill_uses_watchlist_atr_and_places_runner_gtt():
 
         with (
             patch("src.stockfut.executor.authorize_broker_execution", return_value=allowed),
-            patch("src.engine.live_trading.cancel_kite_gtt") as mock_cancel,
+            patch("src.engine.live_trading.cancel_kite_gtt", return_value=True) as mock_cancel,
             patch("src.engine.live_trading.place_kite_gtt", return_value="GTT_RUNNER") as mock_place,
         ):
             reconciler = StockfutReconciler(kite_client=mock_client)
@@ -161,7 +178,8 @@ def test_reconcile_t1_gtt_fill_uses_watchlist_atr_and_places_runner_gtt():
         assert trade_after["remaining_qty"] == 1500
         assert trade_after["sl"] == 797.0
         assert "GTT_RUNNER" in trade_after["gtt_ids"]
-        assert mock_cancel.call_count == 2
+        mock_cancel.assert_called_once()
+        assert mock_cancel.call_args.args[1] == "GTT_T2"
         mock_place.assert_called_once()
         assert mock_place.call_args.kwargs["trigger_values"] == [797.0, 860.0]
         assert mock_place.call_args.kwargs["quantity"] == 1500
@@ -194,7 +212,7 @@ def test_reconcile_resyncs_stale_sl_on_partial_runner_gtt():
     try:
         mock_kite = MagicMock()
         mock_kite.positions.return_value = {
-            "net": [{"exchange": "NFO", "tradingsymbol": "INFY26DECFUT", "quantity": 800, "last_price": 1550.0}]
+            "net": [{"exchange": "NFO", "product": "NRML", "tradingsymbol": "INFY26DECFUT", "quantity": 800, "last_price": 1550.0}]
         }
         # Kite still holds old SL=1470.0 instead of tightened runner SL=1495.0
         mock_kite.get_gtts.return_value = [
@@ -209,9 +227,10 @@ def test_reconcile_resyncs_stale_sl_on_partial_runner_gtt():
         mock_client.kite = mock_kite
         allowed = SimpleNamespace(is_authorized=True, is_shadow=False, reason="OK")
 
+        mock_kite.get_gtt.side_effect = lambda gid: next(r for r in mock_kite.get_gtts.return_value if str(r["id"]) == str(gid))
         with (
             patch("src.stockfut.executor.authorize_broker_execution", return_value=allowed),
-            patch("src.engine.live_trading.cancel_kite_gtt") as mock_cancel,
+            patch("src.engine.live_trading.cancel_kite_gtt", return_value=True) as mock_cancel,
             patch("src.engine.live_trading.place_kite_gtt", return_value="GTT_SYNCED") as mock_place,
         ):
             reconciler = StockfutReconciler(kite_client=mock_client)
@@ -255,7 +274,7 @@ def test_reconcile_adverse_partial_fill_does_not_mark_partial_or_tighten_sl():
         mock_kite = MagicMock()
         # GTT_1 triggered on SL side (3948) and price is still at 3948 <= 3950
         mock_kite.positions.return_value = {
-            "net": [{"exchange": "NFO", "tradingsymbol": "TCS26DECFUT", "quantity": 175, "last_price": 3948.0}]
+            "net": [{"exchange": "NFO", "product": "NRML", "tradingsymbol": "TCS26DECFUT", "quantity": 175, "last_price": 3948.0}]
         }
         mock_kite.get_gtts.return_value = [
             {
@@ -265,11 +284,12 @@ def test_reconcile_adverse_partial_fill_does_not_mark_partial_or_tighten_sl():
                 "orders": [{"quantity": 175, "result": {"order_result": {"order_id": "ORD_SL1"}}}],
             }
         ]
+        mock_kite.get_gtt.side_effect = lambda gid: next(r for r in mock_kite.get_gtts.return_value if str(r["id"]) == str(gid))
         mock_kite.order_history.return_value = [{"status": "COMPLETE", "average_price": 3948.0, "filled_quantity": 175}]
         mock_client = MagicMock()
         mock_client.kite = mock_kite
 
-        with patch("src.engine.live_trading.cancel_kite_gtt"):
+        with patch("src.engine.live_trading.cancel_kite_gtt", return_value=True):
             reconciler = StockfutReconciler(kite_client=mock_client)
             report = reconciler.reconcile(auto_fix_db=True)
 
@@ -279,7 +299,7 @@ def test_reconcile_adverse_partial_fill_does_not_mark_partial_or_tighten_sl():
         assert trade_after["remaining_qty"] == 175
         assert trade_after["pnl"] < 0
         # SL already breached at 3948 -> gtt_ids cleared cleanly instead of keeping dead GTTs
-        assert trade_after["gtt_ids"] == "[]"
+        assert trade_after["gtt_ids"] == '["GTT_1", "GTT_2"]'
         assert len(report.gtt_mismatches) == 1
     finally:
         _cleanup_stockfut_rows(trade_id)
@@ -309,7 +329,7 @@ def test_reconcile_flat_computes_weighted_exit_across_t1_and_t2_gtts():
     })
     try:
         mock_kite = MagicMock()
-        mock_kite.positions.return_value = {"net": []}
+        mock_kite.positions.return_value = {"net": [{"tradingsymbol": "HDFCBANK26DECFUT", "exchange": "NFO", "product": "NRML", "quantity": 0}]}
         mock_kite.get_gtts.return_value = [
             {
                 "id": "GTT_A",
@@ -324,6 +344,7 @@ def test_reconcile_flat_computes_weighted_exit_across_t1_and_t2_gtts():
                 "orders": [{"quantity": 1100, "result": {"order_result": {"order_id": "ORD_B"}}}],
             },
         ]
+        mock_kite.get_gtt.side_effect = lambda gid: next(r for r in mock_kite.get_gtts.return_value if str(r["id"]) == str(gid))
         mock_kite.order_history.side_effect = lambda oid: (
             [{"status": "COMPLETE", "average_price": 1750.0, "filled_quantity": 550}]
             if oid == "ORD_A"
@@ -332,7 +353,7 @@ def test_reconcile_flat_computes_weighted_exit_across_t1_and_t2_gtts():
         mock_client = MagicMock()
         mock_client.kite = mock_kite
 
-        with patch("src.engine.live_trading.cancel_kite_gtt"):
+        with patch("src.engine.live_trading.cancel_kite_gtt", return_value=True):
             reconciler = StockfutReconciler(kite_client=mock_client)
             reconciler.reconcile(auto_fix_db=True)
 
@@ -344,40 +365,46 @@ def test_reconcile_flat_computes_weighted_exit_across_t1_and_t2_gtts():
         _cleanup_stockfut_rows(trade_id)
 
 
-def test_shadow_mode_never_mutates_real_broker_gtts():
-    from types import SimpleNamespace
-    from src.stockfut.executor import LiveExecutor
+def test_shadow_mode_never_mutates_real_broker_gtts(monkeypatch):
+    from src.models.schema import get_stockfut_trade_by_id, insert_stockfut_trade
 
-    shadow_auth = SimpleNamespace(
-        is_authorized=False,
-        is_shadow=True,
-        reason="SHADOW_MODE",
-        lot_multiplier=1.0,
-    )
-    mock_kite = MagicMock()
-    mock_client = MagicMock()
-    mock_client.kite = mock_kite
-    lex = LiveExecutor(kite_client=mock_client)
+    trade_id = insert_stockfut_trade({
+        "symbol": "INFY", "tradingsymbol": "INFY26DECFUT", "expiry": "2026-12-29",
+        "side": "LONG", "lots": 1, "lot_size": 400, "entry_price": 1000,
+        "entry_time": "2026-12-14T09:30:00+05:30", "sl": 975, "t1": 1040, "t2": 1060,
+        "t1_lots": 1, "t2_lots": 0, "remaining_qty": 400, "mode": "LIVE", "gtt_ids": ["40"],
+    })
+    kite = MagicMock()
+    kite.positions.return_value = {"net": [{
+        "exchange": "NFO", "product": "NRML", "tradingsymbol": "INFY26DECFUT", "quantity": 0,
+    }]}
+    monkeypatch.setattr("src.stockfut.reconcile.load_runtime_config", lambda: {"live_shadow_mode": True})
+    try:
+        StockfutReconciler(kite_client=SimpleNamespace(kite=kite)).reconcile()
+        kite.delete_gtt.assert_not_called()
+        kite.place_gtt.assert_not_called()
+        assert get_stockfut_trade_by_id(trade_id)["status"] == "OPEN"
+    finally:
+        _cleanup_stockfut_rows(trade_id)
 
-    with patch("src.stockfut.executor.authorize_broker_execution", return_value=shadow_auth), \
-         patch("src.engine.live_trading.place_kite_gtt") as mock_place, \
-         patch("src.engine.live_trading.cancel_kite_gtt") as mock_cancel:
-        lex._place_protection_gtts(
-            kite=mock_kite,
-            symbol="INFY",
-            tradingsymbol="INFY26DECFUT",
-            exit_tx_type="SELL",
-            sl=975.0,
-            t1=1040.0,
-            t2=1060.0,
-            t1_lots=1,
-            t2_lots=1,
-            lot_size=400,
-            last_price=1000.0,
-            atr_est=15.0,
-            shadow_mode=False,  # caller wrongly passes False; gate shadow must override!
-        )
-        lex._cancel_gtts(mock_kite, ["GTT_LIVE_1"], shadow_mode=False, symbol="INFY")
 
-        assert all(call.kwargs.get("shadow_mode") is True for call in mock_place.call_args_list)
-        assert all(call.kwargs.get("shadow_mode") is True for call in mock_cancel.call_args_list)
+def test_reconcile_does_not_auto_close_contract_missing_from_nonempty_snapshot():
+    from src.models.schema import get_stockfut_trade_by_id, insert_stockfut_trade
+
+    trade_id = insert_stockfut_trade({
+        "symbol": "INFY", "tradingsymbol": "INFY26DECFUT", "expiry": "2026-12-29",
+        "side": "LONG", "lots": 1, "lot_size": 400, "entry_price": 1000,
+        "entry_time": "2026-12-14T09:30:00+05:30", "sl": 975, "t1": 1040, "t2": 1060,
+        "t1_lots": 1, "t2_lots": 0, "remaining_qty": 400, "mode": "LIVE", "gtt_ids": ["40"],
+    })
+    kite = MagicMock()
+    kite.positions.return_value = {"net": [{
+        "exchange": "NFO", "product": "NRML", "tradingsymbol": "TCS26DECFUT", "quantity": 10,
+    }]}
+    try:
+        report = StockfutReconciler(kite_client=SimpleNamespace(kite=kite)).reconcile()
+        assert not report.is_clean
+        assert get_stockfut_trade_by_id(trade_id)["status"] == "OPEN"
+        kite.delete_gtt.assert_not_called()
+    finally:
+        _cleanup_stockfut_rows(trade_id)

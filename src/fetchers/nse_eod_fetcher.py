@@ -12,6 +12,8 @@ import csv
 import io
 import json
 import logging
+import math
+import zipfile
 from datetime import datetime, date, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
@@ -50,7 +52,7 @@ class NseEodFetcher:
             self._session.headers.update(self.HEADERS)
         return self._session
 
-    def fetch_ban_list(self) -> Set[str]:
+    def fetch_ban_list(self, *, require_current: bool = False) -> Set[str]:
         """
         Fetch securities currently in the F&O ban period.
         Returns a set of uppercase equity symbols (e.g. {'IDEA', 'SAIL'}).
@@ -101,7 +103,9 @@ class NseEodFetcher:
             if resp.status_code == 200:
                 data = resp.json()
                 banned = set()
-                items = data if isinstance(data, list) else data.get("secBanList", data.get("data", []))
+                items = data if isinstance(data, list) else data.get("secBanList", data.get("data"))
+                if not isinstance(items, list):
+                    raise ValueError("NSE response has no ban list")
                 for item in items:
                     sym = item if isinstance(item, str) else item.get("symbol", item.get("secName", ""))
                     sym_clean = str(sym).strip().upper()
@@ -117,6 +121,9 @@ class NseEodFetcher:
         except Exception as e:
             log.warning("Failed fetching ban list from nseindia api: %s", e)
 
+        if require_current:
+            raise FetchError("Current NSE ban list unavailable")
+
         # 3. Fallback: Check for any existing recent cache file
         for p in sorted(CACHE_DIR.glob("ban_list_*.json"), reverse=True):
             try:
@@ -128,12 +135,13 @@ class NseEodFetcher:
         log.warning("Ban list could not be fetched; defaulting to empty ban set")
         return set()
 
-    def fetch_mwpl(self) -> Dict[str, float]:
+    def fetch_mwpl(self, *, require_current: bool = False) -> Dict[str, float]:
         """
         Fetch MWPL (Market-Wide Position Limit) utilization percentages.
         Returns dict: { 'RELIANCE': 45.2, 'IDEA': 88.6 }
         """
-        cache_file = CACHE_DIR / f"mwpl_{datetime.now(IST).strftime('%Y%m%d')}.json"
+        today = datetime.now(IST).date()
+        cache_file = CACHE_DIR / f"mwpl_verified_{today:%Y%m%d}.json"
         if cache_file.exists():
             try:
                 with open(cache_file, "r", encoding="utf-8") as f:
@@ -155,9 +163,15 @@ class NseEodFetcher:
                 mwpl_dict: Dict[str, float] = {}
                 for item in data.get("data", []):
                     sym = str(item.get("symbol") or "").strip().upper()
-                    mwpl_pct = float(item.get("mwplPercentage") or item.get("meta", {}).get("mwpl", 0.0))
-                    if sym:
-                        mwpl_dict[sym] = round(mwpl_pct, 2)
+                    raw_pct = item.get("mwplPercentage")
+                    if raw_pct is None:
+                        raw_pct = (item.get("meta") or {}).get("mwpl")
+                    if sym and raw_pct is not None:
+                        mwpl_pct = float(raw_pct)
+                        if math.isfinite(mwpl_pct) and mwpl_pct >= 0:
+                            mwpl_dict[sym] = round(mwpl_pct, 2)
+                if not mwpl_dict:
+                    raise ValueError("NSE response has no MWPL utilization values")
 
                 try:
                     with open(cache_file, "w", encoding="utf-8") as f:
@@ -167,6 +181,17 @@ class NseEodFetcher:
                 return mwpl_dict
         except Exception as e:
             log.warning("MWPL fetch failed (%s); checking cache fallback", e)
+
+        try:
+            mwpl = self._fetch_report_mwpl(today)
+        except (requests.RequestException, ValueError, zipfile.BadZipFile, StopIteration) as exc:
+            log.warning("Published NSE MWPL unavailable: %s", exc)
+        else:
+            # The previous session report can be used until today's report is published.
+            return mwpl
+
+        if require_current:
+            raise FetchError("Current NSE MWPL unavailable")
 
         # Cache fallback
         for p in sorted(CACHE_DIR.glob("mwpl_*.json"), reverse=True):
@@ -179,7 +204,41 @@ class NseEodFetcher:
         log.warning("MWPL data unavailable; defaulting to empty MWPL map")
         return {}
 
-    def fetch_events(self, days: int = 7) -> Dict[str, List[str]]:
+    def _fetch_report_mwpl(self, today: date) -> Dict[str, float]:
+        from config.holidays import get_nse_holidays
+
+        previous = today - timedelta(days=1)
+        while previous.weekday() >= 5 or previous in get_nse_holidays(previous.year):
+            previous -= timedelta(days=1)
+        base = "https://nsearchives.nseindia.com/archives/nsccl/mwpl/"
+        report_days = (today, previous) if datetime.now(IST).hour >= 16 else (previous,)
+        for day in report_days:
+            response = requests.get(
+                f"{base}combineoi_{day:%d%m%Y}.zip", headers=self.HEADERS, timeout=self.timeout
+            )
+            if not response.ok:
+                continue
+            mwpl: Dict[str, float] = {}
+            with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+                name = next(n for n in archive.namelist() if n.lower().endswith(".csv"))
+                with archive.open(name) as stream:
+                    reader = csv.DictReader(io.TextIOWrapper(stream, encoding="utf-8-sig"), skipinitialspace=True)
+                    for row in reader:
+                        if str(row.get("Date") or "").upper() != day.strftime("%d-%b-%Y").upper():
+                            continue
+                        symbol = str(row.get("NSE Symbol") or "").strip().upper()
+                        try:
+                            limit = float(row["MWPL"])
+                            oi = float(row["Future Equivalent Open Interest"])
+                        except (KeyError, TypeError, ValueError):
+                            continue
+                        if symbol and limit > 0 and math.isfinite(oi) and oi >= 0:
+                            mwpl[symbol] = round(100 * oi / limit, 2)
+            if mwpl:
+                return mwpl
+        raise ValueError("Expected NSE MWPL reports are missing or invalid")
+
+    def fetch_events(self, days: int = 7, *, require_current: bool = False) -> Dict[str, List[str]]:
         """
         Fetch corporate actions / board meetings within the specified number of calendar/trading days.
         Returns dict: { 'INFY': ['BOARD_MEETING_RESULTS_2026-11-28', 'EX_DIVIDEND_2026-11-27'] }
@@ -209,7 +268,10 @@ class NseEodFetcher:
             if resp.status_code == 200:
                 data = resp.json()
                 events_dict: Dict[str, List[str]] = {}
-                for item in (data if isinstance(data, list) else data.get("data", [])):
+                items = data if isinstance(data, list) else data.get("data")
+                if not isinstance(items, list):
+                    raise ValueError("NSE response has no event list")
+                for item in items:
                     sym = str(item.get("symbol") or "").strip().upper()
                     desc = str(item.get("purpose") or item.get("desc") or "EVENT").strip().upper()
                     ev_date = str(item.get("date") or "").strip()
@@ -224,6 +286,9 @@ class NseEodFetcher:
                 return events_dict
         except Exception as e:
             log.warning("Corporate events fetch failed (%s); checking cache fallback", e)
+
+        if require_current:
+            raise FetchError("Current NSE events unavailable")
 
         # Cache fallback
         for p in sorted(CACHE_DIR.glob("events_*.json"), reverse=True):
@@ -241,13 +306,13 @@ class NseEodFetcher:
 _default_fetcher = NseEodFetcher()
 
 
-def fetch_ban_list() -> Set[str]:
-    return _default_fetcher.fetch_ban_list()
+def fetch_ban_list(*, require_current: bool = False) -> Set[str]:
+    return _default_fetcher.fetch_ban_list(require_current=require_current)
 
 
-def fetch_mwpl() -> Dict[str, float]:
-    return _default_fetcher.fetch_mwpl()
+def fetch_mwpl(*, require_current: bool = False) -> Dict[str, float]:
+    return _default_fetcher.fetch_mwpl(require_current=require_current)
 
 
-def fetch_events(days: int = 7) -> Dict[str, List[str]]:
-    return _default_fetcher.fetch_events(days=days)
+def fetch_events(days: int = 7, *, require_current: bool = False) -> Dict[str, List[str]]:
+    return _default_fetcher.fetch_events(days=days, require_current=require_current)

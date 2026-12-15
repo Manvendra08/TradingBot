@@ -32,13 +32,16 @@ class Contract:
 
 
 def count_trading_sessions(start_date: date, end_date: date) -> int:
-    """Count Monday-Friday weekdays between start_date and end_date (inclusive of end_date)."""
+    """Count NSE sessions between start_date and end_date (inclusive of end_date)."""
+    from config.holidays import get_nse_holidays
+
     if start_date >= end_date:
         return 0
+    holidays = get_nse_holidays()
     cur = start_date + timedelta(days=1)
     sessions = 0
     while cur <= end_date:
-        if cur.weekday() < 5:  # Monday to Friday
+        if cur.weekday() < 5 and cur not in holidays:
             sessions += 1
         cur += timedelta(days=1)
     return sessions
@@ -90,24 +93,16 @@ class UniverseBuilder:
         )
 
         # 1. Fetch hygiene lists if not injected
-        if ban_list is None:
-            try:
-                ban_list = fetch_ban_list()
-            except Exception as exc:
-                log.warning("Hygiene ban_list fetch error (%s); defaulting to empty ban list", exc)
-                ban_list = set()
-        if mwpl_dict is None:
-            try:
-                mwpl_dict = fetch_mwpl()
-            except Exception as exc:
-                log.warning("Hygiene mwpl fetch error (%s); defaulting to empty MWPL map", exc)
-                mwpl_dict = {}
-        if events_dict is None:
-            try:
-                events_dict = fetch_events(days=events_blackout)
-            except Exception as exc:
-                log.warning("Hygiene events fetch error (%s); defaulting to empty events map", exc)
-                events_dict = {}
+        try:
+            if ban_list is None:
+                ban_list = fetch_ban_list(require_current=True)
+            if mwpl_dict is None:
+                mwpl_dict = fetch_mwpl(require_current=True)
+            if events_dict is None:
+                events_dict = fetch_events(days=events_blackout, require_current=True)
+        except Exception as exc:
+            log.warning("Hygiene fetch error (%s); skipping STOCKFUT universe", exc)
+            return []
 
         # 2. Fetch all stock futures from instrument master
         all_contracts = self.kite_client.list_stock_futures()

@@ -900,6 +900,7 @@ _MIGRATIONS = [
     ("M165_add_exit_order_id_to_mll", "ALTER TABLE multi_leg_legs ADD COLUMN exit_order_id TEXT"),
     ("M166_add_trade_mode_to_live_trades", "ALTER TABLE live_trades ADD COLUMN trade_mode TEXT DEFAULT 'LIVE'"),
     ("M167_backfill_live_trades_trade_mode", "UPDATE live_trades SET trade_mode = CASE WHEN UPPER(COALESCE(trade_status,''))='SHADOW' OR UPPER(COALESCE(broker_status,''))='SHADOW' OR COALESCE(broker_order_id,'') LIKE 'sh-%' THEN 'SHADOW' ELSE 'LIVE' END"),
+    ("M168_stockfut_order_recovery", "ALTER TABLE stockfut_order_intents ADD COLUMN recovery_json TEXT"),
 ]
 
 
@@ -4057,7 +4058,7 @@ def release_scan_lock(class_key: str, trade_date: str) -> None:
 # Stock Futures Storage Functions (stockfut_*)
 # =====================================================================
 
-def insert_stockfut_trade(trade: dict) -> int:
+def insert_stockfut_trade(trade: dict, order_intent_id: str | None = None) -> int:
     """Insert a new stock futures trade, returning its row id."""
     gtt_ids = trade.get("gtt_ids")
     if isinstance(gtt_ids, list):
@@ -4100,6 +4101,7 @@ def insert_stockfut_trade(trade: dict) -> int:
                 trade.get("order_tag"),
             ),
         )
+        _finish_stockfut_intent(conn, order_intent_id)
         return int(cursor.lastrowid)
 
 
@@ -4133,7 +4135,17 @@ def get_stockfut_trade_by_id(trade_id: int) -> dict | None:
         return dict(row) if row else None
 
 
-def update_stockfut_trade(trade_id: int, updates: dict) -> None:
+def _finish_stockfut_intent(conn: sqlite3.Connection, intent_id: str | None) -> None:
+    if intent_id:
+        conn.execute(
+            "UPDATE stockfut_order_intents SET status='APPLIED', updated_at=CURRENT_TIMESTAMP WHERE intent_id=?",
+            (intent_id,),
+        )
+
+
+def update_stockfut_trade(
+    trade_id: int, updates: dict, order_intent_id: str | None = None, asof: str | None = None
+) -> None:
     """Update arbitrary fields of a stock futures trade."""
     if not updates:
         return
@@ -4148,7 +4160,26 @@ def update_stockfut_trade(trade_id: int, updates: dict) -> None:
     values.append(trade_id)
     set_clause = ", ".join(fields)
     with get_conn() as conn:
+        if "pnl" in updates:
+            _record_stockfut_realized_delta(conn, trade_id, float(updates["pnl"]), asof)
         conn.execute(f"UPDATE stockfut_trades SET {set_clause}, updated_at = ? WHERE id = ?", values)
+        _finish_stockfut_intent(conn, order_intent_id)
+
+
+def _record_stockfut_realized_delta(
+    conn: sqlite3.Connection, trade_id: int, new_pnl: float, asof: str | None
+) -> None:
+    trade = conn.execute("SELECT symbol, mode, pnl FROM stockfut_trades WHERE id=?", (trade_id,)).fetchone()
+    if not trade:
+        return
+    symbol, mode, pnl = trade
+    delta = round(new_pnl - float(pnl or 0), 2)
+    if delta:
+        conn.execute(
+            "INSERT INTO stockfut_decisions (timestamp, kind, symbol, payload_json) VALUES (?, 'REALIZED_PNL', ?, ?)",
+            (asof or datetime.now(timezone.utc).isoformat(), symbol,
+             json.dumps({"trade_id": trade_id, "mode": mode, "delta": delta})),
+        )
 
 
 def close_stockfut_trade(
@@ -4160,9 +4191,11 @@ def close_stockfut_trade(
     pnl_r: float,
     gross_pnl: float = 0.0,
     tx_costs: float = 0.0,
+    order_intent_id: str | None = None,
 ) -> None:
     """Mark a stock futures trade closed."""
     with get_conn() as conn:
+        _record_stockfut_realized_delta(conn, trade_id, pnl, exit_time)
         conn.execute(
             """
             UPDATE stockfut_trades
@@ -4173,6 +4206,7 @@ def close_stockfut_trade(
             """,
             (exit_price, exit_time, exit_reason, pnl, pnl_r, gross_pnl, tx_costs, trade_id),
         )
+        _finish_stockfut_intent(conn, order_intent_id)
 
 
 def insert_stockfut_watchlist(row: dict) -> int:
@@ -4382,12 +4416,19 @@ def get_latest_stockfut_decision(kind: str, symbol: str | None = None) -> dict |
 def insert_stockfut_order_intent(intent: dict) -> int:
     """Insert an order intent before broker dispatch."""
     with get_conn() as conn:
+        recovery = intent.get("recovery")
+        if recovery is not None:
+            if conn.execute(
+                "SELECT 1 FROM stockfut_order_intents WHERE symbol=? AND status='RECOVERY_PENDING'",
+                (intent["symbol"],),
+            ).fetchone():
+                return 0
         cursor = conn.execute(
             """
             INSERT INTO stockfut_order_intents (
                 intent_id, order_tag, symbol, tradingsymbol, side,
-                quantity, order_type, price, status, broker_order_id, rejection_reason
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                quantity, order_type, price, status, broker_order_id, rejection_reason, recovery_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 intent["intent_id"],
@@ -4401,9 +4442,17 @@ def insert_stockfut_order_intent(intent: dict) -> int:
                 intent.get("status", "PENDING"),
                 intent.get("broker_order_id"),
                 intent.get("rejection_reason"),
+                json.dumps(recovery) if recovery is not None else None,
             ),
         )
         return int(cursor.lastrowid)
+
+
+def get_pending_stockfut_orders() -> list[dict]:
+    with get_read_conn() as conn:
+        return [dict(row) for row in conn.execute(
+            "SELECT * FROM stockfut_order_intents WHERE status='RECOVERY_PENDING' ORDER BY id"
+        )]
 
 
 def get_stockfut_order_intent(intent_id: str) -> dict | None:

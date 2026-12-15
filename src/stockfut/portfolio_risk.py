@@ -170,12 +170,15 @@ def check_mode_loss_limits(
     mode: str,
     equity: float,
     cfg: Optional[Dict[str, Any]] = None,
-    unrealized_pnl: float = 0.0,
+    unrealized_pnl: Optional[float] = 0.0,
 ) -> Tuple[bool, str]:
     """Enforce per-mode daily, weekly, consecutive-loss, and drawdown limits on entries."""
-    from datetime import datetime, timedelta
+    from datetime import datetime, timedelta, timezone
     from zoneinfo import ZoneInfo
     from src.models.schema import get_conn
+
+    if unrealized_pnl is None:
+        return False, "MISSING_OPEN_POSITION_MARK"
 
     config = cfg or load_stockfut_config()
     daily_frac = float(config.get("daily_loss_limit_pct", 0.02))
@@ -195,37 +198,58 @@ def check_mode_loss_limits(
     try:
         with get_conn(read_only=True) as conn:
             rows = conn.execute(
-                f"SELECT pnl, status, COALESCE(exit_time, updated_at, entry_time) AS ev_time "
-                f"FROM stockfut_trades "
-                f"WHERE mode IN ({placeholders}) "
-                f"AND (status LIKE 'CLOSED%' OR (status = 'PARTIAL' AND pnl IS NOT NULL)) "
-                f"ORDER BY ev_time ASC, id ASC",
+                f"SELECT id, pnl, status, COALESCE(exit_time, updated_at, entry_time) AS ev_time "
+                f"FROM stockfut_trades WHERE mode IN ({placeholders}) "
+                f"AND (status LIKE 'CLOSED%' OR pnl != 0) ORDER BY ev_time ASC, id ASC",
+                modes,
+            ).fetchall()
+            p_events = conn.execute(
+                f"SELECT d.timestamp, json_extract(d.payload_json, '$.trade_id') AS trade_id, "
+                f"json_extract(d.payload_json, '$.delta') AS delta FROM stockfut_decisions d "
+                f"JOIN stockfut_trades t ON t.id = json_extract(d.payload_json, '$.trade_id') "
+                f"WHERE d.kind='REALIZED_PNL' AND t.mode IN ({placeholders})",
                 modes,
             ).fetchall()
     except Exception as exc:
         return False, f"LOSS_LIMIT_QUERY_FAILED ({exc})"
 
+    def _event_time(value: str) -> datetime:
+        parsed = datetime.fromisoformat(value)
+        return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).astimezone(ist)
+
+    realized_events = []
+    recorded = {}
+    for event in p_events:
+        trade_id = int(event["trade_id"])
+        delta = float(event["delta"])
+        realized_events.append((_event_time(event["timestamp"]), delta))
+        recorded[trade_id] = recorded.get(trade_id, 0.0) + delta
+
+    recent_closed = []
+    for row in rows:
+        pnl = float(row["pnl"] or 0.0)
+        event_time = _event_time(row["ev_time"])
+        # Older rows carry their unattributed P&L balance on the last recorded trade date.
+        balance = round(pnl - recorded.get(row["id"], 0.0), 2)
+        if balance:
+            realized_events.append((event_time, balance))
+        if str(row["status"]).startswith("CLOSED") and week_start <= event_time.date().isoformat() <= today_prefix:
+            recent_closed.append((event_time, row["id"], pnl))
+
     daily_realized = 0.0
     weekly_realized = 0.0
-    total_realized = 0.0
-    recent_pnls: List[float] = []
-    peak_eq = float(equity)
-    cur_eq = float(equity)
-
-    for r in rows:
-        pnl_v = float(r["pnl"] or 0.0)
-        ex_t = str(r["ev_time"] or "")
-        st_u = str(r["status"] or "").upper()
-        total_realized += pnl_v
-        cur_eq += pnl_v
-        if cur_eq > peak_eq:
-            peak_eq = cur_eq
-        if st_u.startswith("CLOSED") and ex_t[:10] >= week_start:
-            recent_pnls.append(pnl_v)
-        if ex_t[:10] == today_prefix:
-            daily_realized += pnl_v
-        if ex_t[:10] >= week_start:
-            weekly_realized += pnl_v
+    peak_eq = cur_eq = float(equity)
+    for event_time, delta in sorted(realized_events):
+        day = event_time.date().isoformat()
+        if event_time > now_ist:
+            continue
+        cur_eq += delta
+        peak_eq = max(peak_eq, cur_eq)
+        if day == today_prefix:
+            daily_realized += delta
+        if week_start <= day <= today_prefix:
+            weekly_realized += delta
+    recent_pnls = [pnl for _, _, pnl in sorted(recent_closed)]
 
     if daily_loss_exceeded(equity, daily_realized, unrealized_pnl, limit_pct=daily_frac):
         return False, f"DAILY_LOSS_LIMIT_BREACHED (pnl={daily_realized + unrealized_pnl:.2f} <= -{daily_frac * equity:.2f})"

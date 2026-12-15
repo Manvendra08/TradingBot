@@ -153,7 +153,7 @@ def compute_features(
     index_daily: Optional[List[Dict[str, Any]]] = None,
     sector_daily: Optional[List[Dict[str, Any]]] = None,
     universe_20d_returns: Optional[List[float]] = None,
-    combined_oi_daily: Optional[List[int]] = None,
+    combined_oi_daily: Optional[List[Optional[int]]] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Compute daily deterministic features for a stock.
@@ -270,25 +270,19 @@ def merge_combined_oi(
     if not daily_bars or not contract_candle_lists:
         return []
 
-    oi_by_date: Dict[str, int] = {}
+    by_contract: List[Dict[str, int]] = []
     for candles in contract_candle_lists:
-        for bar in candles or []:
-            dt = str(bar.get("date") or bar.get("timestamp") or "")[:10]
-            if dt and bar.get("oi") is not None:
-                oi_by_date[dt] = oi_by_date.get(dt, 0) + int(bar["oi"])
+        by_contract.append({
+            str(bar.get("date") or bar.get("timestamp"))[:10]: int(bar["oi"])
+            for bar in candles
+            if (bar.get("date") or bar.get("timestamp")) and bar.get("oi") is not None
+        })
 
-    if oi_by_date:
-        return [
-            oi_by_date.get(str(b.get("date") or b.get("timestamp") or "")[:10])
-            for b in daily_bars
-        ]
-
-    n = len(daily_bars)
-    out: List[Optional[int]] = []
-    for i in range(n):
-        vals = [int(c[i]["oi"]) for c in contract_candle_lists if c and i < len(c) and c[i].get("oi") is not None]
-        out.append(sum(vals) if vals else None)
-    return out
+    result: List[Optional[int]] = []
+    for bar in daily_bars:
+        day = str(bar.get("date") or bar.get("timestamp") or "")[:10]
+        result.append(sum(leg[day] for leg in by_contract) if all(day in leg for leg in by_contract) else None)
+    return result
 
 
 def market_regime(

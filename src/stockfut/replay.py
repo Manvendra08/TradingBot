@@ -22,12 +22,13 @@ from src.engine.accounting import calculate_transaction_costs
 from src.engine.capital_allocator import calculate_future_lots, split_lots
 from src.engine.trade_plan import calculate_future_sl_target
 from src.stockfut.exits import evaluate_future_exit
-from src.stockfut.features import compute_ema, compute_features, market_regime
-from src.stockfut.levels import build_zones
+from src.stockfut.features import compute_atr, compute_ema, compute_features, market_regime
+from src.stockfut.levels import build_zones, prior_thesis_level
 from src.stockfut.portfolio_risk import check_entry
 from src.stockfut.setups import (
     bias_label,
     calculate_setup_score,
+    estimated_trade_cost,
     is_daily_reversal,
     matrix_permission,
     open_check,
@@ -39,24 +40,27 @@ log = logging.getLogger("stockfut.replay")
 
 
 def _replay_contract_expiry(scan_date: str) -> str:
-    """Compute last-Thursday monthly expiry on or after scan_date (roll to next month if passed)."""
-    import calendar
-    from datetime import date
+    """Use historical monthly expiry rules when a contract master is unavailable."""
+    from calendar import monthrange
+    from datetime import date, timedelta
+    from config.holidays import get_nse_holidays
 
-    d = date.fromisoformat(scan_date[:10])
+    day = date.fromisoformat(scan_date[:10])
 
-    def _last_thursday(y: int, m: int) -> date:
-        last_day = calendar.monthrange(y, m)[1]
-        dt = date(y, m, last_day)
-        while dt.weekday() != 3:  # Thursday
-            dt = date(y, m, dt.day - 1)
-        return dt
+    def _monthly(y: int, m: int) -> date:
+        expiry = date(y, m, monthrange(y, m)[1])
+        weekday = 1 if (y, m) >= (2025, 9) else 3
+        expiry -= timedelta(days=(expiry.weekday() - weekday) % 7)
+        holidays = get_nse_holidays(y)
+        while expiry.weekday() >= 5 or expiry in holidays:
+            expiry -= timedelta(days=1)
+        return expiry
 
-    exp = _last_thursday(d.year, d.month)
-    if d >= exp:
-        ny, nm = (d.year + 1, 1) if d.month == 12 else (d.year, d.month + 1)
-        exp = _last_thursday(ny, nm)
-    return exp.isoformat()
+    expiry = _monthly(day.year, day.month)
+    if day >= expiry:
+        year, month = (day.year + 1, 1) if day.month == 12 else (day.year, day.month + 1)
+        expiry = _monthly(year, month)
+    return expiry.isoformat()
 
 
 def aggregate_nse_3h_sessions(candles_60m: List[Dict[str, Any]]) -> Dict[str, Dict[str, Dict[str, Any]]]:
@@ -284,11 +288,16 @@ class ReplayEngine:
                     "low": open_px,
                     "atr": pos["atr"],
                 }
+                history = [bar for bar in sym_bars if bar["date"] <= prev_date]
                 dec = evaluate_future_exit(
                     trade=pos,
                     market=market_snapshot,
                     last_daily_bar=prev_bar,
+                    daily_support_level=prior_thesis_level(
+                        history, str(pos["side"]), compute_atr(history[:-1], 14) or pos["atr"]
+                    ),
                     now=now_dt,
+                    cfg=self.cfg,
                 )
                 if dec and dec.action == "EXIT_ALL" and dec.rule in ("GAP_THROUGH", "THESIS_BREAK"):
                     is_long = str(pos.get("side", "LONG")).upper() == "LONG"
@@ -317,6 +326,8 @@ class ReplayEngine:
                 market=market_snapshot,
                 last_daily_bar=None if (phase == "EOD" or entered_today) else prev_bar,
                 now=now_dt,
+                cfg=self.cfg,
+                evaluate_gap=not entered_today,
             )
             if dec and dec.action == "EXIT_ALL":
                 if dec.rule == "GAP_THROUGH":
@@ -466,7 +477,7 @@ class ReplayEngine:
                     "ask": float(curr_bar["open"]) + 0.05,
                 }
                 # Check 09:30 open gate
-                open_atr = float(row.atr) if row.atr and row.atr > 0 else float(curr_bar["high"]) - float(curr_bar["low"])
+                open_atr = float(row.atr or abs(row.planned_entry - row.sl))
                 passed_open, open_reason = open_check(
                     row,
                     quote=quote,
@@ -476,18 +487,25 @@ class ReplayEngine:
                     hard_max_spread_pct=float(self.cfg.get("hard_max_spread_pct", 0.20)),
                     max_spread_sl_ratio=float(self.cfg.get("max_spread_sl_ratio", 0.10)),
                     min_r_multiple=float(self.cfg.get("open_min_r_multiple", self.cfg.get("midday_min_r_multiple", 1.25))),
+                    asof=datetime.fromisoformat(curr_date).date(),
+                    min_sessions_near=int(self.cfg.get("min_sessions_to_expiry_near", 1)),
                 )
                 if not passed_open:
                     continue
                 funnel["open_check_pass"] += 1
 
-                # Check portfolio risk limits
+                # Daily input lacks a 09:30 order book. Use the quoted side of the open proxy.
+                fill_price = quote["ask"] if row.side == "LONG" else quote["bid"]
+                sl_distance = abs(fill_price - row.sl)
+                cap = self.capital * budget_pct / 100 * max_risk_mult
+                if sl_distance * row.lots * row.lot_size + estimated_trade_cost(row, fill_price, row.sl) > cap:
+                    continue
                 c_dict = {
                     "symbol": sym,
                     "side": row.side,
                     "lots": row.lots,
                     "lot_size": row.lot_size,
-                    "entry_price": float(curr_bar["open"]),
+                    "entry_price": fill_price,
                 }
                 passed_risk, _ = check_entry(
                     c_dict, open_positions, equity=self.capital, cfg=self.cfg, sector_map=self.sector_map
@@ -496,11 +514,11 @@ class ReplayEngine:
                     continue
 
                 # Fill trade
-                fill_price = float(curr_bar["open"])
                 t1_lots, t2_lots = split_lots(row.lots)
                 new_pos = {
                     "symbol": sym,
                     "side": row.side,
+                    "expiry": row.expiry,
                     "entry_date": curr_date,
                     "entry_time": curr_date,
                     "entry_idx": d_idx,
@@ -589,7 +607,7 @@ class ReplayEngine:
                         scan_time="19:30:00",
                         symbol=sym,
                         tradingsymbol=f"{sym}FUT",
-                        expiry=_replay_contract_expiry(curr_date),
+                        expiry=str(history[-1].get("expiry") or _replay_contract_expiry(curr_date))[:10],
                         side=side,
                         bias=b_lbl,
                         score=score,
@@ -728,6 +746,7 @@ class ReplayEngine:
                 new_pos = {
                     "symbol": sym,
                     "side": side,
+                    "expiry": _replay_contract_expiry(curr_date),
                     "entry_date": curr_date,
                     "entry_time": curr_date,
                     "entry_idx": d_idx,
@@ -757,6 +776,9 @@ class ReplayEngine:
                             "low": aft_3h["low"],
                             "atr": atr,
                         },
+                        now=datetime.fromisoformat(curr_date).replace(hour=15, minute=25, tzinfo=_IST),
+                        cfg=self.cfg,
+                        evaluate_gap=False,
                     )
                     if dec_aft and dec_aft.action == "EXIT_ALL":
                         if dec_aft.rule == "GAP_THROUGH":

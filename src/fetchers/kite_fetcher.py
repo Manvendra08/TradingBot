@@ -407,8 +407,8 @@ class KiteDataClient:
                 buys = depth.get("buy") or []
                 sells = depth.get("sell") or []
 
-                best_bid = float(buys[0]["price"]) if buys and buys[0].get("price") else ltp
-                best_ask = float(sells[0]["price"]) if sells and sells[0].get("price") else ltp
+                best_bid = float(buys[0]["price"]) if buys and buys[0].get("price") else 0.0
+                best_ask = float(sells[0]["price"]) if sells and sells[0].get("price") else 0.0
                 bid_qty = int(buys[0]["quantity"]) if buys and buys[0].get("quantity") else 0
                 ask_qty = int(sells[0]["quantity"]) if sells and sells[0].get("quantity") else 0
 
@@ -421,6 +421,7 @@ class KiteDataClient:
                     "bid_qty": bid_qty,
                     "ask_qty": ask_qty,
                     "ohlc": q.get("ohlc") or {},
+                    "timestamp": q.get("timestamp"),
                 }
             return results
         except Exception as e:

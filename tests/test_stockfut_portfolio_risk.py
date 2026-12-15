@@ -10,6 +10,32 @@ from src.stockfut.portfolio_risk import (
 )
 
 
+def test_partial_pnl_keeps_its_original_session_attribution(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    from src.models.schema import close_stockfut_trade, init_db, insert_stockfut_trade, update_stockfut_trade
+    from src.stockfut.portfolio_risk import check_mode_loss_limits
+
+    monkeypatch.setattr("src.models.schema.DB_PATH", str(tmp_path / "risk.db"))
+    init_db()
+    now = datetime.now(ZoneInfo("Asia/Kolkata"))
+    prior = (now - timedelta(days=1)).isoformat()
+    trade_id = insert_stockfut_trade({
+        "symbol": "INFY", "tradingsymbol": "INFY26DECFUT", "expiry": "2026-12-29",
+        "side": "LONG", "lots": 2, "lot_size": 100, "entry_price": 1000, "entry_time": prior,
+        "sl": 970, "t1": 1050, "t2": 1080, "t1_lots": 1, "t2_lots": 1,
+        "remaining_qty": 200, "mode": "LIVE",
+    })
+    update_stockfut_trade(trade_id, {"status": "PARTIAL", "remaining_qty": 100, "pnl": -2500}, asof=prior)
+    close_stockfut_trade(trade_id, 999, now.isoformat(), "HARD_STOP", -2600, -0.44)
+
+    cfg = {"daily_loss_limit_pct": 0.02, "weekly_loss_limit_pct": 0.10}
+    assert check_mode_loss_limits("LIVE", equity=100_000, cfg=cfg) == (True, "OK")
+    assert check_mode_loss_limits("LIVE", equity=100_000, cfg=cfg, unrealized_pnl=None) == (
+        False, "MISSING_OPEN_POSITION_MARK",
+    )
+
+
 def test_max_positions_limit():
     equity = 10000000.0  # 1 Cr
     candidate = {"symbol": "NEWSTOCK", "side": "LONG", "lots": 2, "lot_size": 250, "entry_price": 1000.0}
@@ -62,7 +88,8 @@ def test_consecutive_losses():
     assert consecutive_losses_exceeded([-1000.0, 5000.0, -500.0], limit=3) is False
 
 
-def test_halt_flag_persistence():
+def test_halt_flag_persistence(tmp_path, monkeypatch):
+    monkeypatch.setattr("src.stockfut.portfolio_risk.HALT_STATE_FILE", tmp_path / "halt.json")
     set_halt(True, reason="8% drawdown hit")
     halted, reason = is_halted()
     assert halted is True

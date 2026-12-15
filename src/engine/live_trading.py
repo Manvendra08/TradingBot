@@ -735,6 +735,8 @@ def place_kite_order(
 
             # Align to tick size
             decimals = 2 if t_size >= 0.01 else 4
+            if kwargs.get("stockfut_entry_limit"):
+                limit_price = float(kwargs["stockfut_entry_limit"])
             limit_price = round(round(limit_price / t_size) * t_size, decimals)
             # Ensure price is at least tick size
             limit_price = max(limit_price, t_size)
@@ -751,6 +753,7 @@ def place_kite_order(
                 product=kite.PRODUCT_NRML,
                 order_type=kite.ORDER_TYPE_LIMIT,
                 price=limit_price,
+                **({"tag": kwargs["stockfut_order_tag"]} if kwargs.get("stockfut_order_tag") else {}),
             )
         else:
             err_msg = (

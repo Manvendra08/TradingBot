@@ -6,10 +6,9 @@ from src.stockfut.universe import UniverseBuilder, count_trading_sessions, Contr
 
 
 def test_trading_sessions_count():
-    # Mon 2026-11-23 to Fri 2026-11-27 = 4 sessions (Tue, Wed, Thu, Fri)
-    assert count_trading_sessions(date(2026, 11, 23), date(2026, 11, 27)) == 4
-    # Mon to next Mon = 5 sessions
-    assert count_trading_sessions(date(2026, 11, 23), date(2026, 11, 30)) == 5
+    # Tuesday 24 November is an NSE holiday.
+    assert count_trading_sessions(date(2026, 11, 23), date(2026, 11, 27)) == 3
+    assert count_trading_sessions(date(2026, 11, 23), date(2026, 11, 30)) == 4
 
 
 def test_banned_and_event_names_excluded():
@@ -95,20 +94,19 @@ def test_unsizable_two_lots_at_2atr_excluded():
 def test_fetch_error_excludes_everything_and_logs(monkeypatch):
     from src.fetchers import nse_eod_fetcher
 
-    def bad_ban():
+    def bad_ban(**kwargs):
         raise nse_eod_fetcher.FetchError("Network down")
 
-    monkeypatch.setattr(nse_eod_fetcher, "fetch_ban_list", bad_ban)
+    monkeypatch.setattr("src.stockfut.universe.fetch_ban_list", bad_ban)
 
-    # When ban fetch fails, universe builder logs a warning and gracefully defaults to empty ban list rather than killing whole universe
     mock_client = MagicMock()
     mock_client.list_stock_futures.return_value = [
         {"symbol": "INFY", "tradingsymbol": "INFY26NOVFUT", "expiry": "2026-11-26", "lot_size": 400},
     ]
     builder = UniverseBuilder(kite_client=mock_client)
     res = builder.build_universe(asof=date(2026, 11, 10), capital=10000000.0)
-    assert len(res) == 1
-    assert res[0].symbol == "INFY"
+    assert res == []
+    mock_client.list_stock_futures.assert_not_called()
 
 
 def test_spread_gate_skipped_after_hours_and_drop_reasons_recorded():
