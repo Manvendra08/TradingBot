@@ -5877,6 +5877,51 @@ async def get_futures_positions():
     return {"count": len(positions), "positions": positions}
 
 
+@app.post("/api/futures/positions/{trade_id}/close")
+async def close_paper_futures_position(trade_id: int):
+    """Manually close an open PAPER stock futures position at live CMP."""
+    from src.fetchers.kite_fetcher import get_kite_data_client
+    from src.models.schema import get_stockfut_trade_by_id
+    from src.stockfut.executor import PaperExecutor
+    from src.stockfut.exits import ExitDecision
+
+    trade = get_stockfut_trade_by_id(trade_id)
+    if not trade:
+        raise HTTPException(status_code=404, detail="Trade not found")
+    if str(trade.get("mode", "")).upper() != "PAPER":
+        raise HTTPException(status_code=403, detail="Only PAPER positions can be closed manually here")
+    if str(trade.get("status", "")).upper() not in ("OPEN", "PARTIAL"):
+        raise HTTPException(status_code=400, detail=f"Trade is already {trade.get('status')}")
+
+    tsym = str(trade.get("tradingsymbol") or "")
+    quote: dict[str, Any] = {"price": float(trade.get("entry_price") or 0.0)}
+    try:
+        if tsym:
+            quotes = get_kite_data_client().get_futures_quotes([tsym]) or {}
+            if quotes.get(tsym) and float(quotes[tsym].get("price") or 0.0) > 0:
+                quote = quotes[tsym]
+    except Exception as e:
+        log.debug("Manual close quote fallback for #%d (%s): %s", trade_id, tsym, e)
+
+    lot_size = max(1, int(trade.get("lot_size") or 1))
+    rem_qty = int(trade.get("remaining_qty") if trade.get("remaining_qty") is not None else (int(trade.get("lots") or 1) * lot_size))
+    rem_lots = max(1, rem_qty // lot_size)
+    ok = PaperExecutor().apply_exit(
+        trade_id,
+        decision=ExitDecision(
+            rule="MANUAL_CLOSE",
+            action="EXIT_ALL",
+            lots=rem_lots,
+            reason="Manual close from Futures dashboard",
+        ),
+        quote=quote,
+    )
+    if not ok:
+        raise HTTPException(status_code=500, detail="Failed to close PAPER position")
+
+    return {"ok": True, "trade_id": trade_id, "trade": get_stockfut_trade_by_id(trade_id)}
+
+
 @app.get("/api/futures/trades")
 async def get_futures_trades(limit: int = 50, offset: int = 0):
     """Historical completed stock futures trades."""
