@@ -60,6 +60,7 @@ def check_entry(
     cfg: Optional[Dict[str, Any]] = None,
     free_margin_pct: Optional[float] = None,
     sector_map: Optional[Dict[str, str]] = None,
+    require_margin_data: bool = False,
 ) -> Tuple[bool, str]:
     """
     Evaluate portfolio risk gates before executing a new entry.
@@ -136,6 +137,8 @@ def check_entry(
         return False, f"GAP_STRESS_BREACH (Stressed: ₹{stressed_gap_loss:,.0f} > Cap: ₹{stress_cap:,.0f})"
 
     # 5. Margin headroom
+    if require_margin_data and free_margin_pct is None:
+        return False, "MARGIN_FETCH_FAILED"
     if free_margin_pct is not None:
         if free_margin_pct < margin_min_pct:
             return False, f"MARGIN_HEADROOM_BREACH ({free_margin_pct * 100:.1f}% < {margin_min_pct * 100:.1f}%)"
@@ -185,15 +188,18 @@ def check_mode_loss_limits(
     today_prefix = now_ist.strftime("%Y-%m-%d")
     week_start = (now_ist - timedelta(days=now_ist.weekday())).strftime("%Y-%m-%d")
 
-    modes = ("LIVE", "SHADOW") if str(mode).upper() in ("LIVE", "SHADOW") else ("PAPER",)
+    mode_u = str(mode).upper()
+    modes = (mode_u,) if mode_u in ("LIVE", "SHADOW", "PAPER") else ("PAPER",)
     placeholders = ",".join("?" for _ in modes)
 
     try:
         with get_conn(read_only=True) as conn:
             rows = conn.execute(
-                f"SELECT pnl, exit_time FROM stockfut_trades "
-                f"WHERE mode IN ({placeholders}) AND status LIKE 'CLOSED%' AND exit_time IS NOT NULL "
-                f"ORDER BY exit_time ASC, id ASC",
+                f"SELECT pnl, status, COALESCE(exit_time, updated_at, entry_time) AS ev_time "
+                f"FROM stockfut_trades "
+                f"WHERE mode IN ({placeholders}) "
+                f"AND (status LIKE 'CLOSED%' OR (status = 'PARTIAL' AND pnl IS NOT NULL)) "
+                f"ORDER BY ev_time ASC, id ASC",
                 modes,
             ).fetchall()
     except Exception as exc:
@@ -208,12 +214,14 @@ def check_mode_loss_limits(
 
     for r in rows:
         pnl_v = float(r["pnl"] or 0.0)
-        ex_t = str(r["exit_time"] or "")
+        ex_t = str(r["ev_time"] or "")
+        st_u = str(r["status"] or "").upper()
         total_realized += pnl_v
         cur_eq += pnl_v
         if cur_eq > peak_eq:
             peak_eq = cur_eq
-        recent_pnls.append(pnl_v)
+        if st_u.startswith("CLOSED") and ex_t[:10] >= week_start:
+            recent_pnls.append(pnl_v)
         if ex_t[:10] == today_prefix:
             daily_realized += pnl_v
         if ex_t[:10] >= week_start:

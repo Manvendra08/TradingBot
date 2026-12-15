@@ -342,3 +342,42 @@ def test_reconcile_flat_computes_weighted_exit_across_t1_and_t2_gtts():
         assert trade_after["exit_price"] == 1770.0
     finally:
         _cleanup_stockfut_rows(trade_id)
+
+
+def test_shadow_mode_never_mutates_real_broker_gtts():
+    from types import SimpleNamespace
+    from src.stockfut.executor import LiveExecutor
+
+    shadow_auth = SimpleNamespace(
+        is_authorized=False,
+        is_shadow=True,
+        reason="SHADOW_MODE",
+        lot_multiplier=1.0,
+    )
+    mock_kite = MagicMock()
+    mock_client = MagicMock()
+    mock_client.kite = mock_kite
+    lex = LiveExecutor(kite_client=mock_client)
+
+    with patch("src.stockfut.executor.authorize_broker_execution", return_value=shadow_auth), \
+         patch("src.engine.live_trading.place_kite_gtt") as mock_place, \
+         patch("src.engine.live_trading.cancel_kite_gtt") as mock_cancel:
+        lex._place_protection_gtts(
+            kite=mock_kite,
+            symbol="INFY",
+            tradingsymbol="INFY26DECFUT",
+            exit_tx_type="SELL",
+            sl=975.0,
+            t1=1040.0,
+            t2=1060.0,
+            t1_lots=1,
+            t2_lots=1,
+            lot_size=400,
+            last_price=1000.0,
+            atr_est=15.0,
+            shadow_mode=False,  # caller wrongly passes False; gate shadow must override!
+        )
+        lex._cancel_gtts(mock_kite, ["GTT_LIVE_1"], shadow_mode=False, symbol="INFY")
+
+        assert all(call.kwargs.get("shadow_mode") is True for call in mock_place.call_args_list)
+        assert all(call.kwargs.get("shadow_mode") is True for call in mock_cancel.call_args_list)

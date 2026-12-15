@@ -79,6 +79,7 @@ def evaluate_future_exit(
     last_daily_bar: Optional[Dict[str, Any]] = None,
     daily_support_level: Optional[float] = None,
     cfg: Optional[Dict[str, Any]] = None,
+    evaluate_gap: bool = True,
 ) -> Optional[ExitDecision]:
     """
     Evaluate exit rules in strict priority order.
@@ -126,20 +127,21 @@ def evaluate_future_exit(
 
     # 1. GAP_THROUGH (Evaluate opening gaps FIRST before intraday HARD_STOP so open-beyond-SL fills at open)
     if current_sl > 0:
-        if is_long and open_p <= current_sl:
-            return ExitDecision(
-                rule="GAP_THROUGH",
-                action="EXIT_ALL",
-                lots=remaining_lots,
-                reason=f"Opened beyond SL ({open_p:.2f} <= {current_sl:.2f})",
-            )
-        elif not is_long and open_p >= current_sl:
-            return ExitDecision(
-                rule="GAP_THROUGH",
-                action="EXIT_ALL",
-                lots=remaining_lots,
-                reason=f"Opened beyond SL ({open_p:.2f} >= {current_sl:.2f})",
-            )
+        if evaluate_gap and market.get("open") is not None:
+            if is_long and open_p <= current_sl:
+                return ExitDecision(
+                    rule="GAP_THROUGH",
+                    action="EXIT_ALL",
+                    lots=remaining_lots,
+                    reason=f"Opened beyond SL ({open_p:.2f} <= {current_sl:.2f})",
+                )
+            elif not is_long and open_p >= current_sl:
+                return ExitDecision(
+                    rule="GAP_THROUGH",
+                    action="EXIT_ALL",
+                    lots=remaining_lots,
+                    reason=f"Opened beyond SL ({open_p:.2f} >= {current_sl:.2f})",
+                )
 
         # 2. HARD_STOP
         if is_long and (ltp <= current_sl or low <= current_sl):

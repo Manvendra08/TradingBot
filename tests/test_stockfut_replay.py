@@ -57,3 +57,9 @@ def test_costs_reduce_pnl():
     )
     assert t.net_pnl < t.gross_pnl
     assert t.tx_costs > 0
+
+
+def test_replay_contract_expiry_helper_rolls_near_month_end():
+    from src.stockfut.replay import _replay_contract_expiry
+    assert _replay_contract_expiry("2026-11-10") == "2026-11-26"
+    assert _replay_contract_expiry("2026-11-28") == "2026-12-31"

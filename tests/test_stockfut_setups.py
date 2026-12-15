@@ -404,3 +404,47 @@ def test_open_check_parity_hygiene_and_live_rr():
         max_drift_atr=0.6, min_r_multiple=1.25,
     )
     assert ok_rr is False and "REWARD_RISK_INSUFFICIENT" in rsn_rr
+
+
+def test_open_check_rejects_missing_depth_mwpl_and_near_expiry():
+    from datetime import date
+    row = WatchRow(
+        scan_date="2026-12-11", scan_time="19:30:00", symbol="RELIANCE",
+        tradingsymbol="RELIANCE26DECFUT", expiry="2026-12-15", side="LONG", bias="BULL",
+        score=80, planned_entry=1000.0, sl=980.0, t1=1030.0, t2=1050.0,
+        lots=2, lot_size=250, r_multiple=1.50,
+    )
+    ok_d, rsn_d = open_check(row, {"price": 1000.0}, atr=25.0, require_depth=True)
+    assert ok_d is False and ("INVALID_DEPTH" in rsn_d or "MISSING_OR_INVALID_DEPTH" in rsn_d)
+
+    q_ok = {"price": 1000.0, "bid": 999.8, "ask": 1000.2}
+    ok_m, rsn_m = open_check(row, q_ok, atr=25.0, mwpl_dict={"RELIANCE": 85.0}, mwpl_max=80.0)
+    assert ok_m is False and "HIGH_MWPL" in rsn_m
+
+    ok_e, rsn_e = open_check(row, q_ok, atr=25.0, asof=date(2026, 12, 15), min_sessions_near=1)
+    assert ok_e is False and "NEAR_EXPIRY" in rsn_e
+
+
+def test_build_watchlist_reverses_on_cash_zones_with_basis_shift():
+    from src.stockfut.setups import build_watchlist
+    from src.stockfut.universe import Contract
+    # Cash close = 1000, low = 980 touches raw support [978, 982], upper 35% close
+    daily = [{"open": 990.0, "high": 1005.0, "low": 988.0, "close": 995.0, "volume": 100000} for _ in range(29)]
+    daily.append({"open": 992.0, "high": 1005.0, "low": 980.0, "close": 1000.0, "volume": 150000})
+    contract = Contract(symbol="TEST", tradingsymbol="TEST26DECFUT", expiry="2026-12-31", lot_size=250, sessions_to_expiry=10, token=1)
+    feat = {
+        "close": 1000.0, "ema20": 980.0, "ema50": 950.0, "ema20_slope": 0.4, "ema50_slope": 0.2,
+        "adx14": 25.0, "atr14": 20.0, "rs_rank_index": 75.0, "rs_rank_sector": 75.0,
+        "oi_flow_20d": "LONG_BUILDUP", "oi_flow_5d": "LONG_BUILDUP", "vol_vs_avg": 1.3,
+    }
+    raw_zones = [
+        Zone(low=978.0, high=982.0, kind="SUPPORT", strength=3),
+        Zone(low=1060.0, high=1070.0, kind="RESISTANCE", strength=3),
+    ]
+    wl = build_watchlist(
+        universe=[contract], features_map={"TEST": feat}, zones_map={"TEST": raw_zones},
+        regime="RISK_ON", asof_date="2026-12-14", capital=10_000_000.0,
+        daily_candles_map={"TEST": daily}, live_basis_map={"TEST": 20.0}, persist=False,
+    )
+    assert len(wl) == 1
+    assert wl[0].planned_entry == 1020.0

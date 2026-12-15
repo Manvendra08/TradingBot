@@ -211,8 +211,10 @@ class UniverseBuilder:
                 q = futures_quotes_map[chosen_contract["tradingsymbol"]]
                 ltp = float(q.get("price") or 0.0)
                 oi = int(q.get("oi") or 0)
-                bid = float(q.get("bid") or ltp)
-                ask = float(q.get("ask") or ltp)
+                raw_bid = q.get("bid")
+                raw_ask = q.get("ask")
+                bid = float(raw_bid) if raw_bid is not None else 0.0
+                ask = float(raw_ask) if raw_ask is not None else 0.0
 
                 if ltp > 0:
                     oi_value_cr = (oi * ltp) / 10000000.0  # 1 Cr = 10^7
@@ -222,7 +224,11 @@ class UniverseBuilder:
                             drop_reasons[sym_upper] = f"LOW_OI_VALUE({oi_value_cr:.1f}Cr)"
                         continue
 
-                    if check_spread and bid > 0 and ask >= bid:
+                    if check_spread:
+                        if bid <= 0 or ask <= 0 or ask < bid:
+                            if drop_reasons is not None:
+                                drop_reasons[sym_upper] = "MISSING_DEPTH"
+                            continue
                         spread_pct = ((ask - bid) / ltp) * 100.0
                         if spread_pct > max_spread_pct:
                             log.debug("[%s] Excluded: WIDE_SPREAD (%.3f%% > %.3f%%)", sym_upper, spread_pct, max_spread_pct)

@@ -191,6 +191,36 @@ def _load_execution_contexts(client: Any, live_on: bool, rt_cfg: Dict[str, Any])
             except Exception as e:
                 log.warning("[STOCKFUT] Kite margin fetch failed: %s", e)
 
+    live_unrealized_pnl = 0.0
+    paper_unrealized_pnl = 0.0
+    all_open_tsyms = sorted({
+        str(t.get("tradingsymbol") or "")
+        for t in (paper_open + live_open)
+        if t.get("tradingsymbol")
+    })
+    open_quotes: Dict[str, Dict[str, Any]] = {}
+    if all_open_tsyms:
+        try:
+            open_quotes = client.get_futures_quotes(all_open_tsyms) or {}
+        except Exception:
+            open_quotes = {}
+
+    def _calc_unrealized(trades: List[Dict[str, Any]]) -> float:
+        total = 0.0
+        for t in trades:
+            ts = str(t.get("tradingsymbol") or "")
+            q = open_quotes.get(ts) or {}
+            px = float(q.get("price") or 0.0)
+            ep = float(t.get("entry_price") or 0.0)
+            rem = int(t.get("remaining_qty") or 0)
+            if px > 0 and ep > 0 and rem > 0:
+                is_l = str(t.get("side", "LONG")).upper() in ("LONG", "BUY")
+                total += (px - ep) * rem if is_l else (ep - px) * rem
+        return round(total, 2)
+
+    paper_unrealized_pnl = _calc_unrealized(paper_open)
+    live_unrealized_pnl = _calc_unrealized(live_open)
+
     return {
         "paper_open": paper_open,
         "live_open": live_open,
@@ -199,6 +229,8 @@ def _load_execution_contexts(client: Any, live_on: bool, rt_cfg: Dict[str, Any])
         "live_risk_positions": live_risk_positions,
         "broker_sync_ok": broker_sync_ok,
         "free_margin_pct": free_margin_pct,
+        "live_unrealized_pnl": live_unrealized_pnl,
+        "paper_unrealized_pnl": paper_unrealized_pnl,
     }
 
 
@@ -219,12 +251,25 @@ def _execute_candidate_entry(
     from src.stockfut.portfolio_risk import check_entry, check_mode_loss_limits
 
     sym_upper = row.symbol.upper()
+    is_long = row.side.upper() in ("LONG", "BUY")
+    exec_px = float(quote.get("ask") or quote["price"]) if is_long else float(quote.get("bid") or quote["price"])
+    exec_sl_dist = (exec_px - row.sl) if is_long else (row.sl - exec_px)
+    exec_risk = exec_sl_dist * row.lots * row.lot_size
+    hard_risk_cap = (
+        equity
+        * (float(cfg.get("risk_budget_pct", 0.75)) / 100.0)
+        * float(cfg.get("max_risk_multiplier", 1.25))
+    )
+    if exec_sl_dist <= 0 or (hard_risk_cap > 0 and exec_risk > hard_risk_cap):
+        msg = f"EXECUTABLE_RISK_EXCEEDED (₹{exec_risk:,.0f} > ₹{hard_risk_cap:,.0f})"
+        return None, None, msg, msg
+
     c_cand = {
         "symbol": row.symbol,
         "side": row.side,
         "lots": row.lots,
         "lot_size": row.lot_size,
-        "entry_price": float(quote["price"]),
+        "entry_price": exec_px,
     }
 
     live_tid: Optional[int] = None
@@ -235,7 +280,10 @@ def _execute_candidate_entry(
         elif sym_upper in ctx["open_live_symbols"]:
             live_reason = "ALREADY_OPEN_BROKER_OR_DB"
         else:
-            ok_loss, rsn_loss = check_mode_loss_limits("LIVE", equity=equity, cfg=cfg)
+            live_mode = "SHADOW" if load_runtime_config().get("live_shadow_mode", False) else "LIVE"
+            ok_loss, rsn_loss = check_mode_loss_limits(
+                live_mode, equity=equity, cfg=cfg, unrealized_pnl=float(ctx.get("live_unrealized_pnl", 0.0))
+            )
             if not ok_loss:
                 live_reason = rsn_loss
             else:
@@ -246,6 +294,7 @@ def _execute_candidate_entry(
                     cfg=cfg,
                     free_margin_pct=ctx["free_margin_pct"],
                     sector_map=sector_map,
+                    require_margin_data=(live_mode == "LIVE"),
                 )
                 if ok_l:
                     live_tid = live_exec.enter(row, quote=quote, order_tag=f"SF_LIVE_{window_tag}_{row.symbol}")
@@ -280,7 +329,9 @@ def _execute_candidate_entry(
         if sym_upper in ctx["open_paper_symbols"]:
             paper_reason = "ALREADY_OPEN"
         else:
-            ok_p_loss, rsn_p_loss = check_mode_loss_limits("PAPER", equity=equity, cfg=cfg)
+            ok_p_loss, rsn_p_loss = check_mode_loss_limits(
+                "PAPER", equity=equity, cfg=cfg, unrealized_pnl=float(ctx.get("paper_unrealized_pnl", 0.0))
+            )
             if not ok_p_loss:
                 paper_reason = rsn_p_loss
             else:
@@ -308,8 +359,8 @@ def _execute_candidate_entry(
 def _load_live_hygiene(
     client: Any,
     cfg: Dict[str, Any],
-) -> Tuple[Set[str], Dict[str, List[str]], str]:
-    """Fetch refreshed ban list, upcoming event blackouts, and live market regime."""
+) -> Tuple[Set[str], Dict[str, List[str]], str, Dict[str, float]]:
+    """Fetch refreshed ban list, event blackouts, live market regime, and MWPL."""
     try:
         ban_list = fetch_ban_list()
     except Exception:
@@ -318,8 +369,12 @@ def _load_live_hygiene(
         events_dict = fetch_events(days=int(cfg.get("events_blackout_sessions", 7)))
     except Exception:
         events_dict = {}
+    try:
+        mwpl_dict = fetch_mwpl()
+    except Exception:
+        mwpl_dict = {}
     current_regime = _compute_live_regime(client)
-    return ban_list, events_dict, current_regime
+    return ban_list, events_dict, current_regime, mwpl_dict
 
 
 def job_stockfut_morning_execution() -> None:
@@ -421,14 +476,15 @@ def _run_morning_execution_locked() -> None:
                         completed_daily.append(b)
                     if completed_daily:
                         last_daily_bar = completed_daily[-1]
-                        bar_atr = compute_atr(completed_daily, 14) or est_atr
-                        zones = build_zones(completed_daily, atr=bar_atr)
+                        prior_bars = completed_daily[:-1] if len(completed_daily) >= 2 else completed_daily
+                        bar_atr = compute_atr(prior_bars, 14) or est_atr
+                        zones = build_zones(prior_bars, atr=bar_atr)
                         side_u = str(trade.get("side", "LONG")).upper()
                         zone_side = "SUPPORT" if side_u in ("LONG", "BUY") else "RESISTANCE"
-                        ref_close = float(last_daily_bar.get("close") or ltp)
-                        nz = nearest_zone(zones, price=ref_close, side=zone_side)
+                        ref_px = float(trade.get("entry_price") or last_daily_bar.get("close") or ltp)
+                        nz = nearest_zone(zones, price=ref_px, side=zone_side)
                         if nz:
-                            daily_support_level = nz.high if zone_side == "SUPPORT" else nz.low
+                            daily_support_level = nz.low if zone_side == "SUPPORT" else nz.high
             except Exception as bar_exc:
                 log.debug("[STOCKFUT 09:30] Daily context lookup skipped for %s: %s", sym, bar_exc)
 
@@ -505,7 +561,7 @@ def _run_morning_execution_locked() -> None:
     log.info("[STOCKFUT 09:30] Evaluating %d ARMED setups...", len(armed_rows))
     armed_contracts = [r["tradingsymbol"] for r in armed_rows]
     live_quotes = client.get_futures_quotes(armed_contracts)
-    ban_list, events_dict, current_regime = _load_live_hygiene(client, cfg)
+    ban_list, events_dict, current_regime, mwpl_dict = _load_live_hygiene(client, cfg)
 
     fills: List[Dict[str, Any]] = []
     rejections: List[Dict[str, Any]] = []
@@ -542,6 +598,10 @@ def _run_morning_execution_locked() -> None:
             events_dict=events_dict,
             current_regime=current_regime,
             cfg=cfg,
+            mwpl_dict=mwpl_dict,
+            mwpl_max=float(cfg.get("mwpl_max_pct", 80.0)),
+            asof=today_date,
+            min_sessions_near=int(cfg.get("min_sessions_to_expiry_near", 1)),
         )
         if not passed_open:
             next_status = "RETRY" if is_retryable_skip(open_reason) else "SKIPPED"
@@ -714,7 +774,7 @@ def _run_midday_retry_locked() -> None:
     equity = float(cfg.get("capital_reference", 10000000.0))
 
     live_quotes = client.get_futures_quotes([r["tradingsymbol"] for r in retry_rows])
-    ban_list, events_dict, current_regime = _load_live_hygiene(client, cfg)
+    ban_list, events_dict, current_regime, mwpl_dict = _load_live_hygiene(client, cfg)
 
     ctx = _load_execution_contexts(client=client, live_on=live_on, rt_cfg=rt_cfg)
     fills: List[Dict[str, Any]] = []
@@ -756,6 +816,10 @@ def _run_midday_retry_locked() -> None:
             cfg=cfg,
             hard_max_spread_pct=float(cfg.get("hard_max_spread_pct", 0.20)),
             max_spread_sl_ratio=float(cfg.get("max_spread_sl_ratio", 0.10)),
+            mwpl_dict=mwpl_dict,
+            mwpl_max=float(cfg.get("mwpl_max_pct", 80.0)),
+            asof=today_date,
+            min_sessions_near=int(cfg.get("min_sessions_to_expiry_near", 1)),
         )
         if not passed_mid:
             combined = _combine_skip_reason(prev_skip, mid_reason)
@@ -1102,7 +1166,7 @@ def _evaluate_intraday_paper_exits(now_dt: Optional[datetime] = None) -> None:
     cfg = load_stockfut_config()
     paper_exec = PaperExecutor(cfg=cfg)
     live_exec = LiveExecutor(cfg=cfg, kite_client=client)
-    allowed_rules = {"HARD_STOP", "T1_HIT", "T2_HIT", "EXPIRY"}
+    allowed_rules = {"HARD_STOP", "GAP_THROUGH", "T1_HIT", "T2_HIT", "EXPIRY"}
 
     for trade in open_trades:
         tsym = str(trade.get("tradingsymbol", ""))
@@ -1111,14 +1175,20 @@ def _evaluate_intraday_paper_exits(now_dt: Optional[datetime] = None) -> None:
             continue
 
         ltp = float(q["price"])
+        ohlc = q.get("ohlc") or {}
         est_atr = _resolve_trade_atr(trade)
         intraday_market = {
             "price": ltp,
+            "open": float(ohlc.get("open") or ltp),
+            "high": float(ohlc.get("high") or ltp),
+            "low": float(ohlc.get("low") or ltp),
             "bid": float(q.get("bid") or ltp),
             "ask": float(q.get("ask") or ltp),
             "atr": est_atr,
         }
-        dec = evaluate_future_exit(trade=trade, market=intraday_market, now=now_ist, cfg=cfg)
+        dec = evaluate_future_exit(
+            trade=trade, market=intraday_market, now=now_ist, cfg=cfg, evaluate_gap=False
+        )
         if not dec or dec.rule not in allowed_rules:
             continue
 
@@ -1132,7 +1202,7 @@ def _evaluate_intraday_paper_exits(now_dt: Optional[datetime] = None) -> None:
         if applied:
             try:
                 updated = get_stockfut_trade_by_id(trade["id"]) or trade
-                ev_type = "SL_HIT" if dec.rule == "HARD_STOP" else dec.rule
+                ev_type = "SL_HIT" if dec.rule in ("HARD_STOP", "GAP_THROUGH") else dec.rule
                 payload = {
                     **updated,
                     "direction": updated.get("side", trade.get("side", "")),

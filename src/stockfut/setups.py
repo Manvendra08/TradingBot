@@ -333,13 +333,27 @@ def _check_hygiene_and_regime(
     events_dict: Optional[Dict[str, List[str]]] = None,
     current_regime: Optional[str] = None,
     cfg: Optional[Dict[str, Any]] = None,
+    mwpl_dict: Optional[Dict[str, float]] = None,
+    mwpl_max: float = 80.0,
+    asof: Optional[Any] = None,
+    min_sessions_near: int = 1,
 ) -> Optional[str]:
-    """Check ban list, events blackout, and Bias x Regime matrix permission."""
+    """Check ban list, events blackout, MWPL, near-expiry, and Bias x Regime permission."""
     sym_upper = row.symbol.upper()
     if ban_list and sym_upper in ban_list:
         return "IN_BAN_LIST"
     if events_dict and events_dict.get(sym_upper):
         return "EVENT_BLACKOUT"
+    if mwpl_dict and float(mwpl_dict.get(sym_upper, 0.0) or 0.0) >= mwpl_max:
+        return f"HIGH_MWPL ({mwpl_dict[sym_upper]:.1f}% >= {mwpl_max:.1f}%)"
+    if asof is not None and row.expiry:
+        from src.stockfut.universe import count_trading_sessions, parse_date
+        try:
+            sess = count_trading_sessions(asof, parse_date(row.expiry))
+            if sess < min_sessions_near:
+                return f"NEAR_EXPIRY ({sess} < {min_sessions_near})"
+        except Exception:
+            pass
     if current_regime:
         side_upper = row.side.upper()
         reg = current_regime.upper()
@@ -377,6 +391,11 @@ def open_check(
     events_dict: Optional[Dict[str, List[str]]] = None,
     current_regime: Optional[str] = None,
     cfg: Optional[Dict[str, Any]] = None,
+    require_depth: bool = False,
+    mwpl_dict: Optional[Dict[str, float]] = None,
+    mwpl_max: float = 80.0,
+    asof: Optional[Any] = None,
+    min_sessions_near: int = 1,
 ) -> Tuple[bool, str]:
     """
     09:30 Morning Gate Check.
@@ -397,7 +416,15 @@ def open_check(
         return False, "INVALID_LTP"
 
     hygiene_err = _check_hygiene_and_regime(
-        row, ban_list=ban_list, events_dict=events_dict, current_regime=current_regime, cfg=cfg
+        row,
+        ban_list=ban_list,
+        events_dict=events_dict,
+        current_regime=current_regime,
+        cfg=cfg,
+        mwpl_dict=mwpl_dict,
+        mwpl_max=mwpl_max,
+        asof=asof,
+        min_sessions_near=min_sessions_near,
     )
     if hygiene_err:
         return False, hygiene_err
@@ -443,6 +470,11 @@ def midday_recheck(
     cfg: Optional[Dict[str, Any]] = None,
     hard_max_spread_pct: float = 0.20,
     max_spread_sl_ratio: float = 0.10,
+    require_depth: bool = False,
+    mwpl_dict: Optional[Dict[str, float]] = None,
+    mwpl_max: float = 80.0,
+    asof: Optional[Any] = None,
+    min_sessions_near: int = 1,
 ) -> Tuple[bool, str]:
     """
     12:20 Midday RETRY gate check:
@@ -460,7 +492,15 @@ def midday_recheck(
         return False, "INVALID_LTP"
 
     hygiene_err = _check_hygiene_and_regime(
-        row, ban_list=ban_list, events_dict=events_dict, current_regime=current_regime, cfg=cfg
+        row,
+        ban_list=ban_list,
+        events_dict=events_dict,
+        current_regime=current_regime,
+        cfg=cfg,
+        mwpl_dict=mwpl_dict,
+        mwpl_max=mwpl_max,
+        asof=asof,
+        min_sessions_near=min_sessions_near,
     )
     if hygiene_err:
         return False, hygiene_err
@@ -588,7 +628,7 @@ def build_watchlist(
         atr = float(feat.get("atr14", 0.0))
         oi_20d = str(feat.get("oi_flow_20d", "NONE"))
 
-        rev_kind = is_daily_reversal(side=side, daily=daily_bars, zones=fut_zones, atr=atr, oi_flow_20d=oi_20d)
+        rev_kind = is_daily_reversal(side=side, daily=daily_bars, zones=raw_zones, atr=atr, oi_flow_20d=oi_20d)
         if not rev_kind:
             if drop_reasons is not None:
                 drop_reasons[sym_u] = "NO_DAILY_REVERSAL"

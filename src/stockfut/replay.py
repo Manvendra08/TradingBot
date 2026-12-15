@@ -27,6 +27,7 @@ from src.stockfut.levels import build_zones
 from src.stockfut.portfolio_risk import check_entry
 from src.stockfut.setups import (
     bias_label,
+    calculate_setup_score,
     is_daily_reversal,
     matrix_permission,
     open_check,
@@ -35,6 +36,27 @@ from src.stockfut.setups import (
 )
 
 log = logging.getLogger("stockfut.replay")
+
+
+def _replay_contract_expiry(scan_date: str) -> str:
+    """Compute last-Thursday monthly expiry on or after scan_date (roll to next month if passed)."""
+    import calendar
+    from datetime import date
+
+    d = date.fromisoformat(scan_date[:10])
+
+    def _last_thursday(y: int, m: int) -> date:
+        last_day = calendar.monthrange(y, m)[1]
+        dt = date(y, m, last_day)
+        while dt.weekday() != 3:  # Thursday
+            dt = date(y, m, dt.day - 1)
+        return dt
+
+    exp = _last_thursday(d.year, d.month)
+    if d >= exp:
+        ny, nm = (d.year + 1, 1) if d.month == 12 else (d.year, d.month + 1)
+        exp = _last_thursday(ny, nm)
+    return exp.isoformat()
 
 
 def aggregate_nse_3h_sessions(candles_60m: List[Dict[str, Any]]) -> Dict[str, Dict[str, Dict[str, Any]]]:
@@ -524,7 +546,10 @@ class ReplayEngine:
                 perm = matrix_permission(b_lbl, regime, cfg=self.cfg)
                 if not perm:
                     continue
-                side, _min_score = perm
+                side, min_score = perm
+                score = calculate_setup_score(feat, b_lbl, regime)
+                if score < min_score:
+                    continue
 
                 rev = is_daily_reversal(side=side, daily=history, zones=zones, atr=atr, oi_flow_20d=feat["oi_flow_20d"])
                 if not rev:
@@ -546,14 +571,16 @@ class ReplayEngine:
                     continue
                 funnel["geometry_pass"] += 1
 
-                lots, skip = calculate_future_lots(
+                lots = int(self.cfg.get("min_lots", 2))
+                risk_safe_lots, skip = calculate_future_lots(
                     sl_distance=plan["sl_distance"],
                     lot_size=lot_size,
                     capital=self.capital,
                     budget_pct=budget_pct,
+                    min_lots=lots,
                     max_risk_mult=max_risk_mult,
                 )
-                if skip or lots < 2:
+                if skip or lots > risk_safe_lots:
                     continue
 
                 armed_queue.append(
@@ -562,10 +589,10 @@ class ReplayEngine:
                         scan_time="19:30:00",
                         symbol=sym,
                         tradingsymbol=f"{sym}FUT",
-                        expiry="2026-11-26",
+                        expiry=_replay_contract_expiry(curr_date),
                         side=side,
                         bias=b_lbl,
-                        score=80,
+                        score=score,
                         planned_entry=entry_p,
                         sl=plan["sl"],
                         t1=plan["t1"],
@@ -678,14 +705,16 @@ class ReplayEngine:
                 funnel_b["geometry_pass"] += 1
 
                 lot_size = cand["lot_size"]
-                lots, skip = calculate_future_lots(
+                lots = int(self.cfg.get("min_lots", 2))
+                risk_safe_lots, skip = calculate_future_lots(
                     sl_distance=plan["sl_distance"],
                     lot_size=lot_size,
                     capital=self.capital,
                     budget_pct=budget_pct,
+                    min_lots=lots,
                     max_risk_mult=max_risk_mult,
                 )
-                if skip or lots < 2:
+                if skip or lots > risk_safe_lots:
                     continue
 
                 c_dict = {"symbol": sym, "side": side, "lots": lots, "lot_size": lot_size, "entry_price": c3}

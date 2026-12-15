@@ -156,3 +156,27 @@ def test_t1_hit_never_loosens_tighter_sl():
     assert dec is not None
     assert dec.rule == "T1_HIT"
     assert dec.new_sl == 1298.0
+
+
+def test_intraday_sl_breach_triggers_hard_stop_without_open_price():
+    trade = {
+        "symbol": "INFY",
+        "side": "LONG",
+        "lots": 2,
+        "lot_size": 400,
+        "t1_lots": 1,
+        "t2_lots": 1,
+        "remaining_qty": 800,
+        "entry_price": 1000.0,
+        "sl": 975.0,
+        "t1": 1040.0,
+        "t2": 1060.0,
+        "atr": 15.0,
+        "status": "OPEN",
+    }
+    # 15m intraday monitor passes quote without open; must trigger HARD_STOP (not GAP_THROUGH)
+    intraday_market = {"price": 970.0, "bid": 969.9, "ask": 970.1, "atr": 15.0}
+    dec = evaluate_future_exit(trade, intraday_market, evaluate_gap=False)
+    assert dec is not None
+    assert dec.rule == "HARD_STOP"
+    assert dec.action == "EXIT_ALL"

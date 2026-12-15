@@ -110,3 +110,14 @@ def test_merge_combined_oi_aligns_near_and_next_by_date():
     ]
     merged = merge_combined_oi(daily, [near, next_m])
     assert merged == [1000, 1100, 1200]
+
+
+def test_merge_combined_oi_preserves_none_on_missing_dates():
+    daily = [
+        {"date": "2026-12-01", "close": 100.0},
+        {"date": "2026-12-02", "close": 101.0},
+        {"date": "2026-12-03", "close": 102.0},
+    ]
+    near = [{"date": "2026-12-01", "oi": 1000}, {"date": "2026-12-03", "oi": 900}]
+    merged = merge_combined_oi(daily, [near])
+    assert merged == [1000, None, 900]

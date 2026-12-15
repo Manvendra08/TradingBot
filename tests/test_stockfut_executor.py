@@ -178,3 +178,134 @@ def test_execute_candidate_entry_skips_paper_when_live_succeeds_and_falls_back_o
     assert p_tid2 == 201
     assert l_rsn2 == "LIVE_ORDER_OR_GATE_BLOCKED"
     paper_exec.enter.assert_called_once()
+
+
+def test_partial_entry_fill_creates_managed_trade_and_protects_filled_qty():
+    from src.models.schema import get_conn
+    init_db()
+    row = _sample_row()  # 2 lots * 550 = 1100 qty
+    auth = SimpleNamespace(is_authorized=True, is_shadow=False, reason="OK")
+    mock_kite = MagicMock()
+    mock_kite.instruments.return_value = [{"tradingsymbol": row.tradingsymbol, "tick_size": 0.05}]
+    mock_kite.order_history.return_value = [
+        {"status": "CANCELLED", "filled_quantity": 550, "average_price": 1126.0}
+    ]
+    mock_client = MagicMock()
+    mock_client.kite = mock_kite
+
+    tid = None
+    try:
+        with patch("src.stockfut.executor.authorize_broker_execution", return_value=auth), \
+             patch("src.engine.live_trading.place_kite_order", return_value="ORD_PART"), \
+             patch("src.engine.live_trading.confirm_order_fill", side_effect=[("PENDING", "timeout"), ("CANCELLED", "cancelled")]), \
+             patch("src.engine.live_trading.place_kite_gtt", return_value="GTT_P1") as mock_gtt:
+            ex = LiveExecutor(kite_client=mock_client)
+            tid = ex.enter(row, quote={"price": 1125.0, "bid": 1124.8, "ask": 1125.2})
+
+        assert tid is not None
+        tr = get_stockfut_trade_by_id(tid)
+        assert tr["lots"] == 1
+        assert tr["remaining_qty"] == 550
+        assert tr["entry_price"] == 1126.0
+        assert mock_gtt.call_args.kwargs.get("quantity") == 550
+    finally:
+        if tid:
+            with get_conn() as conn:
+                conn.execute("DELETE FROM stockfut_trades WHERE id = ?", (tid,))
+                conn.commit()
+
+
+def test_split_gtt_second_leg_failure_cancels_first_and_verifies_flatten():
+    init_db()
+    row = _sample_row()
+    auth = SimpleNamespace(is_authorized=True, is_shadow=False, reason="OK")
+    mock_kite = MagicMock()
+    mock_kite.instruments.return_value = [{"tradingsymbol": row.tradingsymbol, "tick_size": 0.05}]
+    mock_kite.order_history.return_value = [{"status": "COMPLETE", "average_price": 1125.0}]
+    mock_client = MagicMock()
+    mock_client.kite = mock_kite
+
+    with patch("src.stockfut.executor.authorize_broker_execution", return_value=auth), \
+         patch("src.engine.live_trading.place_kite_order", side_effect=["ORD_ENT", "ORD_FLAT"]), \
+         patch("src.engine.live_trading.confirm_order_fill", side_effect=[("COMPLETE", "ok"), ("COMPLETE", "flat_ok")]) as mock_conf, \
+         patch("src.engine.live_trading.place_kite_gtt", side_effect=["GTT_1", RuntimeError("GTT2 down")]), \
+         patch("src.engine.live_trading.cancel_kite_gtt") as mock_cancel_gtt:
+        ex = LiveExecutor(kite_client=mock_client)
+        tid = ex.enter(row, quote={"price": 1125.0, "bid": 1124.8, "ask": 1125.2})
+
+    assert tid is None
+    mock_cancel_gtt.assert_called_once()
+    assert mock_cancel_gtt.call_args.args[1] == "GTT_1"
+    assert mock_conf.call_count == 2
+
+
+def test_malformed_positions_returns_none_and_aborts_live_exit():
+    from src.models.schema import insert_stockfut_trade, get_conn
+    init_db()
+    tid = insert_stockfut_trade({
+        "symbol": "TATACONSUM",
+        "tradingsymbol": "TATACONSUM26DECFUT",
+        "expiry": "2026-12-29",
+        "side": "LONG",
+        "lots": 2,
+        "lot_size": 550,
+        "entry_price": 1125.0,
+        "entry_time": "2026-12-08T09:30:00+05:30",
+        "sl": 1100.0,
+        "initial_sl": 1100.0,
+        "t1": 1160.0,
+        "t2": 1185.0,
+        "t1_lots": 1,
+        "t2_lots": 1,
+        "remaining_qty": 1100,
+        "gtt_ids": ["GTT_1"],
+        "status": "OPEN",
+        "mode": "LIVE",
+    })
+    try:
+        auth = SimpleNamespace(is_authorized=True, is_shadow=False, reason="OK")
+        mock_kite = MagicMock()
+        mock_kite.positions.return_value = {}  # malformed missing "net"
+        mock_client = MagicMock()
+        mock_client.kite = mock_kite
+        ex = LiveExecutor(kite_client=mock_client)
+
+        assert ex._get_live_broker_position_qty(mock_kite, "TATACONSUM26DECFUT") is None
+        with patch("src.stockfut.executor.authorize_broker_execution", return_value=auth):
+            ok = ex.apply_exit(tid, ExitDecision(rule="HARD_STOP", action="EXIT_ALL", lots=2, reason="sl"), quote={"price": 1099.0})
+        assert ok is False
+        assert get_stockfut_trade_by_id(tid)["status"] == "OPEN"
+    finally:
+        with get_conn() as conn:
+            conn.execute("DELETE FROM stockfut_trades WHERE id = ?", (tid,))
+            conn.commit()
+
+
+def test_execute_candidate_entry_blocks_when_executable_risk_exceeds_cap():
+    from src.stockfut.jobs import _execute_candidate_entry
+
+    row = WatchRow(
+        scan_date="2026-12-14", scan_time="19:30:00", symbol="TATACONSUM",
+        tradingsymbol="TATACONSUM26DECFUT", expiry="2026-12-29", side="LONG", bias="BULL",
+        score=85, planned_entry=1000.0, sl=990.0, t1=1030.0, t2=1050.0,
+        lots=2, lot_size=250, r_multiple=3.0, atr=15.0,
+    )
+    # Ask=1015 -> executable SL dist=25 * 500 = 12,500 > cap (1,000,000 * 0.75% * 1.25 = 9,375)
+    quote = {"price": 1012.0, "bid": 1010.0, "ask": 1015.0}
+    cfg = {"risk_budget_pct": 0.75, "max_risk_multiplier": 1.25}
+    paper_exec = MagicMock()
+    live_exec = MagicMock()
+    ctx = {
+        "paper_open": [], "live_risk_positions": [],
+        "open_paper_symbols": set(), "open_live_symbols": set(),
+        "broker_sync_ok": True, "free_margin_pct": 0.50,
+    }
+    p_tid, l_tid, p_rsn, l_rsn = _execute_candidate_entry(
+        row=row, quote=quote, cfg=cfg, equity=1_000_000.0, sector_map={},
+        paper_on=True, live_on=True, paper_exec=paper_exec, live_exec=live_exec,
+        ctx=ctx, window_tag="0930",
+    )
+    assert p_tid is None and l_tid is None
+    assert "EXECUTABLE_RISK_EXCEEDED" in p_rsn and "EXECUTABLE_RISK_EXCEEDED" in l_rsn
+    paper_exec.enter.assert_not_called()
+    live_exec.enter.assert_not_called()

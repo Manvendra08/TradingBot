@@ -204,15 +204,14 @@ def compute_features(
         sec_ret_20d = (sec_closes[-1] - sec_closes[-20]) / sec_closes[-20] * 100.0 if sec_closes[-20] > 0 else 0.0
         rs_sector = 70.0 if ret_20d > sec_ret_20d + 2.0 else (30.0 if ret_20d < sec_ret_20d - 2.0 else 50.0)
 
-    # 5. OI Flows on combined near+next month OI
+    # 5. OI Flows on combined near+next month OI (preserve None for missing observations)
     if combined_oi_daily:
-        oi_series = [float(x) for x in combined_oi_daily if x is not None]
+        oi_series: List[Optional[float]] = [float(x) if x is not None else None for x in combined_oi_daily]
     else:
-        oi_series = [float(b.get("oi") or 0.0) for b in daily]
+        oi_series = [float(b["oi"]) if b.get("oi") is not None else None for b in daily]
 
     def calc_flow(lookback: int) -> str:
         if len(closes) <= lookback or len(oi_series) <= lookback:
-            # Fallback to shorter lookback if futures contract history is shorter than 20 days
             if lookback == 20 and len(oi_series) >= 5 and len(closes) >= 5:
                 lookback = min(len(oi_series) - 1, 15)
             else:
@@ -222,7 +221,7 @@ def compute_features(
         oi_now = oi_series[-1]
         oi_prev = oi_series[-1 - lookback]
 
-        if c_prev <= 0 or oi_prev <= 0:
+        if oi_now is None or oi_prev is None or c_prev <= 0 or oi_prev <= 0:
             return "NONE"
 
         p_pct = (c_now - c_prev) / c_prev * 100.0
@@ -266,8 +265,8 @@ def compute_features(
 def merge_combined_oi(
     daily_bars: List[Dict[str, Any]],
     contract_candle_lists: List[List[Dict[str, Any]]],
-) -> List[int]:
-    """Sum daily OI across near+next month futures contracts aligned by trading date."""
+) -> List[Optional[int]]:
+    """Sum daily OI across near+next month futures contracts aligned by trading date (None if missing)."""
     if not daily_bars or not contract_candle_lists:
         return []
 
@@ -275,17 +274,21 @@ def merge_combined_oi(
     for candles in contract_candle_lists:
         for bar in candles or []:
             dt = str(bar.get("date") or bar.get("timestamp") or "")[:10]
-            if dt:
-                oi_by_date[dt] = oi_by_date.get(dt, 0) + int(bar.get("oi") or 0)
+            if dt and bar.get("oi") is not None:
+                oi_by_date[dt] = oi_by_date.get(dt, 0) + int(bar["oi"])
 
     if oi_by_date:
-        return [oi_by_date.get(str(b.get("date") or b.get("timestamp") or "")[:10], 0) for b in daily_bars]
+        return [
+            oi_by_date.get(str(b.get("date") or b.get("timestamp") or "")[:10])
+            for b in daily_bars
+        ]
 
     n = len(daily_bars)
-    return [
-        sum(int(c[i].get("oi") or 0) for c in contract_candle_lists if c and i < len(c))
-        for i in range(n)
-    ]
+    out: List[Optional[int]] = []
+    for i in range(n):
+        vals = [int(c[i]["oi"]) for c in contract_candle_lists if c and i < len(c) and c[i].get("oi") is not None]
+        out.append(sum(vals) if vals else None)
+    return out
 
 
 def market_regime(

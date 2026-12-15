@@ -72,3 +72,67 @@ def test_halt_flag_persistence():
     set_halt(False)
     halted_cleared, _ = is_halted()
     assert halted_cleared is False
+
+
+def test_check_entry_requires_margin_data_when_requested():
+    cand = {"symbol": "INFY", "side": "LONG", "lots": 2, "lot_size": 400, "entry_price": 1500.0}
+    ok, reason = check_entry(cand, [], equity=10_000_000.0, free_margin_pct=None, require_margin_data=True)
+    assert ok is False
+    assert reason == "MARGIN_FETCH_FAILED"
+
+
+def test_mode_loss_limits_isolates_modes_counts_partial_and_resets_weekly():
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    from src.models.schema import get_conn, init_db, insert_stockfut_trade, update_stockfut_trade
+    from src.stockfut.portfolio_risk import check_mode_loss_limits
+
+    init_db()
+    ist = ZoneInfo("Asia/Kolkata")
+    now_ist = datetime.now(ist)
+    today_iso = now_ist.isoformat()
+    last_week_iso = (now_ist - timedelta(days=now_ist.weekday() + 3)).isoformat()
+
+    created_ids = []
+    try:
+        # 1. SHADOW huge loss must NOT block LIVE
+        s_id = insert_stockfut_trade({
+            "symbol": "SHADOWX", "tradingsymbol": "SHADOWX26DECFUT", "expiry": "2026-12-31",
+            "side": "LONG", "lots": 2, "lot_size": 500, "entry_price": 1000.0, "entry_time": today_iso,
+            "sl": 950.0, "initial_sl": 950.0, "t1": 1080.0, "t2": 1120.0,
+            "t1_lots": 1, "t2_lots": 1, "remaining_qty": 0, "status": "CLOSED", "mode": "SHADOW",
+        })
+        update_stockfut_trade(s_id, {"pnl": -500000.0, "exit_time": today_iso})
+        created_ids.append(s_id)
+        ok_live, rsn_live = check_mode_loss_limits("LIVE", equity=10_000_000.0, cfg={"daily_loss_limit_pct": 0.02})
+        assert ok_live is True, rsn_live
+
+        # 2. Old consecutive losses from previous week reset on new week
+        for i in range(3):
+            old_id = insert_stockfut_trade({
+                "symbol": f"OLD{i}", "tradingsymbol": f"OLD{i}26DECFUT", "expiry": "2026-12-31",
+                "side": "LONG", "lots": 2, "lot_size": 500, "entry_price": 1000.0, "entry_time": last_week_iso,
+                "sl": 950.0, "initial_sl": 950.0, "t1": 1080.0, "t2": 1120.0,
+                "t1_lots": 1, "t2_lots": 1, "remaining_qty": 0, "status": "CLOSED", "mode": "LIVE",
+            })
+            update_stockfut_trade(old_id, {"pnl": -1000.0, "exit_time": last_week_iso})
+            created_ids.append(old_id)
+        ok_reset, rsn_reset = check_mode_loss_limits("LIVE", equity=10_000_000.0, cfg={"consecutive_loss_limit": 3})
+        assert ok_reset is True, rsn_reset
+
+        # 3. PARTIAL trade realized P&L is counted toward daily limit
+        p_id = insert_stockfut_trade({
+            "symbol": "PARTL", "tradingsymbol": "PARTL26DECFUT", "expiry": "2026-12-31",
+            "side": "LONG", "lots": 2, "lot_size": 500, "entry_price": 1000.0, "entry_time": today_iso,
+            "sl": 950.0, "initial_sl": 950.0, "t1": 1080.0, "t2": 1120.0,
+            "t1_lots": 1, "t2_lots": 1, "remaining_qty": 500, "status": "PARTIAL", "mode": "LIVE",
+        })
+        update_stockfut_trade(p_id, {"pnl": -210000.0})
+        created_ids.append(p_id)
+        ok_part, rsn_part = check_mode_loss_limits("LIVE", equity=10_000_000.0, cfg={"daily_loss_limit_pct": 0.02})
+        assert ok_part is False and "DAILY_LOSS_LIMIT_BREACHED" in rsn_part
+    finally:
+        if created_ids:
+            with get_conn() as conn:
+                conn.execute(f"DELETE FROM stockfut_trades WHERE id IN ({','.join('?' for _ in created_ids)})", tuple(created_ids))
+                conn.commit()

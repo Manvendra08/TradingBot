@@ -520,8 +520,9 @@ class StockfutReconciler:
                 and gid not in to_cancel
             ):
                 to_cancel.append(gid)
+        is_shadow = str(trade.get("mode") or "").upper() == "SHADOW"
         if to_cancel:
-            lex._cancel_gtts(k, to_cancel, shadow_mode=False)
+            lex._cancel_gtts(k, to_cancel, shadow_mode=is_shadow, symbol=str(trade.get("symbol") or ""))
 
         lot_size = int(trade.get("lot_size") or 1)
         rem_lots = max(0, eff_qty // max(1, lot_size))
@@ -574,7 +575,7 @@ class StockfutReconciler:
                 lot_size=lot_size,
                 last_price=last_px,
                 atr_est=atr_est,
-                shadow_mode=False,
+                shadow_mode=is_shadow,
             )
             return new_gtts, None
         except Exception as g_exc:
