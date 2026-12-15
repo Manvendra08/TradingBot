@@ -219,6 +219,10 @@ def fetch_and_cache_instruments(
 
                     key = (name, exp_str, strike, otype)
                     cache[key] = {
+                        "name": name,
+                        "expiry": exp_str,
+                        "strike": strike,
+                        "instrument_type": otype,
                         "tradingsymbol": tsym,
                         "instrument_token": token,
                         "lot_size": lot_size,
@@ -387,20 +391,31 @@ def parse_tradingsymbol(tsym: str) -> dict:
         return {"symbol": "", "option_type": "FUT", "strike": 0.0, "expiry": ""}
     tsym = tsym.upper().strip()
 
-    # 1. Fast cache lookup if instrument cache is loaded
-    if tsym in _TRADINGSYMBOL_INDEX:
-        inst = _TRADINGSYMBOL_INDEX[tsym]
-        exp = inst.get("expiry")
+    # 1. Fast cache lookup if instrument cache is loaded with full contract metadata
+    cached_meta = _TRADINGSYMBOL_INDEX.get(tsym)
+    if cached_meta:
+        exp = cached_meta.get("expiry")
         exp_str = exp.strftime("%Y-%m-%d") if hasattr(exp, "strftime") else str(exp or "")
-        return {
-            "symbol": inst.get("name") or tsym,
-            "option_type": inst.get("instrument_type") or ("CE" if tsym.endswith("CE") else ("PE" if tsym.endswith("PE") else "FUT")),
-            "strike": float(inst.get("strike") or 0.0),
-            "expiry": exp_str,
-            "instrument_token": inst.get("instrument_token"),
-            "lot_size": inst.get("lot_size"),
-            "tick_size": inst.get("tick_size", 0.05),
-        }
+        inst_name = cached_meta.get("name") or cached_meta.get("symbol") or ""
+        inst_otype = cached_meta.get("instrument_type") or cached_meta.get("option_type") or ""
+        inst_strike = cached_meta.get("strike")
+        if inst_name and inst_otype and (exp_str or inst_otype == "FUT") and inst_strike is not None:
+            return {
+                "symbol": inst_name,
+                "option_type": inst_otype,
+                "strike": float(inst_strike),
+                "expiry": exp_str,
+                "instrument_token": cached_meta.get("instrument_token"),
+                "lot_size": cached_meta.get("lot_size"),
+                "tick_size": cached_meta.get("tick_size", 0.05),
+            }
+
+    def _with_meta(parsed: dict) -> dict:
+        if cached_meta:
+            for k in ("instrument_token", "lot_size", "tick_size"):
+                if cached_meta.get(k) is not None and k not in parsed:
+                    parsed[k] = cached_meta[k]
+        return parsed
 
     m_chars = {
         "1": "01", "2": "02", "3": "03", "4": "04", "5": "05", "6": "06",
@@ -417,7 +432,7 @@ def parse_tradingsymbol(tsym: str) -> dict:
         strike = float(m_opt_w.group(5))
         ot = m_opt_w.group(6)
         exp = f"20{yy}-{m_chars.get(m_char, '01')}-{dd}"
-        return {"symbol": sym, "option_type": ot, "strike": strike, "expiry": exp}
+        return _with_meta({"symbol": sym, "option_type": ot, "strike": strike, "expiry": exp})
 
     # 3. Monthly options pattern: NIFTY24OCT25000CE or NATURALGAS24NOV250CE
     m_opt_m = re.match(r"^([A-Z\-]+)(\d{2})([A-Z]{3})(\d+(?:\.\d+)?)(CE|PE)$", tsym)
@@ -426,7 +441,7 @@ def parse_tradingsymbol(tsym: str) -> dict:
         strike = float(m_opt_m.group(4))
         ot = m_opt_m.group(5)
         exp = get_expiry_for_tradingsymbol(tsym) or ""
-        return {"symbol": sym, "option_type": ot, "strike": strike, "expiry": exp}
+        return _with_meta({"symbol": sym, "option_type": ot, "strike": strike, "expiry": exp})
 
     # 4. Weekly futures pattern
     m_fut_w = re.match(r"^([A-Z\-]+)(\d{2})([0-9OND])(\d{2})(?:FUT)?$", tsym)
@@ -436,14 +451,14 @@ def parse_tradingsymbol(tsym: str) -> dict:
         m_char = m_fut_w.group(3)
         dd = m_fut_w.group(4)
         exp = f"20{yy}-{m_chars.get(m_char, '01')}-{dd}"
-        return {"symbol": sym, "option_type": "FUT", "strike": 0.0, "expiry": exp}
+        return _with_meta({"symbol": sym, "option_type": "FUT", "strike": 0.0, "expiry": exp})
 
     # 5. Monthly futures pattern
     m_fut = re.match(r"^([A-Z\-]+)(\d{2})([A-Z]{3})(?:FUT)?$", tsym)
     if m_fut:
         sym = m_fut.group(1)
         exp = get_expiry_for_tradingsymbol(tsym) or ""
-        return {"symbol": sym, "option_type": "FUT", "strike": 0.0, "expiry": exp}
+        return _with_meta({"symbol": sym, "option_type": "FUT", "strike": 0.0, "expiry": exp})
 
     # Fallback
     ot = "FUT"
@@ -451,7 +466,7 @@ def parse_tradingsymbol(tsym: str) -> dict:
         ot = "CE"
     elif tsym.endswith("PE"):
         ot = "PE"
-    return {"symbol": tsym, "option_type": ot, "strike": 0.0, "expiry": ""}
+    return _with_meta({"symbol": tsym, "option_type": ot, "strike": 0.0, "expiry": ""})
 
 
 def resolve_instrument(

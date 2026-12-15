@@ -1641,18 +1641,29 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
                         log.debug("%s: skipping %s live/shadow entry (verdict unavailable or edge gate)", symbol, sid)
                     elif live_or_shadow_enabled:
                         # A12 FIX: Obey specialized strategy gates and synchronization from the paper runner.
-                        # If the paper runner was BLOCKED, in CONFLICT, or HOLDING an existing position from an earlier cycle,
-                        # skip new live entry to maintain synchronization and avoid duplicate/mismatched live structures.
+                        # Never skip exit monitoring on open live books even when new entries are skipped.
                         if strat_paper_on and isinstance(res, dict):
                             act = str(res.get("action") or "").upper()
                             if act.startswith("BLOCKED") or act == "CONFLICT":
                                 log.info("%s: skipping %s live/shadow entry — paper runner was %s (%s)", symbol, sid, act, res.get("reason"))
+                                if sid == "MULTILEG":
+                                    try:
+                                        from src.engine.multileg_live_trading import run_multileg_live_strategy
+                                        run_multileg_live_strategy(symbol, scan_context, scan_digest_id, intel, ai_verdict=None, exit_check=True)
+                                    except Exception:
+                                        log.exception("%s: live/shadow multileg exit monitoring failed", symbol)
+                                elif sid == "TFSS":
+                                    try:
+                                        from src.engine.tfss_execution import run_live_tfss_strategy
+                                        run_live_tfss_strategy(symbol, scan_context, scan_digest_id, intel, ai_verdict=None, exit_check=True)
+                                    except Exception:
+                                        log.exception("%s: live/shadow TFSS exit monitoring failed", symbol)
                                 continue
                             if sid == "MULTILEG" and act in ("HOLD", "HOLDING"):
-                                open_live = [b for b in (res.get("live_books") or []) if b.get("trade_mode") in ("LIVE", "SHADOW") and b.get("status") == "OPEN"]
+                                from src.engine.multileg_live_trading import _open_live_books
+                                open_live = _open_live_books(symbol)
                                 if not open_live and (res.get("live_books") or []):
-                                    log.info("%s: skipping new multileg live entry — paper is holding active book(s) from earlier cycle", symbol)
-                                    continue
+                                    log.info("%s: paper holding active book(s) while live has 0 books — allowing live runner to evaluate exits/entries independently", symbol)
                         if sid in ("CORE", "NG_MOMENTUM", "NG_PARITY", "NG_EVENT"):
                             live_intel = intel
                             if sid == "NG_PARITY":

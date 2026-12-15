@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
 import pytz
@@ -959,6 +959,16 @@ def cancel_kite_gtt(kite, gtt_id: str, shadow_mode: bool) -> bool:
         if any(tok in err_l for tok in ("not found", "invalid gtt", "already", "cancelled", "inactive", "triggered")):
             log.info("Kite GTT %s already inactive/closed on broker: %s", gtt_id, e)
             return True
+        if any(tok in err_l for tok in ("internal conversion", "does not exist")):
+            try:
+                if hasattr(kite, "get_gtts"):
+                    all_gtts = kite.get_gtts() or []
+                    gid_s = str(gtt_id).strip()
+                    if not any(str(g.get("id", "")).strip() == gid_s for g in all_gtts):
+                        log.info("Kite GTT %s confirmed absent on broker (%s) — treating as cancelled", gtt_id, e)
+                        return True
+            except Exception:
+                pass
         log.warning("Kite GTT cancellation failed for ID %s: %s", gtt_id, e)
         return False
 
@@ -1954,8 +1964,8 @@ def run_live_trading(
         # Defer GTT and use POLL exit fallback for safety until resolved
         exit_mode = "POLL"
         # Spawn background thread to poll fill and place GTT (BUG-003)
-        sl_trigger = float(plan["sl_premium"])
-        target_trigger = float(plan["target_premium"])
+        sl_trigger = float(sl_prem_val)
+        target_trigger = float(tgt_prem_val)
         sl_limit = (
             round(sl_trigger * 0.95, 2)
             if plan["side"] == "BUY"
@@ -3194,7 +3204,6 @@ def sync_direct_kite_positions() -> None:
     from config.holidays import is_market_holiday
     from config.settings import _is_testing, WATCH_SYMBOLS
     if not _is_testing:
-        from datetime import datetime, timezone, timedelta
         now_ist = datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
         if not any(is_market_open(s, now_ist) and not is_market_holiday(s, now_ist) for s in WATCH_SYMBOLS):
             log.debug("[live_trading] All markets closed or holiday — skipping direct Kite position sync")
@@ -3223,7 +3232,6 @@ def sync_direct_kite_positions() -> None:
     monitored_bases = ["NIFTY", "BANKNIFTY", "SENSEX", "NATURALGAS", "CRUDEOIL", "GOLD", "SILVER"]
 
     import re
-    from datetime import datetime, timedelta, timezone
 
     from src.engine.symbol_resolver import parse_tradingsymbol
     from src.models.schema import get_conn, insert_live_trade
@@ -3366,7 +3374,8 @@ def sync_direct_kite_positions() -> None:
                 resolved_dt = resolve_instrument(sym, dt_exp, stk, str(ot or "FUT"))
                 if resolved_dt and resolved_dt.get("tradingsymbol"):
                     dt_ts = resolved_dt["tradingsymbol"]
-            except Exception:
+            except Exception as _res_err:
+                log.warning("[reconcile] resolve_instrument failed for %s (%s %s): %s", sym, dt_exp, stk, _res_err)
                 dt_ts = ""
 
             if dt_ts:
@@ -3503,7 +3512,8 @@ def sync_direct_kite_positions() -> None:
                     )
                     if resolved_leg and resolved_leg.get("tradingsymbol"):
                         leg_ts = resolved_leg["tradingsymbol"]
-                except Exception:
+                except Exception as _leg_res_err:
+                    log.warning("[reconcile] resolve_instrument failed for multileg leg %s (%s %s): %s", book["symbol"], leg_exp, leg.get("strike"), _leg_res_err)
                     leg_ts = ""
 
                 leg_spec = f"{book['symbol']}:{leg['option_type']}:{int(leg['strike'] or 0)}:{leg['side']}"
@@ -3656,7 +3666,6 @@ def sync_direct_kite_positions() -> None:
                 if not symbol_key and base_sym in ("NATURALGAS", "CRUDEOIL"):
                     try:
                         from config.symbol_classes import get_futures_expiry
-                        from src.engine.symbol_resolver import resolve_instrument
 
                         fut_expiry = get_futures_expiry(base_sym)
                         if fut_expiry:
@@ -3869,7 +3878,7 @@ def check_all_live_exits_every_2_min() -> None:
     # Quick check if there are any open live single-leg trades or multi-leg books
     with get_conn(read_only=True) as conn:
         open_trades = [dict(r) for r in conn.execute(
-            "SELECT * FROM live_trades WHERE status = 'OPEN' AND (trade_status IS NULL OR trade_status != 'SHADOW')"
+            "SELECT * FROM live_trades WHERE status = 'OPEN' AND (trade_status IS NULL OR trade_status != 'SHADOW') AND COALESCE(setup_type, '') != 'TFSS'"
         ).fetchall()]
         open_books = [dict(r) for r in conn.execute(
             "SELECT * FROM multi_leg_trades WHERE status = 'OPEN' AND UPPER(trade_mode) = 'LIVE'"
