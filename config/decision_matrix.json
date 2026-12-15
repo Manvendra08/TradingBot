@@ -16,6 +16,7 @@
     "_doc": "Direction x Vol bucket -> ordered allowed structure set (first entry is default)",
     "NEUTRAL": {
       "LOW": [
+        "IRON_CONDOR",
         "SHORT_STRANGLE"
       ],
       "MID": [

@@ -2293,44 +2293,71 @@ def _attempt_new_live_entry(
             seg = "commodity" if exchange == "MCX" else "equity"
             m_info = kite.margins(seg) or {}
             net_avail = float(m_info.get("net") or 0.0)
-            margin_orders = [
-                {
-                    "exchange": exchange,
-                    "tradingsymbol": resolved_map[i]["tradingsymbol"],
-                    "transaction_type": str(leg.get("side") or "SELL").upper(),
-                    "variety": getattr(kite, "VARIETY_REGULAR", "regular"),
-                    "product": getattr(kite, "PRODUCT_NRML", "NRML"),
-                    "order_type": getattr(kite, "ORDER_TYPE_LIMIT", "LIMIT"),
-                    "quantity": int(leg.get("lots") or 1) * lot_size,
-                    "price": float(leg.get("premium") or 0.0),
-                    "trigger_price": 0,
-                }
-                for i, leg in enumerate(sorted_legs)
-            ]
-            bm = kite.basket_order_margins(margin_orders, consider_positions=True) or {}
-            req_margin = float(
-                ((bm.get("initial") or {}).get("total"))
-                or ((bm.get("final") or {}).get("total"))
-                or 0.0
-            )
-            if net_avail <= 0 or req_margin <= 0 or req_margin > net_avail:
-                shortfall = max(0.0, req_margin - net_avail)
-                log.warning(
-                    "[multileg-live] %s: pre-flight Kite margin failed/insufficient — required ₹%.2f, available ₹%.2f (shortfall ₹%.2f); aborting before Leg 1",
-                    symbol,
-                    req_margin,
-                    net_avail,
-                    shortfall,
+
+            # Advisory Finding 1: Iterative lot-halving on margin shortfall
+            # Attempt to auto-scale down lot size when basket margin exceeds available margin
+            original_lots = lots
+            max_downscale_attempts = 4  # 4 halvings: e.g., 20 → 10 → 5 → 2 → 1
+            for attempt in range(max_downscale_attempts + 1):
+                margin_orders = [
+                    {
+                        "exchange": exchange,
+                        "tradingsymbol": resolved_map[i]["tradingsymbol"],
+                        "transaction_type": str(leg.get("side") or "SELL").upper(),
+                        "variety": getattr(kite, "VARIETY_REGULAR", "regular"),
+                        "product": getattr(kite, "PRODUCT_NRML", "NRML"),
+                        "order_type": getattr(kite, "ORDER_TYPE_LIMIT", "LIMIT"),
+                        "quantity": int(lots) * lot_size,
+                        "price": float(leg.get("premium") or 0.0),
+                        "trigger_price": 0,
+                    }
+                    for i, leg in enumerate(sorted_legs)
+                ]
+                bm = kite.basket_order_margins(margin_orders, consider_positions=True) or {}
+                req_margin = float(
+                    ((bm.get("initial") or {}).get("total"))
+                    or ((bm.get("final") or {}).get("total"))
+                    or 0.0
                 )
-                _alert(
-                    f"margin-blocked:{symbol}",
-                    f"⚠️ **[MULTILEG LIVE]** `{symbol}` {strategy_type} blocked before Leg 1: "
-                    f"Kite margin check failed/insufficient (required ₹{req_margin:,.0f}, available ₹{net_avail:,.0f}).",
-                )
-                return {
-                    "action": "BLOCKED_MARGIN",
-                    "reason": f"Insufficient/invalid Kite margin for basket (required ₹{req_margin:,.0f}, available ₹{net_avail:,.0f})",
-                }
+
+                # If margin check passes, proceed with current lot size
+                if net_avail > 0 and req_margin > 0 and req_margin <= net_avail:
+                    if lots < original_lots:
+                        log.info(
+                            "[multileg-live] %s: auto-scaled lots from %d to %d (required ₹%.0f, available ₹%.0f)",
+                            symbol, original_lots, lots, req_margin, net_avail
+                        )
+                        _alert(
+                            f"lot-downscale:{symbol}",
+                            f"ℹ️ **[MULTILEG LIVE]** `{symbol}` {strategy_type} auto-scaled lots from {original_lots} to {lots} "
+                            f"(required ₹{req_margin:,.0f}, available ₹{net_avail:,.0f}).",
+                        )
+                    break
+
+                # If margin insufficient and we can halve, try smaller lot size
+                if lots > 1 and attempt < max_downscale_attempts:
+                    lots = max(1, lots // 2)
+                    continue
+
+                # If even 1 lot exceeds margin, block
+                if lots == 1:
+                    shortfall = max(0.0, req_margin - net_avail)
+                    log.warning(
+                        "[multileg-live] %s: pre-flight Kite margin failed/insufficient even at 1 lot — required ₹%.2f, available ₹%.2f (shortfall ₹%.2f); aborting before Leg 1",
+                        symbol,
+                        req_margin,
+                        net_avail,
+                        shortfall,
+                    )
+                    _alert(
+                        f"margin-blocked:{symbol}",
+                        f"⚠️ **[MULTILEG LIVE]** `{symbol}` {strategy_type} blocked before Leg 1: "
+                        f"Kite margin check failed/insufficient even at 1 lot (required ₹{req_margin:,.0f}, available ₹{net_avail:,.0f}).",
+                    )
+                    return {
+                        "action": "BLOCKED_MARGIN",
+                        "reason": f"Insufficient/invalid Kite margin for basket even at 1 lot (required ₹{req_margin:,.0f}, available ₹{net_avail:,.0f})",
+                    }
         except Exception as m_err:
             log.error("[multileg-live] %s: pre-flight Kite basket margin check failed (fail-closed): %s", symbol, m_err)
             return {

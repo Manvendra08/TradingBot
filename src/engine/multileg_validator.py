@@ -338,7 +338,11 @@ def validate_multileg_trade(
                     rejection_reason=f"ITM short leg rejected: PE strike {strike} is above spot {underlying}."
                 )
 
-        # Danger ceiling check
+        # Danger ceiling check: BUY hedges (protective wings) are EXEMPT.
+        # They reduce risk, not increase it. Only check SHORT legs.
+        if action == "BUY":
+            continue  # Skip delta danger ceiling for protective BUY wings
+
         if v_delta is not None and strat_upper:
             abs_delta = abs(float(v_delta))
             leg_role = "SHORT" if action == "SELL" else "LONG"
