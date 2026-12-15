@@ -3427,8 +3427,33 @@ def list_multi_leg_trades(status_filter: str | None = None, trade_mode_filter: s
                                 cmp = cand_ltp
                                 break
                     
+                    if cmp is None and op_type in ("CE", "PE") and stk:
+                        # Fallback 1: latest option_chain_snapshots row (e.g. after market close when >15m old)
+                        from src.engine.trade_plan import is_valid_option_premium
+                        if exp:
+                            opt_rows = conn.execute(
+                                "SELECT ltp FROM option_chain_snapshots WHERE (symbol=? OR symbol=?) AND expiry=? AND ABS(strike - ?) < 0.01 AND option_type=? AND ltp IS NOT NULL AND ltp > 0 ORDER BY fetched_at DESC LIMIT 3",
+                                (symbol, base_sym, exp, float(stk), op_type)
+                            ).fetchall()
+                        else:
+                            opt_rows = conn.execute(
+                                "SELECT ltp FROM option_chain_snapshots WHERE (symbol=? OR symbol=?) AND ABS(strike - ?) < 0.01 AND option_type=? AND ltp IS NOT NULL AND ltp > 0 ORDER BY fetched_at DESC LIMIT 3",
+                                (symbol, base_sym, float(stk), op_type)
+                            ).fetchall()
+                        for opt_row in opt_rows:
+                            cand_ltp = float(opt_row["ltp"])
+                            if is_valid_option_premium(float(stk), op_type, cand_ltp, und_price):
+                                cmp = cand_ltp
+                                break
+
                     if cmp is None:
-                        # Delta-based price estimation from underlying movement (never set CMP = spot)
+                        # Fallback 2: persisted current_premium on the leg (updated by live/paper monitor)
+                        cur_p = float(leg.get("current_premium") or 0.0)
+                        if cur_p > 0:
+                            cmp = cur_p
+
+                    if cmp is None:
+                        # Fallback 3: Delta-based price estimation from underlying movement (never set CMP = spot)
                         entry_und = float(t.get("entry_underlying") or und_price or 0.0)
                         if und_price > 0 and entry_und > 0 and entry_p > 0:
                             und_move = und_price - entry_und
