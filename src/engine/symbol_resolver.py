@@ -63,7 +63,7 @@ def _save_cache_to_disk() -> None:
 
 def _load_cache_from_disk() -> bool:
     """Load instrument cache from disk. Returns True if cache is valid and fresh."""
-    global _INSTRUMENT_CACHE, _TSYM_EXPIRY_CACHE, _INSTRUMENT_CACHE_TS
+    global _INSTRUMENT_CACHE, _TRADINGSYMBOL_INDEX, _TSYM_EXPIRY_CACHE, _INSTRUMENT_CACHE_TS
 
     with _LOAD_FROM_DISK_LOCK:
         if _INSTRUMENT_CACHE:

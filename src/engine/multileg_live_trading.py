@@ -89,9 +89,27 @@ def _cancel_pending_order(kite, order_id: str) -> tuple[str, int]:
 def _check_gtt_state(kite, gtt_id: str) -> tuple[str, float]:
     """Inspect a Kite GTT and return (state, fill_price) without failing silently.
 
-    state is one of: 'FILLED', 'ACTIVE', 'INACTIVE'. Raises on API/network errors.
+    state is one of: 'FILLED', 'ACTIVE', 'INACTIVE'. Raises on API/network errors,
+    unless the GTT is confirmed absent from kite.get_gtts() (expired/purged).
     """
-    g = kite.get_gtt(gtt_id) or {}
+    try:
+        g = kite.get_gtt(gtt_id) or {}
+    except Exception as exc:
+        err_l = str(exc).lower()
+        if any(tok in err_l for tok in ("internal conversion", "not found", "invalid trigger", "does not exist")):
+            try:
+                all_gtts = kite.get_gtts() or []
+                gtt_id_str = str(gtt_id).strip()
+                if not any(str(item.get("id", "")).strip() == gtt_id_str for item in all_gtts):
+                    log.warning(
+                        "[multileg-live] GTT %s no longer exists on Kite (%s) — treating as INACTIVE",
+                        gtt_id,
+                        exc,
+                    )
+                    return "INACTIVE", 0.0
+            except Exception:
+                pass
+        raise
     st = str(g.get("status") or "").lower()
     if st == "triggered":
         for o in g.get("orders") or []:

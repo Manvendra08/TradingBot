@@ -1009,6 +1009,65 @@ def is_valid_positions_snapshot(
     return True, "OK"
 
 
+_MISSING_RECONCILE_SEEN: dict[str, float] = {}
+_RECONCILE_CONFIRM_MIN_AGE_SEC: float = 60.0
+
+
+def _is_spec_active_same_month(
+    spec: str,
+    exp_str: str,
+    active_kite_exp_specs: dict[str, int],
+    active_kite_specs: dict[str, int],
+) -> tuple[bool, int]:
+    """Match spec when resolve_instrument failed, tolerating monthly expiry day diffs (e.g. 29th vs 31st)."""
+    if exp_str and active_kite_exp_specs:
+        exp_spec = f"{spec}:{exp_str}"
+        if exp_spec in active_kite_exp_specs:
+            return True, active_kite_exp_specs[exp_spec]
+        ym_prefix = f"{spec}:{exp_str[:7]}"
+        for k, qty in active_kite_exp_specs.items():
+            if k.startswith(ym_prefix):
+                return True, qty
+        return False, 0
+    if spec in active_kite_specs:
+        return True, active_kite_specs[spec]
+    return False, 0
+
+
+def _confirm_reconcile_flat_on_kite(
+    reconcile_key: str,
+    label: str,
+    exp_str: str,
+    has_closing_order: bool,
+) -> bool:
+    """Require positive proof (closing order or expired contract) or 2 consecutive misses >=60s apart."""
+    if has_closing_order:
+        _MISSING_RECONCILE_SEEN.pop(reconcile_key, None)
+        return True
+    if exp_str:
+        try:
+            from datetime import datetime, timedelta, timezone
+            now_ist_date = (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)).date()
+            if datetime.strptime(exp_str[:10], "%Y-%m-%d").date() < now_ist_date:
+                _MISSING_RECONCILE_SEEN.pop(reconcile_key, None)
+                return True
+        except Exception:
+            pass
+    now_ts = time.time()
+    first_seen = _MISSING_RECONCILE_SEEN.get(reconcile_key)
+    if first_seen is None:
+        _MISSING_RECONCILE_SEEN[reconcile_key] = now_ts
+        log.warning(
+            "[reconcile] %s missing from Kite positions without a closing order — deferring auto-close until next cycle",
+            label,
+        )
+        return False
+    if (now_ts - first_seen) < _RECONCILE_CONFIRM_MIN_AGE_SEC:
+        return False
+    _MISSING_RECONCILE_SEEN.pop(reconcile_key, None)
+    return True
+
+
 def _get_base_symbol(symbol: str) -> str:
     parts = str(symbol).upper().strip().split()
     if not parts:
@@ -3313,25 +3372,12 @@ def sync_direct_kite_positions() -> None:
             if dt_ts:
                 is_active = dt_ts in active_kite_symbols
                 active_qty = active_kite_symbols.get(dt_ts, 0)
-            elif exp_spec and active_kite_exp_specs:
-                is_active = exp_spec in active_kite_exp_specs
-                active_qty = active_kite_exp_specs.get(exp_spec, 0)
-            elif dt_exp:
-                # Expiry was specified on the trade, yet could not resolve tradingsymbol or match expiry — fallback to spec ONLY if no other expiry active
-                is_active = spec in active_kite_specs
-                active_qty = active_kite_specs.get(spec, 0)
             else:
-                is_active = spec in active_kite_specs
-                active_qty = active_kite_specs.get(spec, 0)
+                is_active, active_qty = _is_spec_active_same_month(
+                    spec, dt_exp, active_kite_exp_specs, active_kite_specs
+                )
 
             if not is_active:
-                log.info(
-                    "Auto-closing reconciled %s trade ID %s (%s %s) no longer active on Kite",
-                    dt.get("setup_type"),
-                    dt["id"],
-                    dt_ts or exp_spec or spec,
-                    dt_exp,
-                )
                 # Finding B4: Reconciled closes record true opposite-side fill price from order history if available
                 exit_prem = None
                 exit_txn_type = "SELL" if str(sd or "").upper() == "BUY" else "BUY"
@@ -3354,6 +3400,22 @@ def sync_direct_kite_positions() -> None:
                 except Exception as ord_err:
                     log.debug("Could not lookup fill price for reconciled trade #%s: %s", dt["id"], ord_err)
 
+                if not _confirm_reconcile_flat_on_kite(
+                    f"single:{dt['id']}",
+                    f"{dt.get('setup_type')} trade #{dt['id']} ({dt_ts or exp_spec or spec})",
+                    dt_exp,
+                    has_closing_order=(exit_prem is not None and exit_prem > 0),
+                ):
+                    continue
+
+                log.info(
+                    "Auto-closing reconciled %s trade ID %s (%s %s) no longer active on Kite",
+                    dt.get("setup_type"),
+                    dt["id"],
+                    dt_ts or exp_spec or spec,
+                    dt_exp,
+                )
+
                 if exit_prem is not None and exit_prem > 0:
                     conn.execute(
                         "UPDATE live_trades SET status='CLOSED_MANUAL', closed_at=?, exit_premium=?, reason='Closed on Kite (reconciled)', broker_message='Auto-closed via Kite position reconciliation' WHERE id=?",
@@ -3375,6 +3437,7 @@ def sync_direct_kite_positions() -> None:
                 except Exception:
                     pass
             else:
+                _MISSING_RECONCILE_SEEN.pop(f"single:{dt['id']}", None)
                 # Position is active on Kite — verify quantity alignment
                 kite_qty = active_qty
                 if kite_qty != trade_qty:
@@ -3443,21 +3506,22 @@ def sync_direct_kite_positions() -> None:
                 except Exception:
                     leg_ts = ""
 
+                leg_spec = f"{book['symbol']}:{leg['option_type']}:{int(leg['strike'] or 0)}:{leg['side']}"
                 if leg_ts:
                     is_open_on_kite = leg_ts in active_kite_symbols
-                elif leg_exp and active_kite_exp_specs:
-                    exp_spec = f"{book['symbol']}:{leg['option_type']}:{int(leg['strike'] or 0)}:{leg['side']}:{leg_exp}"
-                    is_open_on_kite = exp_spec in active_kite_exp_specs
                 else:
-                    leg_spec = f"{book['symbol']}:{leg['option_type']}:{int(leg['strike'] or 0)}:{leg['side']}"
-                    is_open_on_kite = leg_spec in active_kite_specs
+                    is_open_on_kite, _ = _is_spec_active_same_month(
+                        leg_spec, leg_exp, active_kite_exp_specs, active_kite_specs
+                    )
 
                 if is_open_on_kite:
+                    _MISSING_RECONCILE_SEEN.pop(f"leg:{leg['id']}", None)
                     still_open_count += 1
                     continue
 
                 # This individual leg is flat on Kite — lookup exit price and close leg in DB
                 leg_exit_prem = None
+                has_leg_closing_order = False
                 exit_txn_type = "SELL" if str(leg.get("side") or "").upper() == "BUY" else "BUY"
                 try:
                     if orders_cache is None:
@@ -3476,9 +3540,18 @@ def sync_direct_kite_positions() -> None:
                                 avg_p = float(o.get("average_price") or 0.0)
                                 if avg_p > 0:
                                     leg_exit_prem = avg_p
+                                    has_leg_closing_order = True
                                     break
                 except Exception:
                     pass
+                if not _confirm_reconcile_flat_on_kite(
+                    f"leg:{leg['id']}",
+                    f"multileg book #{book['id']} leg #{leg['id']} ({leg_ts or leg_spec})",
+                    leg_exp,
+                    has_closing_order=has_leg_closing_order,
+                ):
+                    still_open_count += 1
+                    continue
                 if leg_exit_prem is None:
                     leg_exit_prem = float(leg.get("current_premium") or leg.get("entry_premium") or 0.0)
                 leg["reconciled_exit_premium"] = leg_exit_prem
