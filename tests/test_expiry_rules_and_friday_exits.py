@@ -164,7 +164,7 @@ class TestFridayWeekendAutoExit:
                 "symbol": "NIFTY",
                 "expiry": "2026-07-09",
                 "verdict_label": "Long Buildup",
-                "side": "BUY",
+                "side": "SELL",
                 "option_type": "CE",
                 "strike": 22000.0,
                 "entry_underlying": 22000.0,
@@ -188,7 +188,7 @@ class TestFridayWeekendAutoExit:
                     "NIFTY",
                     "2026-07-09",
                     "Long Buildup",
-                    "BUY",
+                    "SELL",
                     "CE",
                     22000.0,
                     22000.0,
@@ -208,7 +208,7 @@ class TestFridayWeekendAutoExit:
                 "SELECT * FROM paper_trades WHERE id=?", (trade_id,)
             ).fetchone()
             assert p_trade["status"] == "CLOSED_WEEKEND"
-            assert p_trade["exit_premium"] == 149.25
+            assert p_trade["exit_premium"] == 150.75
 
             # Verify live trade status closed in DB (since mock_exit_live will be called and mock closing should update it)
             assert mock_exit_live.call_count == 1

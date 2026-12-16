@@ -66,11 +66,35 @@ def _insert_multileg_book(trade_mode: str = "LIVE", status: str = "OPEN", leg_or
         "symbol": "SENSEX",
         "structure": "IRON_CONDOR",
         "strategy_type": "IRON_CONDOR",
-        "net_premium": 120.0,
+        "net_premium": 200.0,
         "margin_req": 80000.0,
         "opened_at": _now(-30),
         "status": "OPEN",
         "book_id": book_id,
+        "trade_ref": f"REF-{book_id}",
+        "total_pnl": 0.0,
+        "exit_reason": None,
+        "closed_at": None,
+        "snapshot_id": None,
+        "reason": "pr1 test",
+        "profit_factor": None,
+        "exit_underlying": None,
+        "net_delta": 0.0,
+        "net_theta": 0.0,
+        "net_vega": 0.0,
+        "max_profit": 200.0,
+        "max_loss": -500.0,
+        "profit_target_pct": 0.5,
+        "stop_loss_pct": 1.0,
+        "time_decay_exit_dte": 0,
+        "adjustment_count": 0,
+        "confidence_score": 0.8,
+        "entry_quality_score": 0.8,
+        "digest_id": None,
+        "ai_model_name": None,
+        "structural_invalidation_spot": None,
+        "initial_sl_underlying": None,
+        "config_version": None,
         "expiry": "2026-12-17",
         "entry_underlying": 84500.0,
         "trade_mode": trade_mode,
@@ -83,6 +107,15 @@ def _insert_multileg_book(trade_mode: str = "LIVE", status: str = "OPEN", leg_or
             "strike": 85500.0,
             "option_type": "CE",
             "entry_premium": 200.0,
+            "exit_premium": None,
+            "delta": -0.2,
+            "theta": 5.0,
+            "vega": -2.0,
+            "iv": 18.0,
+            "rationale": "pr1 test",
+            "status": "OPEN",
+            "closed_at": None,
+            "exit_reason": None,
             "current_premium": 180.0,
             "expiry": "2026-12-17",
             "broker_order_id": leg_order_id,
@@ -300,7 +333,8 @@ def test_partial_fill_on_cancelled_single_leg_exit_updates_remaining_lots():
     mock_kite.order_history.return_value = [{"status": "CANCELLED", "filled_quantity": 75, "average_price": 165.0}]
 
     with patch("src.engine.broker_gate.authorize_broker_execution", return_value=SimpleNamespace(is_authorized=True, is_shadow=False, reason="AUTHORIZED")), \
-         patch("src.engine.live_trading.resolve_instrument", return_value={"tradingsymbol": "NIFTY26DEC25000CE", "tick_size": 0.05}), \
+         patch("src.engine.live_trading.resolve_instrument", return_value={"tradingsymbol": "NIFTY26DEC25000CE", "tick_size": 0.05, "instrument_token": 123456}), \
+         patch("src.engine.symbol_resolver.resolve_instrument", return_value={"tradingsymbol": "NIFTY26DEC25000CE", "tick_size": 0.05, "instrument_token": 123456}), \
          patch("src.engine.live_trading.place_kite_order", return_value="EXIT_PARTIAL_1"), \
          patch("src.engine.live_trading.confirm_order_fill", return_value=("CANCELLED", "Cancelled after 1 lot")):
         with pytest.raises(RuntimeError, match="Remaining 1 lot"):
@@ -522,6 +556,7 @@ def test_sync_direct_kite_positions_does_not_conflate_expiries():
          patch("config.settings._is_testing", True), \
          patch("src.engine.live_trading.get_kite_client", return_value=mock_kite), \
          patch("src.engine.live_trading.resolve_instrument", side_effect=_fake_resolve), \
+         patch("src.engine.symbol_resolver.resolve_instrument", side_effect=_fake_resolve), \
          patch("src.alerts.telegram_dispatcher.send_text"):
         sync_direct_kite_positions()
 
