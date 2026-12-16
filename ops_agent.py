@@ -19,6 +19,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -102,39 +103,33 @@ class SingleInstanceLock:
                 pass
 
 
-def _is_market_hours() -> bool:
-    """Check if current time is within NSE or MCX market hours (IST), excluding holidays."""
-    now = datetime.now(IST)
-    weekday = now.weekday()
-    if weekday >= 5:  # Saturday or Sunday
-        return False
-    hour = now.hour
-    minute = now.minute
-    time_val = hour * 100 + minute
-    # NSE equity / F&O: 09:15-15:40 IST (including SEBI Call Auction Session)
-    # MCX: 09:00 to 23:30 (summer) / 23:55 (winter DST)
-    nse_time = 915 <= time_val <= 1540
+def _market_sessions(now: datetime) -> tuple[bool, bool]:
+    """Exchange-wide monitoring windows, independent of contract entry cutoffs."""
+    if now.weekday() >= 5:
+        return False, False
+    clock = (now.hour, now.minute)
     try:
-        from src.engine.time_guards import get_mcx_close_time
-        close_h, close_m = get_mcx_close_time(now)
-        mcx_close_val = close_h * 100 + close_m
+        from src.engine.time_guards import get_mcx_close_time, get_nse_fno_close_time
+
+        nse_close = get_nse_fno_close_time(now)
+        mcx_close = get_mcx_close_time(now)
     except Exception:
-        mcx_close_val = 2355
-    mcx_time = 900 <= time_val <= mcx_close_val
-
-    nse_open = nse_time
-    mcx_open = mcx_time
-
+        log.warning("Cannot resolve session close, using fallback windows", exc_info=True)
+        nse_close, mcx_close = (15, 45), (23, 55)
+    nse_open = (9, 15) <= clock < nse_close
+    mcx_open = (9, 0) <= clock < mcx_close
     try:
         from config.holidays import is_market_holiday
-        if nse_time and is_market_holiday("NIFTY", now):
-            nse_open = False
-        if mcx_time and is_market_holiday("NATURALGAS", now):
-            mcx_open = False
-    except Exception:
-        pass
 
-    return nse_open or mcx_open
+        nse_open = nse_open and not is_market_holiday("NIFTY", now)
+        mcx_open = mcx_open and not is_market_holiday("NATURALGAS", now)
+    except Exception:
+        log.warning("Could not check exchange holidays", exc_info=True)
+    return nse_open, mcx_open
+
+
+def _is_market_hours() -> bool:
+    return any(_market_sessions(datetime.now(IST)))
 
 
 logging.basicConfig(
@@ -1007,6 +1002,56 @@ class PlaybookResult:
     critical: bool = False
 
 
+def _sentinel_escalations() -> list[PlaybookResult]:
+    """P13 deduplicates per incident. An open warning must not hide another symbol."""
+    cutoff = (datetime.now(IST) - timedelta(hours=72)).isoformat()
+    with closing(sqlite3.connect(Path(BOT_DB_PATH).as_uri() + "?mode=ro", uri=True, timeout=5)) as bot:
+        bot.row_factory = sqlite3.Row
+        if not bot.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sentinel_incidents'").fetchone():
+            return []
+        rows = bot.execute(
+            "SELECT * FROM sentinel_incidents WHERE ts >= ? ORDER BY id DESC LIMIT 50", (cutoff,)
+        ).fetchall()
+    if not rows:
+        return []
+    with closing(_get_incidents_conn()) as local:
+        seen = {row[0] for row in local.execute("SELECT trigger_state FROM incidents WHERE playbook_id='P13'")}
+
+    results: list[PlaybookResult] = []
+    for row in reversed(rows):
+        key = str(row["id"])
+        if key in seen:
+            continue
+        try:
+            details = json.loads(row["diagnostics_json"])
+        except (ValueError, TypeError):
+            details = {}
+        if not isinstance(details, dict):
+            details = {}
+        critical = row["severity"] == "CRITICAL"
+        message = (
+            f"P13 | SCAN SENTINEL | {row['symbol']} | {row['severity']}\n"
+            f"{row['summary'][:500]}\nAssessment: {row['root_cause'][:650]}\n"
+            f"Recommendation: {row['recommended_action']}"
+        )
+        channels: list[str] = []
+        # Legacy rows have no queue receipt and already attempted direct Telegram.
+        if details.get("telegram_queued") is True:
+            channels.append("Telegram queued")
+        if ROLLOUT_LEVEL > 0:
+            if details.get("telegram_queued") is False and _send_telegram(message):
+                channels.append("Telegram")
+            if _send_discord(message):
+                channels.append("Discord")
+            if critical and _send_fallback(message):
+                channels.append("fallback")
+        _log_incident("P13", key, row["recommended_action"], ", ".join(channels) or "Logged only")
+        results.append(PlaybookResult(
+            action_taken=f"P13_sentinel_{row['symbol']}", escalated=bool(channels), critical=critical,
+        ))
+    return results
+
+
 def run_playbooks(snap: HealthSnapshot, sm: StateMachine) -> list[PlaybookResult]:
     results = []
     now_ts = time.time()
@@ -1335,59 +1380,9 @@ def run_playbooks(snap: HealthSnapshot, sm: StateMachine) -> list[PlaybookResult
 
     # ── P13: Scan Sentinel Diagnostics ──
     try:
-        db_uri = Path(BOT_DB_PATH).as_uri() + "?mode=ro"
-        conn = sqlite3.connect(db_uri, uri=True, timeout=5.0)
-        conn.row_factory = sqlite3.Row
-        
-        # Check if table sentinel_incidents exists
-        table_exists = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='sentinel_incidents'"
-        ).fetchone()
-        
-        if table_exists:
-            # Get latest unnotified sentinel incidents
-            local_conn = _get_incidents_conn()
-            notified_rows = local_conn.execute(
-                "SELECT trigger_state FROM incidents WHERE playbook_id='P13'"
-            ).fetchall()
-            notified_ids = {
-                int(r["trigger_state"])
-                for r in notified_rows
-                if r["trigger_state"] and str(r["trigger_state"]).isdigit()
-            }
-            local_conn.close()
-            
-            # Fetch latest 50 incidents from nsebot.db
-            db_incidents = conn.execute(
-                "SELECT * FROM sentinel_incidents ORDER BY id DESC LIMIT 50"
-            ).fetchall()
-            
-            for incident in reversed(db_incidents):
-                inc_id = incident["id"]
-                if inc_id not in notified_ids:
-                    # Log locally to prevent duplicate alerts
-                    _log_incident(
-                        playbook_id="P13",
-                        trigger=str(inc_id),
-                        action=incident["recommended_action"],
-                        result="Alerted"
-                    )
-                    
-                    # Send escalation
-                    msg = (
-                        f"🔬 **SENTINEL | {incident['symbol']} | {incident['severity']}**\n\n"
-                        f"📊 **Anomaly:** {incident['summary']}\n"
-                        f"🔍 **Root Cause:** {incident['root_cause']}\n"
-                        f"🛠️ **Action:** {incident['recommended_action']}\n"
-                    )
-                    
-                    is_crit = incident["severity"].upper() == "CRITICAL"
-                    _escalate("P13", msg, critical=is_crit)
-                    results.append(PlaybookResult(action_taken=f"P13_sentinel_{incident['symbol']}", escalated=True, critical=is_crit))
-                    
-        conn.close()
-    except Exception as e:
-        log.warning("P13: Failed to check sentinel incidents: %s", e)
+        results.extend(_sentinel_escalations())
+    except (sqlite3.Error, OSError, ValueError):
+        log.exception("P13: Failed to check Sentinel incidents")
 
     # ── P14: Large Drawdown / Hard Risk Trade Watchdog ──
     try:
@@ -1546,28 +1541,7 @@ def main():
 
                 # Staleness-based checks
                 now_ist = datetime.now(IST)
-                time_val = now_ist.hour * 100 + now_ist.minute
-                is_weekday = now_ist.weekday() < 5
-                nse_time = 915 <= time_val <= 1540 and is_weekday
-                try:
-                    from src.engine.time_guards import get_mcx_close_time
-                    c_h, c_m = get_mcx_close_time(now_ist)
-                    mcx_c_val = c_h * 100 + c_m
-                except Exception:
-                    mcx_c_val = 2355
-                mcx_time = 900 <= time_val <= mcx_c_val and is_weekday
-
-                nse_open = nse_time
-                mcx_open = mcx_time
-                try:
-                    from config.holidays import is_market_holiday
-                    if nse_time and is_market_holiday("NIFTY", now_ist):
-                        nse_open = False
-                    if mcx_time and is_market_holiday("NATURALGAS", now_ist):
-                        mcx_open = False
-                except Exception:
-                    pass
-                in_market = nse_open or mcx_open
+                nse_open, mcx_open = _market_sessions(now_ist)
 
                 for key, cfg in _COMPONENT_THRESHOLDS.items():
                     row = health_by_key.get(key)

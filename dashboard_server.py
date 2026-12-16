@@ -15,7 +15,7 @@ import subprocess
 import threading
 import time
 import sys
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -6727,43 +6727,69 @@ async def ops_incidents():
 
 
 @app.get("/api/sentinel-incidents", response_class=JSONResponse)
-async def sentinel_incidents():
-    """Return last 50 Scan Sentinel incidents from nsebot.db."""
+async def sentinel_incidents() -> JSONResponse:
+    """Return the latest diagnoses and their scan provenance, including legacy rows."""
     try:
-        conn = sqlite3.connect(DB_PATH)
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute(
-            """SELECT id, ts, symbol, severity, summary, root_cause, recommended_action, action_executed, diagnostics_json 
-               FROM sentinel_incidents ORDER BY ts DESC LIMIT 50"""
-        ).fetchall()
-        conn.close()
-        return JSONResponse([dict(r) for r in rows])
-    except Exception as e:
-        log.warning("sentinel-incidents query failed: %s", e)
-        return JSONResponse([])
+        with closing(sqlite3.connect(Path(DB_PATH).as_uri() + "?mode=ro", uri=True, timeout=3)) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """SELECT id, ts, symbol, severity, summary, root_cause, recommended_action,
+                          action_executed, diagnostics_json
+                   FROM sentinel_incidents ORDER BY id DESC LIMIT 50"""
+            ).fetchall()
+        incidents = []
+        for row in rows:
+            try:
+                details = json.loads(row["diagnostics_json"])
+            except (TypeError, ValueError):
+                details = {}
+            if not isinstance(details, dict):
+                details = {}
+            incidents.append({
+                **dict(row), "snapshot_id": details.get("snapshot_id"),
+                "triggered_rules": details.get("triggered_rules", []),
+                "diagnostic_source": details.get("diagnostic_source"),
+            })
+        return JSONResponse(incidents)
+    except (sqlite3.Error, ValueError):
+        log.warning("Sentinel incident history unavailable", exc_info=True)
+        return JSONResponse([], status_code=503)
 
 
 @app.get("/api/sentinel-runs", response_class=JSONResponse)
-async def sentinel_runs():
-    """Return recent scan run reports from data/sentinel/latest.jsonl."""
+async def sentinel_runs() -> JSONResponse:
+    """Return the last published scan for each symbol with current session context."""
+    from config.settings import IST, MCX_SYMBOLS
+    from src.engine.scan_sentinel import _expiry, _in_session
+
     try:
         runs_file = DATA_DIR / "sentinel" / "latest.jsonl"
         if not runs_file.exists():
             return JSONResponse([])
-        
-        runs = []
-        with open(runs_file, "r", encoding="utf-8") as f:
-            for line in f:
-                if line.strip():
-                    try:
-                        runs.append(json.loads(line))
-                    except:
-                        pass
-        # Return last 20 runs per symbol, max 50 total
-        return JSONResponse(runs[-50:])
-    except Exception as e:
-        log.warning("sentinel-runs query failed: %s", e)
-        return JSONResponse([])
+        runs: dict[str, dict] = {}
+        now = datetime.now(IST)
+        nse_interval, mcx_interval = get_scan_frequency_nse(), get_scan_frequency_mcx()
+        with runs_file.open(encoding="utf-8") as stream:
+            for line in stream:
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict) or not isinstance(row.get("symbol"), str) or row.get("is_test"):
+                    continue
+                symbol = row["symbol"]
+                row["session_open"] = _in_session(symbol, now, _expiry(row.get("expiry")))
+                interval = mcx_interval if symbol.partition(" ")[0] in MCX_SYMBOLS else nse_interval
+                row["stale_minutes"] = interval * 2
+                runs[symbol] = row
+        if not runs and runs_file.stat().st_size:
+            return JSONResponse([], status_code=503)
+        return JSONResponse(list(runs.values()))
+    except (OSError, ValueError, TypeError):
+        log.warning("Sentinel telemetry unavailable", exc_info=True)
+        return JSONResponse([], status_code=503)
 
 
 # ── Supervise Ops Agent (keeps the Ops Agent Activity Log live) ────────────

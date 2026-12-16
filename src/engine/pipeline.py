@@ -15,7 +15,7 @@ import logging
 import re
 import threading
 import time
-from concurrent.futures import as_completed
+from concurrent.futures import Future, as_completed
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -333,31 +333,37 @@ def run_pipeline(symbols: list[str] | None = None, force: bool = False, is_test:
             _ensure_kite_health()
             _ensure_shoonya_session()  # warm Shoonya token before fetch deadline clock starts
 
-        futures = [pipeline_io_executor.submit(_prefetch_symbol_data, symbol, fetched_at) for symbol in symbols]
+        futures = {pipeline_io_executor.submit(_prefetch_symbol_data, symbol, fetched_at): symbol for symbol in symbols}
         prefetched = []
         for fut in as_completed(futures):
             try:
                 prefetched.append(fut.result())
-            except Exception:
-                log.exception("Prefetch stage failed for a symbol")
+            except Exception as exc:
+                symbol = futures[fut]
+                log.exception("Prefetch stage failed for %s", symbol)
+                if not is_test:
+                    _report_scan_failure({"symbol": symbol, "fetched_at": fetched_at}, "CRASHED", type(exc).__name__)
 
         # BUG-H07 FIX: Safe sorted() key with fallback for normalized symbols
         symbols_list = list(symbols)
         for packet in sorted(prefetched, key=lambda x: symbols_list.index(x["symbol"]) if x["symbol"] in symbols_list else 999):
             try:
-                _process_prefetched_symbol(packet, is_test=is_test)
-                try:
-                    from src.models.schema import stamp_health
-                    stamp_health(f"last_scan_{packet['symbol']}", "OK", f"scan_ok fetched_at={fetched_at}")
-                except Exception:
-                    pass
-            except Exception:
+                from src.engine.scan_sentinel import ScanRunRecorder
+
+                with ScanRunRecorder(packet["symbol"], metadata_only=True) as recorder:
+                    packet["_scan_errors"] = recorder.errors
+                    packet["_scan_warnings"] = recorder.warnings
+                    _process_prefetched_symbol(packet, is_test=is_test)
+                if not is_test and not packet.get("_scan_failed"):
+                    try:
+                        from src.models.schema import stamp_health
+                        stamp_health(f"last_scan_{packet['symbol']}", "OK", f"scan_ok fetched_at={fetched_at}")
+                    except Exception:
+                        log.warning("%s: Could not stamp scan health", packet["symbol"], exc_info=True)
+            except Exception as exc:
                 log.exception("Unhandled pipeline error for %s", packet.get("symbol"))
-                try:
-                    from src.models.schema import stamp_health
-                    stamp_health(f"last_scan_{packet.get('symbol', 'UNKNOWN')}", "DOWN", f"pipeline_error")
-                except Exception:
-                    pass
+                if not is_test:
+                    _report_scan_failure(packet, "CRASHED", type(exc).__name__)
 
         log.info("Pipeline run complete | %s", fetched_at)
         if not is_test:
@@ -381,14 +387,15 @@ def _async_llm_enrich_and_edit(
     message_id: int,
     dedup_suppressed: int,
     intel_text_base: str,
-) -> None:
+) -> Any:
     """
     Background task to fetch LLM verdict and edit digest message.
     Runs after digest v1 is sent; edits message with v2 containing thesis.
     """
+    llm_verdict = None
     try:
         from src.engine.llm_enrichment import get_llm_verdict
-        
+
         time.sleep(1.5)  # Pacing delay to avoid Groq TPM limits
         with _llm_pacing_lock:
             llm_verdict = get_llm_verdict(
@@ -468,37 +475,53 @@ def _async_llm_enrich_and_edit(
             log.debug("%s: async LLM digest v2 edit failed, sending follow-up", symbol)
             send_text(f"🔄 *Updated analysis for {symbol}:*\n\n{thesis_line}")
 
-        # Update Scan Sentinel with enriched LLM verdict
-        try:
-            from src.engine.scan_sentinel import run_sentinel
-
-            oc_data = scan_context.get("oc_data") or {}
-            opt_rows = scan_context.get("option_rows") or oc_data.get("strikes") or []
-            src_val = scan_context.get("source") or (opt_rows[0].get("fetcher_source") if opt_rows else oc_data.get("source", "unknown"))
-            exp_val = scan_context.get("current_expiry") or scan_context.get("expiry") or oc_data.get("expiry", "")
-            ul_val = float(scan_context.get("underlying") or scan_context.get("underlying_price") or oc_data.get("underlying_price") or 0.0)
-
-            sentinel_report_v2 = _build_sentinel_report(
-                symbol,
-                scan_duration_ms=0,
-                opt_rows=opt_rows,
-                underlying_price=ul_val,
-                expiry=exp_val,
-                source=src_val,
-                llm_verdict=llm_verdict,
-                intel=intel,
-                scan_context=scan_context,
-                is_test=False,
-                warnings=scan_context.get("warnings") or [],
-                errors=scan_context.get("errors") or [],
-                fetcher_errors=scan_context.get("fetcher_errors", []),
-                snapshot_id=scan_context.get("snapshot_id"),
-            )
-            pipeline_io_executor.submit(lambda: run_sentinel(sentinel_report_v2))
-        except Exception:
-            log.warning("%s: Scan Sentinel async update failed", symbol, exc_info=True)
     except Exception as e:
         log.warning("%s: async LLM enrichment thread failed: %s", symbol, e)
+    return llm_verdict
+
+
+def _report_scan_failure(packet: dict, status: str, reason: str) -> None:
+    """Cover exits before the normal report, without sending raw exception payloads."""
+    from src.engine.scan_sentinel import run_sentinel
+    from src.models.schema import stamp_health
+
+    packet["_scan_failed"] = True
+    symbol = packet["symbol"]
+    try:
+        stamp_health(f"last_scan_{symbol}", "DOWN", f"{status}: {reason}")
+    except Exception:
+        log.warning("%s: Failed to stamp scan failure", symbol, exc_info=True)
+    try:
+        oc = packet.get("oc_data") or {}
+        pipeline_io_executor.submit(run_sentinel, {
+            "symbol": symbol, "status": status, "trade_decision_status": status,
+            "trade_decision_reason": reason, "source": oc.get("source", "failed"),
+            "expiry": oc.get("expiry"), "snapshot_id": packet.get("snapshot_id"),
+            "timestamp_ist": datetime.now(IST).isoformat(), "fetched_at": packet.get("fetched_at"),
+            "scan_duration_ms": max(0, int((time.time() - packet.get("start_time", time.time())) * 1000)),
+            "errors": [reason], "total_strikes": len(oc.get("strikes") or []),
+            "is_test": False,
+        })
+    except Exception:
+        log.exception("%s: Sentinel failure submission failed", symbol)
+
+
+def _schedule_sentinel(enrichment: Future | None, **fields: Any) -> None:
+    """Dispatch once, whether enrichment succeeds, fails, or is cancelled."""
+    from src.engine.scan_sentinel import run_sentinel
+
+    def submit_report(future: Future | None = None) -> None:
+        try:
+            if future is not None and not future.cancelled() and future.exception() is None:
+                fields["llm_verdict"] = future.result() or fields["llm_verdict"]
+            pipeline_io_executor.submit(run_sentinel, _build_sentinel_report(**fields))
+        except Exception:
+            log.exception("%s: Sentinel submission failed", fields["symbol"])
+
+    if enrichment is None:
+        submit_report()
+    else:
+        enrichment.add_done_callback(submit_report)
 
 
 def _build_sentinel_report(
@@ -518,75 +541,73 @@ def _build_sentinel_report(
     fetcher_errors: list,
     snapshot_id: str | None = None,
 ) -> dict:
-    """Shared builder for Scan Sentinel report dicts.
+    """Capture the signal contract and only measured values from the decision and verdict."""
+    from src.engine.scan_sentinel import _number, _option_contract
 
-    Computes the IST timestamp correctly (field was previously filled with
-    UTC, not IST, despite the name `timestamp_ist`).
-    """
-    ts_ist = datetime.now(IST).isoformat()
+    ctx = scan_context or {}
+    td = (intel or {}).get("trade_decision") or ctx.get("trade_decision") or {}
+    ts_ist = ctx.get("_sentinel_timestamp") or datetime.now(IST).isoformat()
 
-    def _get_num_val(val):
-        if val is None:
+    def verdict(key: str) -> Any:
+        return llm_verdict.get(key) if isinstance(llm_verdict, dict) else getattr(llm_verdict, key, None)
+
+    def premium(key: str) -> float | None:
+        text = str(verdict(key) or "").replace(",", "")
+        if re.search(r"\b(underlying|spot|index)\b", text, re.IGNORECASE):
             return None
-        m = re.search(r"(\d+(?:\.\d+)?)", str(val))
-        return float(m.group(1)) if m else None
+        match = re.search(r"\d+(?:\.\d+)?", text)
+        return _number(match.group()) if match else None
 
-    td = (intel or {}).get("trade_decision") or {}
-    delta = td.get("delta")
-    theta = td.get("theta")
-    vega = td.get("vega")
-
-    # Fallback: if trade_decision lacks Greeks (e.g. blocked scan or candidate from LLM),
-    # extract Greeks directly from opt_rows matching llm_instrument
-    if (delta is None or theta is None or vega is None) and llm_verdict:
-        instr = str(getattr(llm_verdict, "instrument", "") or "")
-        m = re.search(r"(\d+(?:\.\d+)?)\s*(CE|PE)", instr, re.IGNORECASE)
-        if m:
-            try:
-                target_strike = float(m.group(1))
-                target_ot = m.group(2).upper()
-                for row in (opt_rows or []):
-                    if (
-                        abs(float(row.get("strike") or 0) - target_strike) < 0.01
-                        and str(row.get("option_type") or "").upper() == target_ot
-                    ):
-                        if delta is None:
-                            delta = row.get("delta")
-                        if theta is None:
-                            theta = row.get("theta")
-                        if vega is None:
-                            vega = row.get("vega")
-                        break
-            except (ValueError, TypeError):
-                pass
+    contract = _option_contract(str(verdict("instrument") or ""))
+    greeks = {key: _number(td.get(key)) for key in ("delta", "theta", "vega")}
+    resolved_expiry = td.get("resolved_expiry")
+    if contract:
+        strike, side = contract
+        if ((td.get("strike") is not None and _number(td["strike"]) != strike)
+                or (td.get("option_side") and td["option_side"] != side)):
+            greeks = dict.fromkeys(greeks)
+            resolved_expiry = None
+        for row in opt_rows:
+            if _number(row.get("strike")) == strike and str(row.get("option_type")).upper() == side:
+                resolved_expiry = resolved_expiry or row.get("expiry")
+                for key, value in greeks.items():
+                    if value is None:
+                        greeks[key] = _number(row.get(key))
+                break
 
     return {
         "symbol": symbol,
         "timestamp_ist": ts_ist,
         "scan_duration_ms": scan_duration_ms,
-        "underlying_price": float(underlying_price or 0.0),
+        "underlying_price": _number(underlying_price) or 0.0,
         "expiry": expiry or "",
         "source": source or "unknown",
         "total_strikes": len(opt_rows),
-        "zero_ltp_strikes": sum(1 for s in opt_rows if float(s.get("ltp") or 0.0) == 0.0),
-        "zero_oi_strikes": sum(1 for s in opt_rows if int(s.get("oi") or 0) == 0),
-        "llm_action": getattr(llm_verdict, "action", None) if llm_verdict else None,
-        "llm_instrument": getattr(llm_verdict, "instrument", None) if llm_verdict else None,
-        "llm_entry_premium": _get_num_val(getattr(llm_verdict, "entry_premium_range", None)) if llm_verdict else None,
-        "llm_target_1": _get_num_val(getattr(llm_verdict, "target_1", None)) if llm_verdict else None,
-        "llm_target_2": _get_num_val(getattr(llm_verdict, "target_2", None)) if llm_verdict else None,
-        "llm_stop_loss": _get_num_val(getattr(llm_verdict, "stop_loss", None)) if llm_verdict else None,
-        "trade_decision_status": td.get("status") if td else None,
-        "trade_decision_reason": td.get("reason") if td else None,
-        "lots": td.get("lots") or td.get("tranche_count", 1) if td else 1,
-        "delta": delta,
-        "theta": theta,
-        "vega": vega,
+        "zero_ltp_strikes": sum(1 for row in opt_rows if not _number(row.get("ltp"))),
+        "zero_oi_strikes": sum(1 for row in opt_rows if not _number(row.get("oi"))),
+        "llm_action": verdict("action"),
+        "llm_instrument": verdict("instrument"),
+        "llm_confidence": _number(verdict("confidence")),
+        "llm_entry_premium": premium("entry_premium_range"),
+        "llm_target_1": premium("target_1"),
+        "llm_target_2": premium("target_2"),
+        "llm_stop_loss": premium("stop_loss"),
+        "trade_decision_status": td.get("status"),
+        "trade_decision_reason": td.get("reason"),
+        "execution_source": td.get("execution_source"),
+        "lots": td.get("lots"),
+        "margin_req": td.get("margin_req"),
+        "available_capital": td.get("available_capital"),
+        "iv_percentile_timestamp": ctx.get("iv_percentile_timestamp"),
+        "resolved_expiry": resolved_expiry,
+        "fetched_at": ctx.get("fetched_at"),
+        "is_fallback": ctx.get("is_fallback", False),
+        **greeks,
         "warnings": [w for w in (warnings or []) if w],
         "errors": [e for e in (errors or []) if e],
         "fetcher_errors": list(fetcher_errors or []),
-        "option_premium_used": _get_num_val(getattr(llm_verdict, "entry_premium_range", None)) if llm_verdict else None,
-        "snapshot_id": snapshot_id,
+        "option_premium_used": premium("entry_premium_range"),
+        "snapshot_id": snapshot_id or ctx.get("snapshot_id"),
         "log_lines": [],
         "is_test": is_test,
         "status": "COMPLETED",
@@ -1042,8 +1063,9 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
         if not is_test:
             from config.symbol_classes import is_market_open
             if is_market_open(symbol):
-                send_text(f"⚠️ **NSEBOT ALERT**: all fetchers failed for `{symbol}` at scan interval.")
+                _report_scan_failure(packet, "FETCH_FAILED", "No usable option chain from any fetcher")
             else:
+                packet["_scan_failed"] = True
                 log.info("[pipeline] Market closed for %s — suppressing off-market fetcher failure alert", symbol)
         return
 
@@ -1155,6 +1177,8 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
                 "[pipeline] %s | failed to record DATA_LEGITIMACY_FAILURE scan summary — dashboard will not show this rejection",
                 symbol,
             )
+        if not is_test:
+            _report_scan_failure(packet, "DATA_REJECTED", f"Legitimacy score {legitimacy.score}: {str(legitimacy.issues)[:300]}")
         return
 
     # Use sanitized strikes from validator
@@ -1371,6 +1395,7 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
             data_legitimacy_score=int(legitimacy.score if hasattr(legitimacy, "score") else 100),
             intel=intel or {},
         )
+        packet["snapshot_id"] = snapshot.snapshot_id
         scan_context["snapshot_id"] = snapshot.snapshot_id
         scan_context["_snapshot"] = snapshot
     except Exception:
@@ -1841,10 +1866,11 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
             else:
                 sent_digest = False
 
+        enrichment: Future | None = None
         if _async_llm_pending and telegram_message_id is not None:
             # BUG-M11 FIX: Use functools.partial for positional parameter submission
             import functools
-            pipeline_io_executor.submit(
+            enrichment = pipeline_io_executor.submit(
                 functools.partial(
                     _async_llm_enrich_and_edit,
                     symbol, intel, scan_context, new_alerts, news_data,
@@ -1926,31 +1952,22 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
 
 
         
-        # Run Scan Sentinel diagnostics asynchronously (non-blocking)
+        if is_test:
+            return
         try:
-            from src.engine.scan_sentinel import run_sentinel
-
-            t_start = packet.get("start_time", time.time())
-            scan_duration_ms = max(1, int((time.time() - t_start) * 1000))
-
-            sentinel_report = _build_sentinel_report(
-                symbol,
-                scan_duration_ms=scan_duration_ms,
-                opt_rows=oc_data.get("strikes") or [],
-                underlying_price=oc_data.get("underlying_price") or 0.0,
-                expiry=oc_data.get("expiry", ""),
-                source=oc_data.get("source", "unknown"),
-                llm_verdict=llm_verdict,
-                intel=intel,
-                scan_context=scan_context,
-                is_test=is_test,
-                warnings=scan_context.get("warnings") or [],
-                errors=scan_context.get("errors") or [],
-                fetcher_errors=scan_context.get("fetcher_errors", []),
-                snapshot_id=scan_context.get("snapshot_id"),
+            duration = max(1, int((time.time() - packet.get("start_time", time.time())) * 1000))
+            context = {**scan_context, "fetched_at": fetched_at, "is_fallback": is_fallback,
+                       "_sentinel_timestamp": datetime.now(IST).isoformat()}
+            _schedule_sentinel(
+                enrichment, symbol=symbol, scan_duration_ms=duration,
+                opt_rows=context.get("option_rows") or [],
+                underlying_price=target_signal_oc_data.get("underlying_price") or 0.0,
+                expiry=target_signal_oc_data.get("expiry") or "",
+                source=target_signal_oc_data.get("source") or "unknown",
+                llm_verdict=llm_verdict, intel=intel, scan_context=context, is_test=False,
+                warnings=context.get("warnings") or packet.get("_scan_warnings") or [],
+                errors=context.get("errors") or packet.get("_scan_errors") or [],
+                fetcher_errors=context.get("fetcher_errors") or [],
             )
-
-            # Submit to thread pool for async execution (non-blocking)
-            pipeline_io_executor.submit(lambda: run_sentinel(sentinel_report))
         except Exception:
             log.warning("%s: Scan Sentinel submission failed", symbol, exc_info=True)

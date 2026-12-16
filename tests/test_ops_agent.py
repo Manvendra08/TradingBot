@@ -9,6 +9,7 @@ import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
@@ -70,8 +71,21 @@ def _stamp_health(db_path, key, status, detail="", minutes_ago=0):
 
 
 @pytest.fixture(autouse=True)
-def suppress_ops_escalation(request, monkeypatch):
-    """Prevent tests from sending real Telegram messages via Ops Agent."""
+def suppress_ops_escalation(request, monkeypatch, tmp_path, tmp_db):
+    """Keep watchdog tests off the production DB, broker, network and system services."""
+    monkeypatch.setattr("config.holidays._DYNAMIC_HOLIDAYS_LOADED", True)
+    monkeypatch.setattr("ops_agent.AGENT_DB", tmp_path / "ops_agent.db")
+    monkeypatch.setattr("ops_agent.BOT_DB_PATH", str(tmp_db))
+    monkeypatch.setattr("src.models.schema.DB_PATH", tmp_db)
+    monkeypatch.setattr("config.runtime_config.RUNTIME_CONFIG_PATH", tmp_path / "runtime_config.json")
+    monkeypatch.setattr("ops_agent._send_telegram", lambda text: False)
+    monkeypatch.setattr("ops_agent._verify_shoonya_session", lambda: False)
+    monkeypatch.setattr("ops_agent._validate_time_via_healthchecks", lambda: True)
+    monkeypatch.setattr("ops_agent._check_disk_usage", lambda: 10.0)
+    monkeypatch.setattr("ops_agent._run_emergency_flat", lambda: False)
+    monkeypatch.setattr("ops_agent._restart_nsebot", lambda: False)
+    monkeypatch.setattr("ops_agent._reauth_shoonya", lambda: False)
+    monkeypatch.setattr("ops_agent.ROLLOUT_LEVEL", 2)
     if request.cls and request.cls.__name__ == "TestEscalation":
         return
     monkeypatch.setattr("ops_agent._send_discord", lambda text: True)
@@ -220,7 +234,7 @@ class TestHealthReading:
         )
         conn.commit()
         conn.close()
-        with patch("ops_agent.BOT_DB_PATH", str(tmp_db)):
+        with patch("ops_agent.BOT_DB_PATH", str(tmp_db)), patch("src.models.schema.DB_PATH", tmp_db):
             count = _read_open_positions_count()
             assert count == 2
 
@@ -241,7 +255,7 @@ class TestPlaybooks:
         )
         sm = StateMachine()
         with patch("ops_agent._is_market_hours", return_value=True), \
-             patch("ops_agent.os.name", "posix"), \
+             patch("ops_agent.os", SimpleNamespace(name="posix")), \
              patch("ops_agent._restart_nsebot", return_value=True), \
              patch("ops_agent.time.sleep"), \
              patch("ops_agent._read_heartbeat_age", return_value=5.0):
@@ -265,7 +279,7 @@ class TestPlaybooks:
             "C", (), {"consecutive_down": 2, "detail": ""}
         )()
         with patch("ops_agent._is_market_hours", return_value=True), \
-             patch("ops_agent.os.name", "posix"):
+             patch("ops_agent.os", SimpleNamespace(name="posix")):
             results = run_playbooks(snap, sm)
         # Should NOT restart, should escalate P02
         assert not any(r.action_taken == "restart_nsebot" for r in results)
@@ -279,6 +293,7 @@ class TestPlaybooks:
             heartbeat_age_s=300,
             heartbeat_ok=False,
             open_positions=1,
+            open_live_positions=1,
             read_source="sqlite",
         )
         sm = StateMachine()
@@ -400,7 +415,7 @@ class TestPlaybooks:
         try:
             ops_agent.ROLLOUT_LEVEL = 0
             with patch("ops_agent._is_market_hours", return_value=True), \
-                 patch("ops_agent.os.name", "posix"):
+                 patch("ops_agent.os", SimpleNamespace(name="posix")):
                 results = run_playbooks(snap, sm)
             # No actions in observe-only mode
             assert not any(r.action_taken for r in results)
@@ -557,3 +572,38 @@ class TestSchemaHealthStamps:
             conn.close()
             assert row is not None
             assert "count=1" in row[2]
+
+
+
+def test_p13_routes_unqueued_alerts_once(tmp_db, monkeypatch):
+    import ops_agent
+
+    monkeypatch.setattr(ops_agent, "BOT_DB_PATH", str(tmp_db))
+    with sqlite3.connect(tmp_db) as conn:
+        for sym, queued, age in (("NIFTY", True, 0), ("BANKNIFTY", False, 1), ("STALE", False, 73)):
+            conn.execute(
+                "INSERT INTO sentinel_incidents (ts, symbol, severity, summary, root_cause, recommended_action, diagnostics_json) "
+                "VALUES (?, ?, 'CRITICAL', 'scan failed', 'unknown', 'ALERT_ONLY', ?)",
+                ((datetime.now(IST) - timedelta(hours=age)).isoformat(), sym,
+                 json.dumps({"telegram_queued": queued})),
+            )
+    conn.close()
+    with patch("ops_agent._send_telegram", return_value=True) as telegram, \
+            patch("ops_agent._send_discord", return_value=True) as discord, \
+            patch("ops_agent._send_fallback", return_value=True) as fallback:
+        results = ops_agent._sentinel_escalations()
+        assert len(results) == 2 and all(result.critical and result.escalated for result in results)
+        assert ops_agent._sentinel_escalations() == []
+        telegram.assert_called_once()
+        assert "BANKNIFTY" in telegram.call_args.args[0]
+        assert discord.call_count == fallback.call_count == 2
+
+
+def test_ops_market_sessions_share_time_guards():
+    from ops_agent import _market_sessions
+
+    weekday = datetime(2026, 12, 16, 15, 42, tzinfo=IST)
+    assert _market_sessions(weekday) == (True, True)
+    assert _market_sessions(weekday.replace(minute=45)) == (False, True)
+    assert _market_sessions(weekday.replace(hour=23, minute=55)) == (False, False)
+    assert _market_sessions(weekday.replace(day=19)) == (False, False)

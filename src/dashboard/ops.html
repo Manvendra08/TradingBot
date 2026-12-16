@@ -467,7 +467,7 @@
     <div>
         <div class="section-title" style="margin-top:20px;">
             🛡️ Scan Sentinel Diagnostics
-            <span style="font-weight:400; font-size:10px; color:var(--text-dim); margin-left:8px;">Real-time scan anomaly detection & telemetry</span>
+            <span style="font-weight:400; font-size:10px; color:var(--text-dim); margin-left:8px;">Latest scans and recent incidents</span>
         </div>
         <div class="component-grid" id="sentinel-grid" style="grid-template-columns:repeat(auto-fill, minmax(300px, 1fr));">
             <div class="skeleton"></div>
@@ -756,8 +756,8 @@ function deriveStatus(row, meta) {
     if (row.key === "shoonya_session") {
         const detailUpper = (row.detail || "").toUpperCase();
         const isMcxFetch = detailUpper.includes("NATURALGAS") || detailUpper.includes("CRUDEOIL") || detailUpper.includes("GOLD") || detailUpper.includes("SILVER");
-        // If last fetch was MCX or if currently in evening MCX trading window (15:40 - 23:55), treat as MCX
-        if (isMcxFetch || (timeVal >= 1540 && timeVal <= 2355)) {
+        // If last fetch was MCX or if currently in evening MCX trading window (15:45 - 23:55), treat as MCX
+        if (isMcxFetch || (timeVal >= 1545 && timeVal <= 2355)) {
             segment = "MCX";
         } else {
             segment = "NSE_BSE";
@@ -769,8 +769,8 @@ function deriveStatus(row, meta) {
         isMarketClosed = true;
     } else {
         if (segment === "NSE_BSE") {
-            // NSE / BSE Index F&O: 09:15 to 15:40 IST
-            if (timeVal < 915 || timeVal > 1540) isMarketClosed = true;
+            // NSE / BSE Index F&O: 09:15 to 15:45 IST
+            if (timeVal < 915 || timeVal >= 1545) isMarketClosed = true;
         } else if (segment === "MCX") {
             // MCX Commodity Market: 09:00 to 23:55 IST (DST-aware closing)
             if (timeVal < 900 || timeVal > 2355) isMarketClosed = true;
@@ -782,7 +782,7 @@ function deriveStatus(row, meta) {
 
     // If market for this component is closed: status is OFFLINE (Market Closed)
     // Never flag closed market modules as DOWN or DEGRADED to eliminate alarm fatigue
-    if (isMarketClosed) {
+    if (row.session_open === false || (row.session_open == null && isMarketClosed)) {
         return "offline";
     }
 
@@ -804,7 +804,7 @@ function deriveStatus(row, meta) {
     }
 
     // Staleness check against component threshold (only when market is open)
-    let effectiveStaleMin = meta.staleMin;
+    let effectiveStaleMin = row.stale_minutes ?? meta.staleMin;
     if (row.key === "shoonya_session" && segment === "MCX") {
         effectiveStaleMin = 180; // MCX scan frequency can be 30-60m and session token lasts 24h
     }
@@ -896,12 +896,12 @@ function renderComponents(data) {
         const status = row.derivedStatus || "unknown";
         const badgeLabel = status === "offline" ? "MARKET CLOSED" : status.toUpperCase();
         const age = ageStr(row.updated_at);
-        const detail = row.detail || "—";
+        const detail = escapeHtml(row.detail || "—");
         return `
         <div class="component-card ${status}">
             <div class="comp-icon">${meta.icon}</div>
             <div class="comp-body">
-                <div class="comp-name">${meta.name}</div>
+                <div class="comp-name">${escapeHtml(meta.name)}</div>
                 <div class="comp-detail" title="${detail}">${formatDetail(row.key, detail)}</div>
                 <div class="comp-age">Updated ${age}</div>
             </div>
@@ -1070,81 +1070,63 @@ function escapeHtml(s) {
 }
 
 // ── Scan Sentinel Live Telemetry & Incidents ───────────────────────────────
-async function loadSentinelIncidents(activeHealth) {
-    let incidents = [];
-    let runs = [];
+async function fetchSentinel(path) {
     try {
-        const [rInc, rRuns] = await Promise.all([
-            fetch("/api/sentinel-incidents", { signal: AbortSignal.timeout(5000) }),
-            fetch("/api/sentinel-runs", { signal: AbortSignal.timeout(5000) })
-        ]);
-        if (rInc.ok) incidents = await rInc.json();
-        if (rRuns.ok) runs = await rRuns.json();
-    } catch {}
+        const response = await fetch(path, { signal: AbortSignal.timeout(5000) });
+        if (!response.ok) return null;
+        const data = await response.json();
+        return Array.isArray(data) ? data : null;
+    } catch {
+        return null;
+    }
+}
 
+function scanEvidence(row) {
+    const rules = Array.isArray(row.triggered_rules) ? row.triggered_rules.join(" · ") : "";
+    const fields = [rules, row.snapshot_id].filter(Boolean);
+    return fields.map(value => `<div style="font:10px var(--mono);overflow-wrap:anywhere;max-width:100%;">${escapeHtml(value)}</div>`).join("");
+}
+
+function renderSentinel(activeHealth, telemetry, history) {
     const grid = document.getElementById("sentinel-grid");
-    
-    // Group latest runs by symbol
-    const latestRunsBySymbol = {};
-    for (const r of runs) {
-        if (r && r.symbol) {
-            latestRunsBySymbol[r.symbol] = r;
+    const incidents = history || [];
+    const runs = telemetry || [];
+    const warnings = [];
+    if (!telemetry) warnings.push("Scan telemetry unavailable.");
+    if (!history) warnings.push("Incident history unavailable.");
+    const errors = warnings.map(text => `<div role="status" style="color:var(--yellow)">${text}</div>`).join("");
+    const cards = runs.map(r => {
+        const health = activeHealth.find(h => h.key === "sentinel_" + r.symbol);
+        const time = Date.parse(r.timestamp_ist);
+        const ts = Number.isFinite(time) ? new Date(time).toLocaleString("en-IN", {
+            day:"2-digit", month:"short", hour:"2-digit", minute:"2-digit", second:"2-digit",
+            hour12:false, timeZone:"Asia/Kolkata"
+        }) + " IST" : "Unknown time";
+        const elapsed = Number(r.scan_duration_ms);
+        const duration = elapsed > 0 ? (elapsed < 100 ? "&lt;0.1s" : (elapsed / 1000).toFixed(1) + "s") : "—";
+        const spot = r.underlying_price > 0 ? "₹" + Number(r.underlying_price).toLocaleString("en-IN", {maximumFractionDigits:2}) : "—";
+        const stale = Date.now() - time > (r.stale_minutes || 30) * 60000;
+        let status = "UNKNOWN", cls = "unknown";
+        if (r.session_open === false) {
+            status = "MARKET CLOSED"; cls = "offline";
+        } else if (r.severity === "CRITICAL" || r.status === "CRASHED" || health?.status === "DOWN") {
+            status = "CRITICAL"; cls = "down";
+        } else if (stale || r.severity === "WARNING" || elapsed > 90000 || health?.status === "DEGRADED") {
+            status = stale ? "STALE" : "WARN"; cls = "warn";
+        } else if (Number.isFinite(time) && (r.severity === "OK" || r.severity === "INFO" || health?.status === "OK")) {
+            status = r.severity === "INFO" ? "INFO" : "OK"; cls = "ok";
         }
-    }
-    const runSymbols = Object.keys(latestRunsBySymbol);
-
-    let runsHtml = "";
-    if (runSymbols.length > 0) {
-        runsHtml = `
-        <div style="grid-column:1/-1; margin-bottom:6px;">
-            <div style="font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:0.5px; color:var(--text-dim); margin-bottom:6px;">
-                ⚡ Live Scan Telemetry (${runSymbols.length} Symbols Monitored)
+        return `<div class="component-card ${cls}" style="padding:10px 14px;gap:5px;flex-direction:column;align-items:flex-start;min-width:0;">
+            <div style="display:flex;width:100%;justify-content:space-between;align-items:center;">
+                <strong>${escapeHtml(r.symbol)}</strong><span class="comp-badge ${cls}">${status}</span>
             </div>
-            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:8px;">
-                ${runSymbols.map(sym => {
-                    const r = latestRunsBySymbol[sym];
-                    const ts = r.timestamp_ist ? new Date(r.timestamp_ist).toLocaleTimeString("en-IN", {hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false,timeZone:"Asia/Kolkata"}) + " IST" : "—";
-                    const durS = (r.scan_duration_ms || 0) / 1000;
-                    const dur = durS > 0 ? durS.toFixed(1) + "s" : "<1s";
-                    
-                    const isSlow = durS > 90;
-                    const hasCrit = (r.zero_ltp_strikes > 0 && r.zero_ltp_strikes === r.total_strikes) || r.status === "CRASHED";
-
-                    // Cross-reference raw sentinel component health
-                    const rawSentinel = (activeHealth || []).find(h => h.key === `sentinel_${sym}`);
-                    const isRawWarn = rawSentinel && (rawSentinel.status === "DEGRADED" || (rawSentinel.detail || "").toLowerCase().includes("warning"));
-                    const isRawDown = rawSentinel && (rawSentinel.status === "DOWN" || rawSentinel.status === "ERROR");
-
-                    let badgeCls = "ok";
-                    let statusText = "HEALTHY";
-                    if (hasCrit || isRawDown) {
-                        badgeCls = "down";
-                        statusText = "CRITICAL";
-                    } else if (isSlow || isRawWarn) {
-                        badgeCls = "warn";
-                        statusText = "WARN";
-                    }
-
-                    const spot = r.underlying_price ? Number(r.underlying_price).toLocaleString("en-IN", {maximumFractionDigits:2}) : "—";
-                    return `
-                    <div class="component-card ${badgeCls}" style="padding:10px 14px; gap:4px; flex-direction:column; align-items:flex-start;">
-                        <div style="display:flex; width:100%; justify-content:space-between; align-items:center;">
-                            <span style="font-weight:700; font-size:12px;">${sym}</span>
-                            <span class="comp-badge ${badgeCls}" style="font-size:9px; padding:2px 6px;">${statusText}</span>
-                        </div>
-                        <div style="font-size:11px; color:var(--text-dim); display:flex; justify-content:space-between; width:100%;">
-                            <span>Spot: ₹${spot}</span>
-                            <span style="${isSlow ? 'color:var(--yellow); font-weight:600;' : ''}">${dur}</span>
-                        </div>
-                        <div style="font-size:10px; color:var(--text-dim); display:flex; flex-direction:column; gap:2px; width:100%; margin-top:2px;">
-                            <span style="white-space:nowrap;">${r.total_strikes || 0} strk · ${r.zero_ltp_strikes || 0} zero-LTP</span>
-                            <span style="font-family:var(--mono); font-size:9.5px; color:var(--text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${r.source || "live"} · ${ts}</span>
-                        </div>
-                    </div>`;
-                }).join("")}
-            </div>
+            <div>${spot} · ${duration} · ${escapeHtml(r.source || "unknown")}</div>
+            <div style="font-size:11px;color:var(--text-dim)">${Number(r.total_strikes || 0)} rows · ${Number(r.zero_ltp_strikes || 0)} zero LTP · ${Number(r.zero_oi_strikes || 0)} zero OI</div>
+            <div style="font-size:11px;color:var(--text-dim)">${ts}</div>
+            ${scanEvidence(r)}
         </div>`;
-    }
+    }).join("");
+    const runsHtml = cards || (telemetry ? '<div class="empty-state">No scan reports yet.</div>' : "");
 
     const severityClass = sev => {
         const s = (sev || "").toUpperCase();
@@ -1167,42 +1149,19 @@ async function loadSentinelIncidents(activeHealth) {
         return (nowMs - incMs) > sevenDaysMs;
     });
 
-    // Check if any scan latency or anomaly notices are active
-    const hasAnyWarning = runSymbols.some(s => {
-        const run = latestRunsBySymbol[s];
-        return run && ((run.scan_duration_ms || 0) > 90000 || run.zero_ltp_strikes > 0);
-    }) || (activeHealth || []).some(r => 
-        r.key && r.key.startsWith("sentinel_") && (r.status === "DEGRADED" || r.status === "DOWN" || r.derivedStatus === "warn")
-    );
-
     let incidentsHtml = "";
     if (recentIncidents.length > 0) {
         incidentsHtml = `
         <div style="grid-column:1/-1; margin-top:8px;">
             <div style="font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:0.5px; color:var(--text-dim); margin-bottom:6px;">
-                🚨 Active AI Diagnostic Incidents (Last 7 Days)
+                🚨 Recent incidents (last 7 days)
             </div>
             <div style="display:grid; grid-template-columns:repeat(auto-fill, minmax(300px, 1fr)); gap:10px;">
                 ${recentIncidents.map(inc => renderIncidentCard(inc, severityClass)).join("")}
             </div>
         </div>`;
-    } else {
-        // Compact single-line 13–14px status bar
-        const barBg = hasAnyWarning ? "rgba(255,209,102,0.06)" : "var(--surface-2)";
-        const barBorder = hasAnyWarning ? "rgba(255,209,102,0.3)" : "var(--border)";
-        const icon = hasAnyWarning ? "⚠️" : "🛡️";
-        const text = hasAnyWarning 
-            ? "Scan latency notices recorded above. Zero critical AI escalation incidents in the last 7 days."
-            : "Zero critical AI diagnostic incidents in the last 7 days. All live scan engines operational.";
-        const textColor = hasAnyWarning ? "var(--yellow)" : "var(--text-dim)";
-
-        incidentsHtml = `
-        <div style="grid-column:1/-1; margin-top:4px;">
-            <div style="padding:6px 14px; background:${barBg}; border:1px solid ${barBorder}; border-radius:6px; font-size:12px; font-family:var(--sans); display:flex; align-items:center; gap:8px;">
-                <span style="font-size:13px; line-height:1;">${icon}</span>
-                <span style="color:${textColor};">${text}</span>
-            </div>
-        </div>`;
+    } else if (history) {
+        incidentsHtml = '<div style="grid-column:1/-1;color:var(--text-dim)">No incidents recorded in the last 7 days.</div>';
     }
 
     let historyToggleHtml = "";
@@ -1220,29 +1179,31 @@ async function loadSentinelIncidents(activeHealth) {
         </div>`;
     }
 
-    grid.innerHTML = runsHtml + incidentsHtml + historyToggleHtml;
+    grid.innerHTML = errors + runsHtml + incidentsHtml + historyToggleHtml;
 }
 
 function renderIncidentCard(inc, severityClass) {
     const ts = inc.ts ? new Date(inc.ts).toLocaleString("en-IN", {day:"2-digit",month:"short",hour:"2-digit",minute:"2-digit",hour12:false,timeZone:"Asia/Kolkata"}) + " IST" : "—";
-    const sev = (inc.severity || "INFO").toUpperCase();
+    const sev = String(inc.severity || "INFO").toUpperCase();
     const cls = severityClass(sev);
     const sym = escapeHtml(inc.symbol || "—");
     const summary = inc.summary || "No summary";
     const rootCause = inc.root_cause || "—";
-    const action = inc.recommended_action || "ALERT_ONLY";
+    const action = escapeHtml(inc.recommended_action || "ALERT_ONLY");
+    const origin = inc.diagnostic_source === "RULES" ? "Rule check" : inc.diagnostic_source === "AI" ? "AI diagnosis" : "Diagnosis";
 
     return `
     <div class="component-card ${cls}" style="flex-direction:column; align-items:flex-start; gap:8px; width:100%;">
         <div style="display:flex; width:100%; justify-content:space-between; align-items:center;">
-            <span style="font-weight:600; font-size:13px;">${sym}</span>
-            <span class="comp-badge ${cls}">${sev}</span>
+            <span style="font-weight:600; font-size:13px;">${sym} · ${origin}</span>
+            <span class="comp-badge ${cls}">${escapeHtml(sev)}</span>
         </div>
         <div style="font-size:12px; color:var(--text); width:100%; white-space:pre-wrap; word-break:break-word;">${escapeHtml(summary)}</div>
-        <div style="font-size:11px; color:var(--text-dim); width:100%; white-space:pre-wrap; word-break:break-word;"><strong>Root cause:</strong> ${escapeHtml(rootCause)}</div>
+        <div style="font-size:11px; color:var(--text-dim); width:100%; white-space:pre-wrap; word-break:break-word;"><strong>Assessment</strong> ${escapeHtml(rootCause)}</div>
+        ${scanEvidence(inc)}
         <div style="display:flex; width:100%; justify-content:space-between; margin-top:4px; align-items:center;">
             <span style="font-size:10px; color:var(--text-dim);">${ts}</span>
-            <span style="font-size:10px; font-family:var(--mono); color:var(--accent); font-weight:600;">${action}</span>
+            <span style="font-size:10px; font-family:var(--mono); color:var(--accent); font-weight:600;">${inc.action_executed ? "Local action" : "Suggested"} · ${action}</span>
         </div>
     </div>`;
 }
@@ -1250,15 +1211,21 @@ function renderIncidentCard(inc, severityClass) {
 // ── Main fetch ─────────────────────────────────────────────────────────────
 async function refresh() {
     let healthData = null;
+    const [telemetry, history, response] = await Promise.all([
+        fetchSentinel("/api/sentinel-runs"), fetchSentinel("/api/sentinel-incidents"),
+        fetch("/health", { signal: AbortSignal.timeout(6000) }).catch(() => null)
+    ]);
     try {
-        const r = await fetch("/health", { signal: AbortSignal.timeout(6000) });
+        const r = response;
+        if (!r?.ok) throw new Error("Health data unavailable");
         const data = await r.json();
 
         // Precompute derived status for all components to ensure consistency across Banner, KPIs, and Grid
         if (data.health) {
             data.health = data.health.map(row => {
                 const meta = compMeta(row.key);
-                const derived = deriveStatus(row, meta);
+                const scan = (telemetry || []).find(item => row.key === "sentinel_" + item.symbol || row.key === "last_scan_" + item.symbol);
+                const derived = deriveStatus(scan ? {...row, session_open:scan.session_open, stale_minutes:scan.stale_minutes} : row, meta);
                 return { ...row, derivedStatus: derived };
             });
         }
@@ -1276,10 +1243,10 @@ async function refresh() {
         document.getElementById("ops-pulse").className = "pulse down";
         document.getElementById("ops-status-text").textContent = "DASHBOARD UNREACHABLE";
         document.getElementById("banner-sub").textContent = "Cannot connect to /health — dashboard service may be down";
-        document.getElementById("kpi-row").innerHTML = `<div style="grid-column:1/-1;color:var(--red);font-family:var(--mono);font-size:12px;">Error: ${e.message}</div>`;
+        document.getElementById("kpi-row").innerHTML = `<div style="grid-column:1/-1;color:var(--red);font-family:var(--mono);font-size:12px;">Error: ${escapeHtml(e.message)}</div>`;
     }
     await loadIncidents();
-    await loadSentinelIncidents(healthData ? healthData.health : []);
+    renderSentinel(healthData?.health || [], telemetry, history);
 }
 
 // ── Auto-refresh countdown ─────────────────────────────────────────────────

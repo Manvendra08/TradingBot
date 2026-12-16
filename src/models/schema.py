@@ -155,6 +155,36 @@ CREATE TABLE IF NOT EXISTS paper_trades (
 CREATE INDEX IF NOT EXISTS idx_paper_symbol_status
     ON paper_trades (symbol, status, opened_at);
 
+CREATE TABLE IF NOT EXISTS sentinel_scan_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    source TEXT,
+    underlying_price REAL,
+    expiry TEXT,
+    total_strikes INTEGER,
+    zero_ltp_strikes INTEGER,
+    zero_oi_strikes INTEGER,
+    llm_action TEXT,
+    llm_instrument TEXT,
+    snapshot_id TEXT,
+    flags TEXT,
+    flag_count INTEGER DEFAULT 0,
+    report_mode TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sentinel_incidents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    root_cause TEXT NOT NULL,
+    recommended_action TEXT NOT NULL,
+    action_executed INTEGER DEFAULT 0,
+    diagnostics_json TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS scan_summaries (
     id                     INTEGER PRIMARY KEY AUTOINCREMENT,
     symbol                 TEXT NOT NULL,
@@ -901,6 +931,7 @@ _MIGRATIONS = [
     ("M166_add_trade_mode_to_live_trades", "ALTER TABLE live_trades ADD COLUMN trade_mode TEXT DEFAULT 'LIVE'"),
     ("M167_backfill_live_trades_trade_mode", "UPDATE live_trades SET trade_mode = CASE WHEN UPPER(COALESCE(trade_status,''))='SHADOW' OR UPPER(COALESCE(broker_status,''))='SHADOW' OR COALESCE(broker_order_id,'') LIKE 'sh-%' THEN 'SHADOW' ELSE 'LIVE' END"),
     ("M168_stockfut_order_recovery", "ALTER TABLE stockfut_order_intents ADD COLUMN recovery_json TEXT"),
+    ("M169_sentinel_snapshot_id", "ALTER TABLE sentinel_scan_runs ADD COLUMN snapshot_id TEXT"),
 ]
 
 
