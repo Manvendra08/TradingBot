@@ -90,6 +90,7 @@ class ScanRunReport:
     log_lines: list[str]
     is_test: bool
     status: str
+    snapshot_id: str | None = None
 
 
 import threading
@@ -152,6 +153,7 @@ def report_from_dict(r: dict) -> ScanRunReport:
         log_lines=list(r.get("log_lines") or []),
         is_test=bool(r.get("is_test", False)),
         status=r.get("status") or "COMPLETED",
+        snapshot_id=r.get("snapshot_id"),
     )
 
 
@@ -175,6 +177,7 @@ def persist_scan_run(report_dict: dict, flags: "list[SentinelFlag]") -> None:
                     zero_oi_strikes INTEGER,
                     llm_action TEXT,
                     llm_instrument TEXT,
+                    snapshot_id TEXT,
                     flags TEXT,
                     flag_count INTEGER DEFAULT 0,
                     report_mode TEXT
@@ -187,8 +190,8 @@ def persist_scan_run(report_dict: dict, flags: "list[SentinelFlag]") -> None:
                 "INSERT INTO sentinel_scan_runs "
                 "(ts, symbol, source, underlying_price, expiry, total_strikes, "
                 " zero_ltp_strikes, zero_oi_strikes, llm_action, llm_instrument, "
-                " flags, flag_count, report_mode) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " snapshot_id, flags, flag_count, report_mode) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     now_ist.isoformat(),
                     report_dict.get("symbol"),
@@ -200,6 +203,7 @@ def persist_scan_run(report_dict: dict, flags: "list[SentinelFlag]") -> None:
                     report_dict.get("zero_oi_strikes"),
                     report_dict.get("llm_action"),
                     report_dict.get("llm_instrument"),
+                    report_dict.get("snapshot_id"),
                     json.dumps([f.rule for f in flags]),
                     len(flags),
                     report_dict.get("_report_mode", "anomalies"),

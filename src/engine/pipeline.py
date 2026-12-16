@@ -492,6 +492,7 @@ def _async_llm_enrich_and_edit(
                 warnings=scan_context.get("warnings") or [],
                 errors=scan_context.get("errors") or [],
                 fetcher_errors=scan_context.get("fetcher_errors", []),
+                snapshot_id=scan_context.get("snapshot_id"),
             )
             pipeline_io_executor.submit(lambda: run_sentinel(sentinel_report_v2))
         except Exception:
@@ -515,6 +516,7 @@ def _build_sentinel_report(
     warnings: list,
     errors: list,
     fetcher_errors: list,
+    snapshot_id: str | None = None,
 ) -> dict:
     """Shared builder for Scan Sentinel report dicts.
 
@@ -584,6 +586,7 @@ def _build_sentinel_report(
         "errors": [e for e in (errors or []) if e],
         "fetcher_errors": list(fetcher_errors or []),
         "option_premium_used": _get_num_val(getattr(llm_verdict, "entry_premium_range", None)) if llm_verdict else None,
+        "snapshot_id": snapshot_id,
         "log_lines": [],
         "is_test": is_test,
         "status": "COMPLETED",
@@ -1944,6 +1947,7 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
                 warnings=scan_context.get("warnings") or [],
                 errors=scan_context.get("errors") or [],
                 fetcher_errors=scan_context.get("fetcher_errors", []),
+                snapshot_id=scan_context.get("snapshot_id"),
             )
 
             # Submit to thread pool for async execution (non-blocking)
