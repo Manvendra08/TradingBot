@@ -932,6 +932,23 @@ _MIGRATIONS = [
     ("M167_backfill_live_trades_trade_mode", "UPDATE live_trades SET trade_mode = CASE WHEN UPPER(COALESCE(trade_status,''))='SHADOW' OR UPPER(COALESCE(broker_status,''))='SHADOW' OR COALESCE(broker_order_id,'') LIKE 'sh-%' THEN 'SHADOW' ELSE 'LIVE' END"),
     ("M168_stockfut_order_recovery", "ALTER TABLE stockfut_order_intents ADD COLUMN recovery_json TEXT"),
     ("M169_sentinel_snapshot_id", "ALTER TABLE sentinel_scan_runs ADD COLUMN snapshot_id TEXT"),
+    ("M170_direct_kite_books", """CREATE TABLE IF NOT EXISTS direct_kite_books (
+        id INTEGER PRIMARY KEY, symbol TEXT NOT NULL, expiry TEXT NOT NULL,
+        broker_account TEXT NOT NULL, confirmed_by TEXT NOT NULL, confirmed_at TEXT NOT NULL,
+        auto_exit INTEGER NOT NULL CHECK (auto_exit IN (0, 1)), stop_rupees REAL NOT NULL,
+        status TEXT NOT NULL DEFAULT 'OPEN', exit_reason TEXT, closed_at TEXT, last_evaluation TEXT
+    )"""),
+    ("M171_direct_kite_book_legs", """CREATE TABLE IF NOT EXISTS direct_kite_book_legs (
+        trade_id INTEGER PRIMARY KEY REFERENCES live_trades(id),
+        book_id INTEGER NOT NULL REFERENCES direct_kite_books(id),
+        exchange TEXT NOT NULL, tradingsymbol TEXT NOT NULL, product TEXT NOT NULL,
+        instrument_token INTEGER NOT NULL, option_type TEXT NOT NULL, side TEXT NOT NULL,
+        strike REAL NOT NULL, quantity INTEGER NOT NULL, lot_size INTEGER NOT NULL,
+        entry_premium REAL NOT NULL, tick_size REAL NOT NULL,
+        exit_tag TEXT UNIQUE, exit_order_id TEXT, exit_premium REAL, exit_filled INTEGER NOT NULL DEFAULT 0
+    )"""),
+    ("M172_direct_kite_books_active_symbol", """CREATE UNIQUE INDEX IF NOT EXISTS ux_direct_kite_book_symbol
+        ON direct_kite_books (symbol) WHERE status IN ('OPEN', 'EXIT_PENDING')"""),
 ]
 
 

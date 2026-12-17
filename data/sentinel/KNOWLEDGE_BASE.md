@@ -57,6 +57,6 @@ Use the recorded IST timestamp and the contract under review. `config/holidays.p
 
 ## Direct Kite and cutoff diagnostics
 
-- Manage Direct Kite Positions tracks broker positions individually. Automatic exits require an explicit standalone approval in `direct_kite_standalone_exit_trade_ids`. The default list is empty. Other live positions on the underlying, a mismatch in broker quantity or direction, or working orders and GTTs can block an exit. Manual multi-leg positions require operator management.
+- Manage Direct Kite Positions tracks broker positions individually. Automatic standalone exits require an ID in `direct_kite_standalone_exit_trade_ids`. Confirmed manual option books use a separate ownership record and the shared exit evaluator. Their live gate defaults off. Missing fills hold the remaining legs and preserve protection.
 - P09 checks live Natural Gas exposure at 19:40–19:59 IST on Thursday. Its restricted exit path can act on a verified, unambiguous bot-owned position. Direct Kite, mixed ownership and unresolved fills require operator review.
 - P10 reports residual live exposure outside the Friday carry exemption once the affected market is closed. The revised NSE/BSE window is 15:47–16:00 IST. P10 reports the exposure for review without submitting post-close orders.

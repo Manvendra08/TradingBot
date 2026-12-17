@@ -28,8 +28,30 @@ def live_risk_positions(
         if not friday or book["status"] != "OPEN" or not is_fully_hedged_limited_loss(book, legs):
             books.append((book, legs))
     if friday:
+        kept_groups = set()
+        for group in {str(trade.get("leg_group_id") or "") for trade in singles}:
+            if not group.startswith("direct-book:"):
+                continue
+            book_id = group.removeprefix("direct-book:")
+            manual = conn.execute(
+                "SELECT status, expiry FROM direct_kite_books WHERE id=?", (book_id,),
+            ).fetchone()
+            if manual is None or manual["status"] != "OPEN":
+                continue
+            manual_legs = [
+                {**dict(row), "lots": row["quantity"], "expiry": manual["expiry"]}
+                for row in conn.execute(
+                    "SELECT * FROM direct_kite_book_legs WHERE book_id=? AND exit_filled=0", (book_id,),
+                )
+            ]
+            if len(manual_legs) == sum(trade.get("leg_group_id") == group for trade in singles) and (
+                is_fully_hedged_limited_loss(dict(manual), manual_legs)
+            ):
+                kept_groups.add(group)
         singles = [
             trade for trade in singles
-            if trade["status"] != "OPEN" or not is_fully_hedged_limited_loss(trade)
+            if trade["status"] != "OPEN" or (
+                trade.get("leg_group_id") not in kept_groups and not is_fully_hedged_limited_loss(trade)
+            )
         ]
     return singles, books

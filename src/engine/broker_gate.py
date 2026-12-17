@@ -80,6 +80,14 @@ def authorize_broker_execution(
                     reason="Broker kill switch active in database",
                     config_snapshot=config
                 )
+            if operation == "ENTRY" and config.get("live_shadow_mode") is False and conn.execute(
+                "SELECT 1 FROM direct_kite_books WHERE symbol=? AND status IN ('OPEN','EXIT_PENDING')",
+                (symbol,),
+            ).fetchone():
+                return ExecutionAuthorization(
+                    is_authorized=False, is_shadow=False, symbol=symbol, operation=operation,
+                    reason="Underlying reserved by a confirmed Direct Kite book", config_snapshot=config,
+                )
     except Exception as e:
         log.warning("[broker-gate] Could not check broker_configs kill_switch: %s", e)
         if not is_protective_op:

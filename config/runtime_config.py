@@ -83,6 +83,7 @@ def get_fail_closed_defaults(default_freq: int = 15) -> dict:
         "autopsy_time_ist": "23:45",
         "manage_direct_kite_positions": True,
         "direct_kite_standalone_exit_trade_ids": [],
+        "direct_kite_books_live_enabled": False,
         "direct_kite_initialization_mode": "fixed_pct",
         "direct_kite_default_sl_pct": 75.0,
         "direct_kite_default_tgt_pct": 60.0,
@@ -121,7 +122,7 @@ def validate_config_dict(config: dict) -> None:
                 raise ValueError
         except (ValueError, TypeError):
             raise ValueError(f"Config field 'capital_cap_pct' must be a positive number, got {config.get('capital_cap_pct')}")
-    for bool_key in ("live_shadow_mode", "live_broker_disabled", "trading_paused", "live_ai_exit_advisor_enabled", "gemini_spark_feed_enabled", "stockfut_live_enabled", "stockfut_paper_enabled"):
+    for bool_key in ("live_shadow_mode", "live_broker_disabled", "trading_paused", "live_ai_exit_advisor_enabled", "gemini_spark_feed_enabled", "stockfut_live_enabled", "stockfut_paper_enabled", "direct_kite_books_live_enabled"):
         if bool_key in config and not isinstance(config[bool_key], bool):
             raise TypeError(f"Config field '{bool_key}' must be a boolean, got {type(config[bool_key]).__name__}")
     for list_key in ("live_enabled_broker_symbols", "paper_enabled_symbols"):
@@ -178,6 +179,7 @@ def load_runtime_config() -> dict:
         "autopsy_time_ist": "23:45",
         "manage_direct_kite_positions": True,
         "direct_kite_standalone_exit_trade_ids": [],
+        "direct_kite_books_live_enabled": False,
         "direct_kite_initialization_mode": "fixed_pct",
         "direct_kite_default_sl_pct": 75.0,
         "direct_kite_default_tgt_pct": 60.0,
