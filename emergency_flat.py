@@ -10,11 +10,13 @@ Supports both Live Broker execution (via Kite) and Shadow/Simulation execution.
 Usage:
     python emergency_flat.py              # Interactive confirmation prompt
     python emergency_flat.py --auto       # Automated run (used by ops_agent)
+    python emergency_flat.py --auto --p09-naturalgas  # Trade only verified bot-owned NG exposure
     python emergency_flat.py --dry-run    # Preview only, no actual orders placed
 """
 
 import json
 import logging
+import math
 import os
 import sqlite3
 import sys
@@ -38,6 +40,7 @@ except Exception:
 
 DRY_RUN = "--dry-run" in sys.argv
 AUTO_MODE = "--auto" in sys.argv or "NSEBOT_AUTO" in os.environ
+P09_MODE = "--p09-naturalgas" in sys.argv
 
 logging.basicConfig(
     level=logging.INFO,
@@ -434,7 +437,114 @@ def _close_broker_net_positions(kite, is_shadow: bool) -> int:
     return closed
 
 
+def _close_p09_naturalgas(kite) -> bool:
+    """Exit an unambiguous native NG position using the usual fill-verified path."""
+    from contextlib import closing
+
+    from src.engine.broker_gate import authorize_broker_execution
+    from src.engine.direct_kite_safety import broker_exit_product
+    from src.engine.live_trading import _exit_open_live_trade, _resolve_trade_quantity
+    from src.engine.multileg_live_trading import _close_live_book, _is_real_broker_leg
+    from src.engine.symbol_resolver import get_expiry_for_tradingsymbol, resolve_instrument
+    from src.ops.weekend_risk import live_risk_positions
+
+    symbol = "NATURALGAS"
+    if not kite or not authorize_broker_execution(symbol, operation="EXIT").is_authorized:
+        return False
+    with closing(sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=5)) as conn:
+        singles, books = live_risk_positions(conn, (symbol,))
+    if not singles and not books:
+        return True
+    if len(singles) + len(books) != 1:
+        return False  # Multiple owners can share or hedge the same broker inventory.
+    position, legs = books[0] if books else (singles[0], [])
+    if position["status"] != "OPEN" or position.get("setup_type") == "DIRECT_KITE" or position.get("leg_group_id"):
+        return False
+
+    if singles:
+        expiry = position.get("expiry") or ""
+        resolved = resolve_instrument(symbol, expiry, position["strike"], position["option_type"])
+        if not resolved or get_expiry_for_tradingsymbol(resolved["tradingsymbol"]) != expiry:
+            return False
+        ts = resolved["tradingsymbol"]
+        qty = _resolve_trade_quantity(symbol, int(position["lots"]), resolved)
+        if broker_exit_product(kite, symbol=symbol, exchange="MCX", tradingsymbol=ts, side=position["side"], quantity=qty) != "NRML":
+            return False
+        key = f"MCX:{ts}"
+        price = float(kite.ltp(key)[key]["last_price"])
+        if not math.isfinite(price) or price <= 0:
+            return False
+        _exit_open_live_trade(
+            kite=kite, symbol=symbol, trade=position,
+            underlying=price if position["option_type"] == "FUT" else 0.0, exit_premium=price,
+            status="CLOSED_EMERGENCY", reason="P09 EIA cutoff", shadow_mode=False,
+            now_iso=datetime.now(timezone.utc).isoformat(),
+        )
+    else:
+        expected = {}
+        if not legs or not all(_is_real_broker_leg(leg) for leg in legs):
+            return False
+        for leg in legs:
+            expiry = leg.get("expiry") or position["expiry"]
+            resolved = resolve_instrument(symbol, expiry, leg["strike"], leg["option_type"])
+            if not resolved or get_expiry_for_tradingsymbol(resolved["tradingsymbol"]) != expiry:
+                return False
+            ts = resolved["tradingsymbol"]
+            if ts in expected:
+                return False
+            qty = _resolve_trade_quantity(symbol, int(leg["lots"]), resolved)
+            expected[ts] = qty if leg["side"] == "BUY" else -qty
+        rows = _p09_broker_positions(kite)
+        if (len(rows) != len(expected)
+                or any(row["exchange"] != "MCX" or row["product"] != "NRML" for row in rows)
+                or {row["tradingsymbol"]: int(row["quantity"]) for row in rows} != expected):
+            return False
+        orders = kite.orders()
+        if not isinstance(orders, list) or any(
+            order.get("tradingsymbol") in expected and order.get("status") not in {"COMPLETE", "REJECTED", "CANCELLED"}
+            for order in orders
+        ):
+            return False
+        triggers = kite.get_gtts()
+        owned_gtt_ids = {str(leg["gtt_order_id"]) for leg in legs if leg.get("gtt_order_id")}
+        if not isinstance(triggers, list) or any(
+            (trigger.get("condition") or {}).get("tradingsymbol") in expected
+            and trigger.get("status") in {"active", "triggered"}
+            and str(trigger.get("id")) not in owned_gtt_ids
+            for trigger in triggers
+        ):
+            return False
+        if not _close_live_book(
+            symbol, position["book_id"], legs, datetime.now(timezone.utc).isoformat(),
+            "CLOSED_EMERGENCY", "P09 EIA cutoff", 0.0,
+        ):
+            return False
+    return not _p09_broker_positions(kite)
+
+
+def _p09_broker_positions(kite) -> list[dict]:
+    payload = kite.positions()
+    rows = payload.get("net") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or not rows:
+        raise RuntimeError("P09 cannot verify the broker net positions")
+    return [
+        row for row in rows
+        if row["tradingsymbol"].startswith("NATURALGAS") and int(row["quantity"])
+    ]
+
+
 def main():
+    if set(sys.argv[1:]) - {"--auto", "--dry-run", "--p09-naturalgas"}:
+        log.error("Unrecognized liquidation option")
+        return 2
+    if P09_MODE:
+        if not AUTO_MODE or DRY_RUN or _is_shadow_mode():
+            return 1
+        try:
+            return 0 if _close_p09_naturalgas(_get_kite()) else 1
+        except Exception:
+            log.exception("Scoped P09 exit could not be verified")
+            return 1
     log.info("=== EMERGENCY FLAT INITIATED (dry_run=%s, auto=%s) ===", DRY_RUN, AUTO_MODE)
 
     if not DRY_RUN and not AUTO_MODE:
@@ -504,4 +614,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

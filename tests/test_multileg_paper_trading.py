@@ -86,7 +86,7 @@ class TestMultilegPnlAndSnapshotFixes:
 
     def test_close_book_prefers_leg_math_over_synthetic_total_pnl(self):
         from config.settings import LOT_SIZES
-        from src.models.schema import close_book, init_db, insert_multileg_trade_atomically
+        from src.models.schema import close_book, get_open_book_legs, insert_multileg_trade_atomically
 
         symbol = "NIFTY"
         lot_size = LOT_SIZES[symbol]
@@ -136,11 +136,10 @@ class TestMultilegPnlAndSnapshotFixes:
         assert trade_id > 0
 
         synthetic_total_pnl = 12345.67
+        exit_by_contract = {(leg["strike"], leg["option_type"]): leg["exit_premium"] for leg in legs}
         leg_exits = [
-            {"id": 1, "exit_premium": 45.0},
-            {"id": 2, "exit_premium": 18.0},
-            {"id": 3, "exit_premium": 70.0},
-            {"id": 4, "exit_premium": 20.0},
+            {"id": leg["id"], "exit_premium": exit_by_contract[(leg["strike"], leg["option_type"])]}
+            for leg in get_open_book_legs(trade_id)
         ]
         with patch("src.models.schema._calc_transaction_costs", return_value=0.0):
             close_book(

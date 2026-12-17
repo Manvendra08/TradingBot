@@ -3035,24 +3035,26 @@ def close_book(
     total_pnl: float | None = None,
     exit_underlying: float | None = None,
     leg_exits: list[dict] | None = None,
-) -> None:
+    *,
+    expected_status: str = "OPEN",
+) -> bool:
     """Close all legs in a book and update the trade record in a single atomic WAL transaction."""
     from src.engine.trade_audit import validate_multileg_close_data
 
     is_valid, rej_reason = validate_multileg_close_data(book_id, exit_underlying, leg_exits)
     if not is_valid:
         log.error("close_book: pre-close validation failed for book %s: %s", book_id, rej_reason)
-        return
+        return False
 
     trade_id = None
     trade_meta = {}
     with get_conn() as conn:
         trade = conn.execute(
-            "SELECT id, symbol, trade_mode, reason, entry_reason, net_premium, structure, strategy_type, max_loss, entry_underlying FROM multi_leg_trades WHERE book_id=? AND status='OPEN'",
-            (book_id,),
+            "SELECT id, symbol, trade_mode, reason, entry_reason, net_premium, structure, strategy_type, max_loss, entry_underlying FROM multi_leg_trades WHERE book_id=? AND status=?",
+            (book_id, expected_status),
         ).fetchone()
         if not trade:
-            return
+            return False
         trade_id = int(trade["id"])
         trade_meta = dict(trade)
         orig_entry_reason = trade["entry_reason"] or trade["reason"] or ""
@@ -3064,6 +3066,9 @@ def close_book(
             (trade_id,),
         ).fetchall()
         legs_by_id = {int(l["id"]): dict(l) for l in legs}
+        if any(int(exit_leg.get("id") or 0) not in legs_by_id for exit_leg in (leg_exits or [])):
+            log.error("close_book: refusing exits for legs outside book %s", book_id)
+            return False
         symbol_row = conn.execute(
             "SELECT symbol FROM multi_leg_trades WHERE id=?", (trade_id,)
         ).fetchone()
@@ -3181,12 +3186,14 @@ def close_book(
 
         trade_sql = (
             "UPDATE multi_leg_trades SET closed_at=?, status=?, reason=?, exit_reason=?, "
-            "entry_reason=?, total_pnl=?, exit_underlying=? WHERE id=?"
+            "entry_reason=?, total_pnl=?, exit_underlying=? WHERE id=? AND status=?"
         )
-        conn.execute(
+        updated = conn.execute(
             trade_sql,
-            (closed_at, status, reason, reason, orig_entry_reason, round(float(book_pnl), 2), float(exit_underlying) if exit_underlying is not None else None, trade_id),
+            (closed_at, status, reason, reason, orig_entry_reason, round(float(book_pnl), 2), float(exit_underlying) if exit_underlying is not None else None, trade_id, expected_status),
         )
+        if updated.rowcount != 1:
+            return False
         if leg_exits:
             for le in leg_exits:
                 lid = le.get("id")
@@ -3195,8 +3202,8 @@ def close_book(
                     continue
                 ep = float(raw_ep)
                 conn.execute(
-                    "UPDATE multi_leg_legs SET status='CLOSED', closed_at=?, exit_premium=?, exit_reason=? WHERE id=?",
-                    (closed_at, ep, reason, int(lid)),
+                    "UPDATE multi_leg_legs SET status='CLOSED', closed_at=?, exit_premium=?, exit_reason=? WHERE id=? AND trade_id=?",
+                    (closed_at, ep, reason, int(lid), trade_id),
                 )
         # Ensure any remaining OPEN legs (either when leg_exits is None or partial) are closed without inventing exit_premium
         conn.execute(
@@ -3245,6 +3252,7 @@ def close_book(
             send_text(exit_msg)
         except Exception as _te:
             log.warning("close_book: failed to dispatch exit alert for %s: %s", book_id, _te)
+    return True
 
 
 def close_leg(

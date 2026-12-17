@@ -1484,13 +1484,14 @@ def _close_live_book(
         return False
 
     try:
-        # close_book() requires status='OPEN' on multi_leg_trades; transition claim back just before atomic close.
-        _revert_exit_claim()
-        close_book(
+        if not close_book(
             book_id, closed_at, status, reason, total_pnl,
             exit_underlying=exit_underlying,
             leg_exits=leg_exits,
-        )
+            expected_status="EXIT_PENDING",
+        ):
+            log.error("[multileg-live] %s: could not finalize claimed book %s", symbol, book_id)
+            return False
         log.info(
             "[multileg-live] %s: book %s closed — %s, PnL ₹%.1f, %d legs exited via broker",
             symbol,
@@ -1500,7 +1501,6 @@ def _close_live_book(
             len([r for r in exit_results if r.get("status") == "ORDER_PLACED"]),
         )
     except Exception as e:
-        _revert_exit_claim()
         log.error(
             "[multileg-live] %s: failed to close book %s in DB: %s",
             symbol,

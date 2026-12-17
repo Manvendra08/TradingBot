@@ -845,15 +845,18 @@ def _set_trading_paused() -> bool:
         return False
 
 
-def _run_emergency_flat() -> bool:
-    """Run emergency_flat.py to close all open positions."""
+def _run_emergency_flat(*, p09_naturalgas: bool = False) -> bool:
+    """Run the requested emergency action."""
     try:
+        args = [sys.executable, str(ROOT / "emergency_flat.py"), "--auto"]
+        if p09_naturalgas:
+            args.append("--p09-naturalgas")
         # BUG-C01 FIX: Pass --auto flag to skip interactive input() prompt
         result = subprocess.run(
-            [sys.executable, str(ROOT / "emergency_flat.py"), "--auto"],
+            args,
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=120 if p09_naturalgas else 60,
         )
         if result.returncode == 0:
             log.info("Emergency flat succeeded: %s", result.stdout[:200])
@@ -1283,89 +1286,55 @@ def run_playbooks(snap: HealthSnapshot, sm: StateMachine) -> list[PlaybookResult
             results.append(PlaybookResult(action_taken="P08_vm_reboot"))
             _escalate("P08", "VM reboot detected — services restarting")
 
-    # ── P09: Force-flat sentinel (Thursday 19:40 IST for NG) ──
+    # P09 — Thursday Natural Gas cutoff. Never fall back to account-wide liquidation.
+    from contextlib import closing
+
+    from src.engine.time_guards import get_mcx_close_time, get_nse_fno_close_time
+    from src.ops.weekend_risk import INDEX_SYMBOLS, MCX_SYMBOLS, live_risk_positions
+
     now_ist = _get_validated_now_ist()
     if now_ist.weekday() == 3 and now_ist.hour == 19 and now_ist.minute >= 40:
         try:
-            conn = sqlite3.connect(f"file:{BOT_DB_PATH}?mode=ro", uri=True, timeout=5.0)
-            conn.row_factory = sqlite3.Row
-            ng_live = conn.execute(
-                "SELECT COUNT(*) as c FROM live_trades WHERE symbol='NATURALGAS' AND status='OPEN'"
-            ).fetchone()["c"]
-            ng_live_ml = conn.execute(
-                "SELECT COUNT(*) as c FROM multi_leg_trades WHERE symbol='NATURALGAS' AND status='OPEN' AND UPPER(trade_mode)='LIVE'"
-            ).fetchone()["c"]
-            conn.close()
-            ng_total_live = ng_live + ng_live_ml
-            if ng_total_live > 0 and ROLLOUT_LEVEL >= 2:
-                ok = _run_emergency_flat()
-                result = PlaybookResult(action_taken="P09_force_flat", escalated=True, critical=True)
-                if ok:
-                    _escalate("P09", f"Force-flat: {ng_total_live} live NG position(s) still open at EIA cutoff. Liquidated.", critical=True)
+            with closing(sqlite3.connect(f"file:{BOT_DB_PATH}?mode=ro", uri=True, timeout=5)) as conn:
+                singles, books = live_risk_positions(conn, ("NATURALGAS",))
+            count = len(singles) + len(books)
+            if count:
+                if ROLLOUT_LEVEL >= 2 and _run_emergency_flat(p09_naturalgas=True):
+                    _escalate("P09", "Scoped Natural Gas exit verified at the broker.", critical=True)
+                    action = "P09_force_flat"
                 else:
-                    _escalate("P09", "Force-flat: NG live position STILL OPEN — emergency flat failed!", critical=True)
-                results.append(result)
+                    _escalate(
+                        "P09", f"{count} live Natural Gas position(s) at the EIA cutoff. "
+                        "Broker flat was not verified. Review manually.", critical=True,
+                    )
+                    action = "P09_review"
+                results.append(PlaybookResult(action_taken=action, escalated=True, critical=True))
         except Exception as e:
             log.warning("P09: Failed to evaluate EIA force-flat: %s", e)
 
-    # ── P10: Friday Weekend Gap Risk Watchdog ──
-    if now_ist.weekday() == 4:  # Friday
-        from src.engine.time_guards import get_nse_fno_close_time
-
-        time_val = now_ist.hour * 100 + now_ist.minute
-        close_hour, close_minute = get_nse_fno_close_time(now_ist)
-        close_minutes = close_hour * 60 + close_minute
+    # P10 — the session is closed. Report residual risk without sending broker orders.
+    if now_ist.weekday() == 4:
         now_minutes = now_ist.hour * 60 + now_ist.minute
-        # Keep the two-minute grace period after the F&O close.
-        if 2 <= now_minutes - close_minutes <= 15:
+        for market, symbols, (close_hour, close_minute) in (
+            ("nse", INDEX_SYMBOLS, get_nse_fno_close_time(now_ist)),
+            ("mcx", MCX_SYMBOLS, get_mcx_close_time(now_ist)),
+        ):
+            if not 2 <= now_minutes - (close_hour * 60 + close_minute) <= 15:
+                continue
             try:
-                conn = sqlite3.connect(f"file:{BOT_DB_PATH}?mode=ro", uri=True, timeout=5.0)
-                conn.row_factory = sqlite3.Row
-                nse_symbols = "('NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX')"
-                nse_live = conn.execute(
-                    f"SELECT COUNT(*) as c FROM live_trades WHERE symbol IN {nse_symbols} AND status='OPEN'"
-                ).fetchone()["c"]
-                nse_ml = conn.execute(
-                    f"SELECT COUNT(*) as c FROM multi_leg_trades WHERE symbol IN {nse_symbols} AND status='OPEN' AND UPPER(trade_mode)='LIVE'"
-                ).fetchone()["c"]
-                conn.close()
-                total_nse_live = nse_live + nse_ml
-                if total_nse_live > 0:
-                    _escalate("P10", f"Friday Weekend Risk: {total_nse_live} live NSE/BSE position(s) open post-CAS!", critical=True)
-                    if ROLLOUT_LEVEL >= 2:
-                        ok = _run_emergency_flat()
-                        results.append(PlaybookResult(action_taken="P10_friday_nse_flat", escalated=True, critical=True))
+                with closing(sqlite3.connect(f"file:{BOT_DB_PATH}?mode=ro", uri=True, timeout=5)) as conn:
+                    singles, books = live_risk_positions(conn, symbols, friday=True)
+                count = len(singles) + len(books)
+                if count:
+                    _escalate(
+                        "P10", f"{market.upper()} Friday risk: {count} live position(s) "
+                        "outside the carry exemption remain after close. Review broker exposure.", critical=True,
+                    )
+                    results.append(PlaybookResult(
+                        action_taken=f"P10_friday_{market}_review", escalated=True, critical=True,
+                    ))
             except Exception as e:
-                log.warning("P10 Friday NSE check failed: %s", e)
-
-        # Check MCX after close (2 min post-close to +15 min IST)
-        try:
-            from src.engine.time_guards import get_mcx_close_time
-            c_h, c_m = get_mcx_close_time(now_ist)
-            mcx_post_close_start = c_h * 100 + (c_m + 2)
-            mcx_post_close_end = c_h * 100 + (c_m + 15)
-        except Exception:
-            mcx_post_close_start, mcx_post_close_end = 2357, 2410
-        if mcx_post_close_start <= time_val <= mcx_post_close_end:
-            try:
-                conn = sqlite3.connect(f"file:{BOT_DB_PATH}?mode=ro", uri=True, timeout=5.0)
-                conn.row_factory = sqlite3.Row
-                mcx_symbols = "('NATURALGAS', 'CRUDEOIL', 'GOLD', 'SILVER', 'COPPER')"
-                mcx_live = conn.execute(
-                    f"SELECT COUNT(*) as c FROM live_trades WHERE symbol IN {mcx_symbols} AND status='OPEN'"
-                ).fetchone()["c"]
-                mcx_ml = conn.execute(
-                    f"SELECT COUNT(*) as c FROM multi_leg_trades WHERE symbol IN {mcx_symbols} AND status='OPEN' AND UPPER(trade_mode)='LIVE'"
-                ).fetchone()["c"]
-                conn.close()
-                total_mcx_live = mcx_live + mcx_ml
-                if total_mcx_live > 0:
-                    _escalate("P10", f"Friday Weekend Risk: {total_mcx_live} live MCX position(s) open post-close!", critical=True)
-                    if ROLLOUT_LEVEL >= 2:
-                        ok = _run_emergency_flat()
-                        results.append(PlaybookResult(action_taken="P10_friday_mcx_flat", escalated=True, critical=True))
-            except Exception as e:
-                log.warning("P10 Friday MCX check failed: %s", e)
+                log.warning("P10 Friday %s check failed: %s", market, e)
 
     # ── P11: last_scan_<SYM> stale → notify (fetcher-source degradation pattern) ──
     for key, comp_state in sm.components.items():

@@ -82,6 +82,7 @@ def get_fail_closed_defaults(default_freq: int = 15) -> dict:
         "autopsy_enabled": True,
         "autopsy_time_ist": "23:45",
         "manage_direct_kite_positions": True,
+        "direct_kite_standalone_exit_trade_ids": [],
         "direct_kite_initialization_mode": "fixed_pct",
         "direct_kite_default_sl_pct": 75.0,
         "direct_kite_default_tgt_pct": 60.0,
@@ -126,6 +127,10 @@ def validate_config_dict(config: dict) -> None:
     for list_key in ("live_enabled_broker_symbols", "paper_enabled_symbols"):
         if list_key in config and not isinstance(config[list_key], (list, tuple)):
             raise TypeError(f"Config field '{list_key}' must be a list, got {type(config[list_key]).__name__}")
+    if "direct_kite_standalone_exit_trade_ids" in config:
+        ids = config["direct_kite_standalone_exit_trade_ids"]
+        if not isinstance(ids, list) or any(type(trade_id) is not int or trade_id <= 0 for trade_id in ids):
+            raise ValueError("direct_kite_standalone_exit_trade_ids must be a list of positive trade IDs")
     if "symbol_execution_targets" in config:
         targets = config["symbol_execution_targets"]
         if not isinstance(targets, dict):
@@ -172,6 +177,7 @@ def load_runtime_config() -> dict:
         "autopsy_enabled": True,
         "autopsy_time_ist": "23:45",
         "manage_direct_kite_positions": True,
+        "direct_kite_standalone_exit_trade_ids": [],
         "direct_kite_initialization_mode": "fixed_pct",
         "direct_kite_default_sl_pct": 75.0,
         "direct_kite_default_tgt_pct": 60.0,
