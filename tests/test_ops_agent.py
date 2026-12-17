@@ -82,7 +82,7 @@ def suppress_ops_escalation(request, monkeypatch, tmp_path, tmp_db):
     monkeypatch.setattr("ops_agent._verify_shoonya_session", lambda: False)
     monkeypatch.setattr("ops_agent._validate_time_via_healthchecks", lambda: True)
     monkeypatch.setattr("ops_agent._check_disk_usage", lambda: 10.0)
-    monkeypatch.setattr("ops_agent._run_emergency_flat", lambda: False)
+    monkeypatch.setattr("ops_agent._run_emergency_flat", lambda **kwargs: False)
     monkeypatch.setattr("ops_agent._restart_nsebot", lambda: False)
     monkeypatch.setattr("ops_agent._reauth_shoonya", lambda: False)
     monkeypatch.setattr("ops_agent.ROLLOUT_LEVEL", 2)
@@ -599,7 +599,7 @@ def test_p10_nse_friday_window_follows_close(tmp_db, friday, clock, should_check
         with conn:
             conn.execute(
                 "INSERT INTO live_trades (opened_at, status, symbol, option_type, entry_underlying) "
-                "VALUES (?, 'OPEN', 'NIFTY', 'CE', 0.0)",
+                "VALUES (?, 'OPEN', 'NIFTY', 'FUT', 0.0)",
                 (now.isoformat(),),
             )
     finally:
@@ -618,8 +618,33 @@ def test_p10_nse_friday_window_follows_close(tmp_db, friday, clock, should_check
         patch("ops_agent._run_emergency_flat", return_value=True) as flatten,
     ):
         results = run_playbooks(snapshot, StateMachine())
-    assert any(result.action_taken == "P10_friday_nse_flat" for result in results) is should_check
-    assert flatten.call_count == int(should_check)
+    assert any(result.action_taken == "P10_friday_nse_review" for result in results) is should_check
+    flatten.assert_not_called()
+
+
+def test_p09_only_requests_scoped_naturalgas_exit(tmp_db):
+    from ops_agent import HealthSnapshot, StateMachine, run_playbooks
+
+    now = datetime.fromisoformat("2026-12-17T19:40:00+05:30")
+    with sqlite3.connect(tmp_db) as conn:
+        conn.execute(
+            "INSERT INTO live_trades (opened_at, status, symbol, option_type, entry_underlying, trade_mode) "
+            "VALUES (?, 'OPEN', 'NATURALGAS', 'FUT', 1, 'SHADOW')",
+            (now.isoformat(),),
+        )
+    snap = HealthSnapshot(heartbeat_age_s=1, heartbeat_ok=True, open_positions=1, read_source="sqlite")
+    with (
+        patch("ops_agent._get_validated_now_ist", return_value=now),
+        patch("ops_agent._is_market_hours", return_value=True),
+        patch("ops_agent._run_emergency_flat", return_value=False) as flatten,
+    ):
+        run_playbooks(snap, StateMachine())
+        flatten.assert_not_called()
+        with sqlite3.connect(tmp_db) as conn:
+            conn.execute("UPDATE live_trades SET trade_mode='LIVE'")
+        results = run_playbooks(snap, StateMachine())
+    flatten.assert_called_once_with(p09_naturalgas=True)
+    assert any(result.action_taken == "P09_review" for result in results)
 
 
 def test_p13_routes_unqueued_alerts_once(tmp_db, monkeypatch):

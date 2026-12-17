@@ -12,6 +12,13 @@ if TYPE_CHECKING:
     from kiteconnect import KiteConnect
 
 from config.runtime_config import load_runtime_config
+from src.engine.direct_kite_safety import (
+    DIRECT_KITE,
+    broker_exit_product,
+    direct_exit_enabled,
+    effective_exit_limits,
+    futures_exit_quote,
+)
 from config.settings import LOT_SIZES, MIN_ENTRY_QUALITY_CORE, REVERSAL_MIN_CONFIDENCE
 from config.symbol_classes import get_kite_exchange, get_symbol_class, market_window
 from src.engine.capital_allocator import calculate_trade_lots
@@ -566,6 +573,7 @@ def place_kite_order(
     dte: int | None = None,
     marketable: bool = False,
     lot_size: int | None = None,
+    product: str | None = None,
     **kwargs,
 ) -> str:
     # ── Fat-Finger & Quantity Sanity Pre-Flight Guard ─────────────────
@@ -750,7 +758,7 @@ def place_kite_order(
                 # BUG-H03 FIX: Use PRODUCT_NRML instead of PRODUCT_MIS for consistency with GTTs.
                 # GTTs require NRML product type. Using MIS for entry but NRML for GTT causes
                 # the GTT to fail because the position product type doesn't match.
-                product=kite.PRODUCT_NRML,
+                product=product if product is not None else kite.PRODUCT_NRML,
                 order_type=kite.ORDER_TYPE_LIMIT,
                 price=limit_price,
                 **({"tag": kwargs["stockfut_order_tag"]} if kwargs.get("stockfut_order_tag") else {}),
@@ -1141,6 +1149,9 @@ def _exit_open_live_trade(
             shadow_mode,
         )
     shadow_mode = effective_shadow
+    is_direct = trade.get("setup_type") == DIRECT_KITE
+    if is_direct and (shadow_mode or not direct_exit_enabled(trade, load_runtime_config())):
+        raise RuntimeError("Direct Kite position requires explicit standalone exit approval")
 
     if not shadow_mode:
         from src.engine.broker_gate import authorize_broker_execution
@@ -1174,6 +1185,17 @@ def _exit_open_live_trade(
     from src.models.schema import get_conn
     trade_id = int(trade["id"])
     with get_conn() as conn:
+        if is_direct and (
+            conn.execute(
+                "SELECT 1 FROM live_trades WHERE symbol=? AND id<>? AND trade_mode='LIVE' "
+                "AND status IN ('OPEN', 'EXIT_PENDING') LIMIT 1", (symbol, trade_id),
+            ).fetchone()
+            or conn.execute(
+                "SELECT 1 FROM multi_leg_trades WHERE symbol=? AND trade_mode='LIVE' "
+                "AND status IN ('OPEN', 'EXIT_PENDING') LIMIT 1", (symbol,),
+            ).fetchone()
+        ):
+            raise RuntimeError("Direct Kite exit blocked by other live trades or books on this underlying")
         cur = conn.execute(
             "UPDATE live_trades SET status='EXIT_PENDING', exit_claimed_at=? WHERE id=? AND status='OPEN'",
             (now_iso, trade_id),
@@ -1204,7 +1226,16 @@ def _exit_open_live_trade(
         quantity = _resolve_trade_quantity(symbol, int(trade.get("lots") or 1), resolved)
 
         # Check if already flat on Kite (Finding B3) — only on explicit qty==0 match
-        if not shadow_mode and kite:
+        product = None
+        if is_direct:
+            if (trade.get("decision_reason") != f"Adopted {tradingsymbol} from Kite"
+                    or get_expiry_for_tradingsymbol(tradingsymbol) != trade.get("expiry")):
+                raise RuntimeError("Direct Kite contract no longer matches the adopted position")
+            product = broker_exit_product(
+                kite, symbol=symbol, exchange=exchange, tradingsymbol=tradingsymbol,
+                side=trade["side"], quantity=quantity,
+            )
+        elif not shadow_mode and kite:
             try:
                 pos_raw = kite.positions()
                 valid_snap, _ = is_valid_positions_snapshot(
@@ -1262,6 +1293,7 @@ def _exit_open_live_trade(
             shadow_mode,
             expected_price=exit_premium or 0.0,
             tick_size=resolved.get("tick_size", 0.05) if resolved else 0.05,
+            **({"product": product} if product is not None else {}),
         )
         # Persist exit_order_id immediately so crash recovery checks the exit order (not entry order)
         try:
@@ -1439,9 +1471,7 @@ def run_live_trading(
             return {"action": "BLOCKED_KILL_SWITCH", "reason": "Kill Switch active"}
 
     if current_open_trade:
-        if current_open_trade.get("setup_type") == "DIRECT_KITE" and not config.get(
-            "manage_direct_kite_positions", False
-        ):
+        if not direct_exit_enabled(current_open_trade, config):
             log.debug(
                 "%s: Direct Kite position management is disabled. Skipping tracking.",
                 symbol,
@@ -1600,7 +1630,7 @@ def run_live_trading(
                 return {"action": "HELD_PENDING", "trade": current_open_trade}
 
         # C1: aligned reversal guard with paper trading
-        if _is_reversal_against_open_trade(
+        if current_open_trade.get("setup_type") != DIRECT_KITE and _is_reversal_against_open_trade(
             current_open_trade,
             verdict,
             confidence,
@@ -1641,7 +1671,11 @@ def run_live_trading(
             or current_open_trade.get("option_type") == "FUT"
         ):
             if current_open_trade["option_type"] == "FUT":
-                exit_premium = underlying if underlying and underlying > 0 else None
+                exit_premium = (
+                    futures_exit_quote(kite, current_open_trade)
+                    if current_open_trade.get("setup_type") == DIRECT_KITE
+                    else underlying
+                )
             else:
                 exit_premium = _get_option_premium(
                     symbol,
@@ -1652,8 +1686,7 @@ def run_live_trading(
                 )
 
             if exit_premium is not None and exit_premium > 0:
-                sl_premium = float(current_open_trade.get("sl_premium") or 0.0)
-                target_premium = float(current_open_trade.get("target_premium") or 0.0)
+                sl_premium, target_premium = effective_exit_limits(current_open_trade)
                 is_sell = current_open_trade.get("side") == "SELL"
                 opt_type = str(current_open_trade.get("option_type") or "").upper()
                 entry_prem = float(current_open_trade.get("entry_premium") or 0.0)
@@ -1695,7 +1728,11 @@ def run_live_trading(
                             kite=kite,
                             symbol=symbol,
                             trade=current_open_trade,
-                            underlying=underlying,
+                            underlying=(
+                                exit_premium
+                                if opt_type == "FUT" and current_open_trade.get("setup_type") == DIRECT_KITE
+                                else underlying
+                            ),
                             exit_premium=exit_premium,
                             status=close_status,
                             reason=close_reason,
@@ -3723,9 +3760,8 @@ def sync_direct_kite_positions() -> None:
                         )
                         if chart_data and base_sym in chart_data:
                             tf_data = chart_data[base_sym]
-                            pay_3h = tf_data.get("3h") or {}
                             pay_1h = tf_data.get("1h") or {}
-                            atr = pay_3h.get("atr_14") or pay_1h.get("atr_14")
+                        atr = pay_1h.get("atr_14")
                     except Exception as chart_err:
                         log.warning(
                             "Failed to fetch chart indicators for direct dynamic SL: %s",
@@ -3788,7 +3824,7 @@ def sync_direct_kite_positions() -> None:
                         sl_premium = round(avg_price * (1 - sl_pct), 2)
                         tgt_premium = round(avg_price * (1 + tgt_pct), 2)
                     else:
-                        sl_premium = round(avg_price * (1 + sl_pct), 2)
+                        sl_premium = round(avg_price * (1 + min(sl_pct, 0.35)), 2)
                         tgt_premium = round(avg_price * (1 - tgt_pct), 2)
 
                 lot_size_val = LOT_SIZES.get(base_sym, 1)
@@ -3846,7 +3882,7 @@ def sync_direct_kite_positions() -> None:
                         from src.alerts.telegram_dispatcher import send_text
 
                         send_text(
-                            f"🤖 **[KITE DIRECT]** Adopted manual position `{ts}` ({side} Qty: {abs_qty}) at `₹{avg_price}`. AI Exit Advisor will monitor it (SL: `₹{sl_premium}`, Target: `₹{tgt_premium}`)."
+                            f"🤖 **[KITE DIRECT]** Tracking manual position `{ts}` ({side} Qty: {abs_qty}) at `₹{avg_price}`. Automatic exit requires standalone approval."
                         )
                     except Exception:
                         pass

@@ -1274,6 +1274,12 @@ def _check_live_exits(symbol: str, underlying: float, strikes: list[dict]) -> No
 
     from config.runtime_config import load_runtime_config
     from src.alerts.telegram_dispatcher import send_text
+    from src.engine.direct_kite_safety import (
+        DIRECT_KITE,
+        direct_exit_enabled,
+        effective_exit_limits,
+        futures_exit_quote,
+    )
     from src.engine.live_trading import (
         _exit_open_live_trade,
         _get_exchange,
@@ -1302,10 +1308,10 @@ def _check_live_exits(symbol: str, underlying: float, strikes: list[dict]) -> No
 
     for trade_row in open_trades:
         trade = dict(trade_row)
-        if trade.get("setup_type") == "DIRECT_KITE" and not config.get(
-            "manage_direct_kite_positions", False
-        ):
+        if not direct_exit_enabled(trade, config):
             continue
+        is_direct = trade.get("setup_type") == DIRECT_KITE
+        delta_rows = strikes
 
         exit_mode = trade.get("exit_mode") or "GTT"
 
@@ -1318,12 +1324,14 @@ def _check_live_exits(symbol: str, underlying: float, strikes: list[dict]) -> No
         # Resolve current premium (Finding B6 & B8)
         exit_premium = None
         if trade.get("option_type") == "FUT":
-            exit_premium = underlying if underlying and underlying > 0 else None
+            exit_premium = futures_exit_quote(kite, trade) if is_direct else underlying
         else:
             strike = float(trade.get("strike") or 0)
             option_type = str(trade.get("option_type") or "")
             trade_exp = trade.get("expiry")
-            for row in strikes:
+            if is_direct:
+                delta_rows = [row for row in strikes if row.get("expiry") == trade_exp]
+            for row in delta_rows:
                 try:
                     row_exp = row.get("expiry")
                     if trade_exp and row_exp and row_exp != trade_exp:
@@ -1345,8 +1353,12 @@ def _check_live_exits(symbol: str, underlying: float, strikes: list[dict]) -> No
                 try:
                     from src.fetchers.router import fetch_option_chain
                     oc = fetch_option_chain(symbol, expiry=trade_exp)
-                    if oc:
-                        for row in (oc.get("strikes") or oc.get("options") or []):
+                    if oc and (not is_direct or str(oc.get("expiry") or "")[:10] == trade_exp):
+                        delta_rows = [
+                            row for row in (oc.get("strikes") or oc.get("options") or [])
+                            if not row.get("expiry") or row["expiry"] == trade_exp
+                        ]
+                        for row in delta_rows:
                             if (
                                 abs(float(row.get("strike") or 0) - strike) < 0.01
                                 and str(row.get("option_type") or "").upper() == option_type.upper()
@@ -1361,8 +1373,7 @@ def _check_live_exits(symbol: str, underlying: float, strikes: list[dict]) -> No
         if exit_premium is None or exit_premium <= 0:
             continue
 
-        sl_premium = float(trade.get("sl_premium") or 0.0)
-        target_premium = float(trade.get("target_premium") or 0.0)
+        sl_premium, target_premium = effective_exit_limits(trade)
         is_sell = trade.get("side") == "SELL"
         opt_type = str(trade.get("option_type") or "").upper()
         entry_prem = float(trade.get("entry_premium") or 0.0)
@@ -1382,7 +1393,7 @@ def _check_live_exits(symbol: str, underlying: float, strikes: list[dict]) -> No
             delta_val = get_leg_delta(
                 trade.get("strike"),
                 opt_type,
-                strikes,
+                delta_rows,
             )
             if delta_val is not None and delta_val >= 0.60:
                 close_status = "CLOSED_DELTA_STOP"
@@ -1407,7 +1418,7 @@ def _check_live_exits(symbol: str, underlying: float, strikes: list[dict]) -> No
                     kite=kite,
                     symbol=symbol,
                     trade=trade,
-                    underlying=underlying,
+                    underlying=exit_premium if trade.get("option_type") == "FUT" and is_direct else underlying,
                     exit_premium=exit_premium,
                     status=close_status,
                     reason=close_reason,
@@ -1434,13 +1445,15 @@ def _check_live_exits(symbol: str, underlying: float, strikes: list[dict]) -> No
                 from config.symbol_classes import is_market_open
                 if not is_market_open(symbol):
                     log.warning("%s: CMP poll exit deferred — market is currently outside trading hours", symbol)
-                else:
+                elif not is_direct:
                     log.warning("%s: CMP poll exit rejected (instrument suspended/expired) — marking trade CLOSED_EXPIRED in DB: %s", symbol, e)
                     try:
                         from src.models.schema import close_live_trade
                         close_live_trade(trade["id"], now_iso, underlying, exit_premium, "CLOSED_EXPIRED", f"Exit rejected: {e}")
                     except Exception as db_err:
                         log.error("%s: Failed to close suspended trade in DB: %s", symbol, db_err)
+                else:
+                    log.warning("%s: Direct Kite exit rejected. Position retained for reconciliation: %s", symbol, e)
             else:
                 log.error("%s: CMP poll exit square-off failed: %s", symbol, e)
 

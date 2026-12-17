@@ -286,6 +286,7 @@ def reclaim_stale_exit_pending(symbol: str | None = None) -> int:
                     total_pnl=float(book.get("total_pnl") or 0.0),
                     exit_underlying=float(book.get("entry_underlying") or 0.0) or None,
                     leg_exits=closed_leg_exits or None,
+                    expected_status="EXIT_PENDING",
                 )
             elif not has_uncertain_leg:
                 with get_conn() as wconn:
