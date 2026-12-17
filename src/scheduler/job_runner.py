@@ -283,6 +283,8 @@ def exit_all_positions_friday(market_class: str) -> bool:
 
     from config.runtime_config import load_runtime_config
     from config.settings import WATCH_SYMBOLS
+    from src.engine.direct_kite_book_exit import monitor_books
+    from src.engine.direct_kite_books import BOOK_GROUP_PREFIX
     from src.engine.live_trading import _exit_open_live_trade, get_kite_client
     from src.engine.trade_plan import get_option_premium
     from src.fetchers.router import fetch_option_chain
@@ -315,6 +317,8 @@ def exit_all_positions_friday(market_class: str) -> bool:
             continue
 
         try:
+            if not monitor_books(symbol, {}, {}):
+                failed_closes += 1
             # 1. Fetch open paper trades
             with get_conn() as conn:
                 open_paper = conn.execute(
@@ -408,6 +412,8 @@ def exit_all_positions_friday(market_class: str) -> bool:
             # Exit Live Trades
             for row in open_live:
                 trade = dict(row)
+                if str(trade.get("leg_group_id") or "").startswith(BOOK_GROUP_PREFIX):
+                    continue
                 if _is_limited_loss_option_position(trade):
                     log.info(
                         "[Friday Exit] Retaining limited-loss live option #%d for %s",
@@ -584,6 +590,8 @@ def exit_expiry_day_positions(market_class: str) -> bool:
 
     from config.runtime_config import load_runtime_config
     from config.settings import WATCH_SYMBOLS
+    from src.engine.direct_kite_book_exit import monitor_books
+    from src.engine.direct_kite_books import BOOK_GROUP_PREFIX
     from src.engine.live_trading import _exit_open_live_trade, get_kite_client
     from src.engine.trade_plan import get_option_premium
     from src.fetchers.router import fetch_option_chain
@@ -618,6 +626,8 @@ def exit_expiry_day_positions(market_class: str) -> bool:
             continue
 
         try:
+            if strict_open and not monitor_books(symbol, {}, {}):
+                completed = False
             # 1. Fetch open paper trades
             with get_conn() as conn:
                 open_paper = conn.execute(
@@ -729,6 +739,8 @@ def exit_expiry_day_positions(market_class: str) -> bool:
             # Exit Expiring Live Trades
             for row in expiring_live:
                 trade = dict(row)
+                if str(trade.get("leg_group_id") or "").startswith(BOOK_GROUP_PREFIX):
+                    continue
                 if not strict_open and not shadow_mode:
                     log.warning(
                         "[Expiry Exit] Live trade #%d for %s skipped — exchange session closed "

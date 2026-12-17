@@ -33,6 +33,16 @@ class ExitDecision:
     action: str = "HOLD"           # "CLOSED", "ADJUST", "HOLD"
 
 
+@dataclass(frozen=True)
+class BookExitRisk:
+    """Quantity-aware rupee limits for a book with an independently priced payoff."""
+
+    defined_risk: bool
+    stop_rupees: float
+    target_basis_rupees: float
+    max_profit_rupees: float | None
+
+
 def order_legs_for_exit(legs: list[dict]) -> list[dict]:
     """
     Order legs for exit execution so that SELL (short) legs are closed FIRST.
@@ -115,6 +125,8 @@ def evaluate_exit_priority(
     cfg: dict | None = None,
     now_ist: datetime | None = None,
     ai_verdict: dict | None = None,
+    *,
+    book_risk: BookExitRisk | None = None,
 ) -> ExitDecision:
     """
     Evaluate all configured exit conditions for an open multi-leg book or trade.
@@ -154,6 +166,8 @@ def evaluate_exit_priority(
 
     strategy_type = str(book.get("strategy_type") or book.get("structure") or "").upper()
     is_defined_risk = strategy_type in ("IRON_CONDOR", "BEAR_CALL_SPREAD", "BULL_PUT_SPREAD", "SPREAD")
+    if book_risk is not None:
+        is_defined_risk = book_risk.defined_risk
 
     underlying = float(market_state.get("underlying") or book.get("entry_underlying") or 0.0)
     current_pnl = float(market_state.get("total_pnl") if market_state.get("total_pnl") is not None else (market_state.get("pnl_rupees") or 0.0))
@@ -196,10 +210,13 @@ def evaluate_exit_priority(
         if reason == "HARD_RISK":
             # Book stop loss in rupees
             from src.engine.multileg_paper_trading import _get_stop_loss_threshold_rupees
-            try:
-                sl_threshold = _get_stop_loss_threshold_rupees(book, legs, symbol)
-            except Exception:
-                sl_threshold = 50000.0
+            if book_risk is not None:
+                sl_threshold = book_risk.stop_rupees
+            else:
+                try:
+                    sl_threshold = _get_stop_loss_threshold_rupees(book, legs, symbol)
+                except Exception:
+                    sl_threshold = 50000.0
 
             if current_pnl <= -sl_threshold:
                 return ExitDecision(
@@ -543,23 +560,31 @@ def evaluate_exit_priority(
                 except Exception:
                     pass
 
-            target_res = calculate_option_book_stop_target(
-                strategy_type=strategy_type,
-                net_credit=net_credit,
-                wing_width=float(book.get("max_loss") or 0.0) + net_credit if is_defined_risk else 0.0,
-                is_expiry_day=is_expiry_today,
-                symbol=symbol,
-                lot_size=lot_size,
-                total_lots=base_lots,
-            )
-            target_rupees = target_res["target_profit_rupees"]
-            target_pct = target_res["target_profit_pct"]
+            if book_risk is not None:
+                options = cfg.get("stops_targets", {}).get("options", {})
+                target_pct = float(options.get(
+                    "target_credit_pct_expiry" if is_expiry_today else "target_credit_pct",
+                    0.60 if is_expiry_today else 0.40,
+                ))
+                target_rupees = target_pct * book_risk.target_basis_rupees
+            else:
+                target_res = calculate_option_book_stop_target(
+                    strategy_type=strategy_type,
+                    net_credit=net_credit,
+                    wing_width=float(book.get("max_loss") or 0.0) + net_credit if is_defined_risk else 0.0,
+                    is_expiry_day=is_expiry_today,
+                    symbol=symbol,
+                    lot_size=lot_size,
+                    total_lots=base_lots,
+                )
+                target_rupees = target_res["target_profit_rupees"]
+                target_pct = target_res["target_profit_pct"]
 
             if target_rupees > 0 and current_pnl >= target_rupees:
                 return ExitDecision(
                     should_exit=True,
                     exit_reason="TARGET",
-                    details=f"Profit target hit: ₹{current_pnl:.0f} >= ₹{target_rupees:.0f} ({target_pct*100:.0f}% of credit)",
+                    details=f"Profit target hit: ₹{current_pnl:.0f} >= ₹{target_rupees:.0f} ({target_pct*100:.0f}% of target basis)",
                     priority=rank,
                     ordered_legs=ordered_legs,
                     action="CLOSED",
@@ -579,10 +604,12 @@ def evaluate_exit_priority(
                     opened_at = datetime.fromisoformat(opened_at_str.replace("Z", "+00:00"))
                     if opened_at.tzinfo is None:
                         opened_at = opened_at.replace(tzinfo=timezone.utc)
-                    age_days = (datetime.now(timezone.utc) - opened_at).total_seconds() / 86400.0
+                    age_days = (now_ist.astimezone(timezone.utc) - opened_at).total_seconds() / 86400.0
                     max_profit_pts = float(book.get("max_profit") or net_credit or 0.0)
                     max_profit_rupees = max(max_profit_pts * lot_size * base_lots, 1.0)
-                    if age_days >= days_threshold and (current_pnl / max_profit_rupees) < max_pnl_pct:
+                    if book_risk is not None:
+                        max_profit_rupees = book_risk.max_profit_rupees or 0.0
+                    if max_profit_rupees > 0 and age_days >= days_threshold and (current_pnl / max_profit_rupees) < max_pnl_pct:
                         return ExitDecision(
                             should_exit=True,
                             exit_reason="DEAD_TRADE",
@@ -604,13 +631,18 @@ def evaluate_exit_priority(
                 min_loss_ratio = float(ai_auth.get("close_allowed_min_loss_stop_ratio", 0.50))
 
                 from src.engine.multileg_paper_trading import _get_stop_loss_threshold_rupees
-                try:
-                    sl_rupees = _get_stop_loss_threshold_rupees(book, legs, symbol)
-                except Exception:
-                    sl_rupees = 50000.0
+                if book_risk is not None:
+                    sl_rupees = book_risk.stop_rupees
+                else:
+                    try:
+                        sl_rupees = _get_stop_loss_threshold_rupees(book, legs, symbol)
+                    except Exception:
+                        sl_rupees = 50000.0
 
                 credit_pts = net_credit if net_credit > 0 else float(book.get("max_profit") or 0.0)
                 credit_rupees = credit_pts * lot_size * base_lots
+                if book_risk is not None:
+                    credit_rupees = book_risk.target_basis_rupees
 
                 has_qualifying_profit = (credit_rupees > 0 and current_pnl >= min_prof_pct * credit_rupees)
                 has_qualifying_loss = (sl_rupees > 0 and current_pnl <= -min_loss_ratio * sl_rupees)

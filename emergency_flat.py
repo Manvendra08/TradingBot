@@ -545,6 +545,15 @@ def main():
         except Exception:
             log.exception("Scoped P09 exit could not be verified")
             return 1
+    if AUTO_MODE and not DRY_RUN:
+        from src.models.schema import get_conn
+
+        with get_conn(read_only=True) as conn:
+            if conn.execute(
+                "SELECT 1 FROM direct_kite_books WHERE status IN ('OPEN','EXIT_PENDING') LIMIT 1"
+            ).fetchone():
+                log.error("Account-wide automation blocked while an operator-confirmed Direct Kite book is active")
+                return 1
     log.info("=== EMERGENCY FLAT INITIATED (dry_run=%s, auto=%s) ===", DRY_RUN, AUTO_MODE)
 
     if not DRY_RUN and not AUTO_MODE:

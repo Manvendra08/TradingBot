@@ -1554,6 +1554,12 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
                     is_strategy_enabled_for_live,
                     get_strategy_execution_mode,
                 )
+                try:
+                    from src.engine.direct_kite_book_exit import monitor_books
+
+                    monitor_books(symbol, scan_context, intel)
+                except Exception:
+                    log.warning("%s: Direct Kite book monitor failed", symbol, exc_info=True)
                 active_strategies = active_strategies_for(symbol)
                 try:
                     from config.runtime_config import is_broker_trade_enabled

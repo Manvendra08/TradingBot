@@ -2875,8 +2875,14 @@ def reconcile_and_cancel_orphan_gtts(kite=None) -> int:
     from src.models.schema import get_conn
 
     open_db_gtt_ids = set()
+    manual_book_symbols = set()
     try:
         with get_conn(read_only=True) as conn:
+            manual_book_symbols = {
+                row["symbol"] for row in conn.execute(
+                    "SELECT symbol FROM direct_kite_books WHERE status IN ('OPEN','EXIT_PENDING')"
+                )
+            }
             lt_gtts = conn.execute(
                 "SELECT gtt_order_id FROM live_trades WHERE status='OPEN' AND gtt_order_id IS NOT NULL"
             ).fetchall()
@@ -2894,6 +2900,7 @@ def reconcile_and_cancel_orphan_gtts(kite=None) -> int:
                     open_db_gtt_ids.add(str(r[0]))
     except Exception as dbe:
         log.warning("[orphan_gtt_reconcile] Failed to fetch DB GTT IDs: %s", dbe)
+        return 0
 
     monitored_bases = ["NIFTY", "BANKNIFTY", "SENSEX", "NATURALGAS", "CRUDEOIL", "GOLD", "SILVER"]
     cancelled_count = 0
@@ -2908,6 +2915,8 @@ def reconcile_and_cancel_orphan_gtts(kite=None) -> int:
             continue
 
         if not any(tsym.startswith(mb) for mb in monitored_bases):
+            continue
+        if any(tsym.startswith(symbol) for symbol in manual_book_symbols):
             continue
 
         pos_qty = active_kite_symbols.get(tsym, 0)
@@ -3235,6 +3244,7 @@ def execute_panic_shutdown() -> str:
 def sync_direct_kite_positions() -> None:
     from config.runtime_config import is_broker_trade_enabled, load_runtime_config
     from config.settings import LOT_SIZES
+    from src.engine.direct_kite_books import BOOK_GROUP_PREFIX
 
     if not is_broker_trade_enabled():
         log.debug("[live_trading] Broker trade is disabled (Broker OFF) — skipping Kite position sync")
@@ -3280,7 +3290,7 @@ def sync_direct_kite_positions() -> None:
         db_trades = [
             dict(r)
             for r in conn.execute(
-                "SELECT id, symbol, expiry, option_type, strike, side, lots, lot_size, setup_type, reason, gtt_order_id, trade_mode, trade_status, broker_status, broker_order_id, opened_at FROM live_trades WHERE status='OPEN'"
+                "SELECT id, symbol, expiry, option_type, strike, side, lots, lot_size, setup_type, reason, gtt_order_id, trade_mode, trade_status, broker_status, broker_order_id, opened_at, leg_group_id, status FROM live_trades WHERE status IN ('OPEN','EXIT_PENDING')"
             ).fetchall()
         ]
         has_open_live_books = bool(
@@ -3304,49 +3314,22 @@ def sync_direct_kite_positions() -> None:
                 snap_reason,
             )
 
-        open_db_signatures = []
-        open_db_specs: dict[str, list[dict]] = {}
-        for dt in db_trades:
-            sym = dt["symbol"]
-            ot = dt["option_type"]
-            stk = int(dt["strike"] or 0)
-            sd = dt["side"]
-            trade_lots = int(dt.get("lots") or 1)
-            trade_lot_size = int(dt.get("lot_size") or 0) or LOT_SIZES.get(sym, 1)
-            trade_qty = trade_lots * trade_lot_size
-            open_db_signatures.append(f"{sym}:{ot}:{stk}:{sd}:{trade_qty}")
-            spec_key = f"{sym}:{ot}:{stk}:{sd}"
-            open_db_specs.setdefault(spec_key, []).append(dt)
-
-        # Open LIVE multileg legs are managed by multileg_live_trading — never adopt them as DIRECT_KITE.
-        for ml in conn.execute(
-            "SELECT t.symbol, l.option_type, l.strike, l.side FROM multi_leg_legs l "
-            "JOIN multi_leg_trades t ON l.trade_id = t.id "
-            "WHERE t.status='OPEN' AND l.status='OPEN' AND COALESCE(t.trade_mode,'PAPER')='LIVE'"
-        ).fetchall():
-            ml_key = f"{ml['symbol']}:{ml['option_type']}:{int(ml['strike'] or 0)}:{ml['side']}"
-            open_db_specs.setdefault(ml_key, []).append(dict(ml))
-
-        today_start =datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-        tomorrow_start = today_start + timedelta(days=1)
-        today_start_iso = today_start.isoformat()
-        tomorrow_start_iso = tomorrow_start.isoformat()
-        closed_today = conn.execute(
-            "SELECT symbol, option_type, strike, side, lots, lot_size FROM live_trades "
-            "WHERE setup_type='DIRECT_KITE' AND status!='OPEN' AND opened_at >= ? AND opened_at < ?",
-            (today_start_iso, tomorrow_start_iso),
-        ).fetchall()
-        for ct in closed_today:
-            c_sym = ct["symbol"]
-            c_lots = int(ct["lots"] or 1)
-            c_lsize = int(ct["lot_size"] or 0) or LOT_SIZES.get(c_sym, 1)
-            c_qty = c_lots * c_lsize
-            sig = f"{c_sym}:{ct['option_type']}:{int(ct['strike'] or 0)}:{ct['side']}:{c_qty}"
-            if sig not in open_db_signatures:
-                open_db_signatures.append(sig)
+        # Reserve net contracts across both ledgers. An unresolved expiry still
+        # reserves the matching strike because ownership cannot be established.
+        open_db_specs = {
+            (dt["symbol"], str(dt["expiry"] or "")[:10], dt["option_type"], float(dt["strike"] or 0))
+            for dt in db_trades if not _is_shadow_live_trade(dt)
+        }
+        open_db_specs.update(
+            (ml["symbol"], str(ml["expiry"] or "")[:10], ml["option_type"], float(ml["strike"] or 0))
+            for ml in conn.execute(
+                "SELECT t.symbol, COALESCE(l.expiry,t.expiry) AS expiry,l.option_type,l.strike FROM multi_leg_legs l "
+                "JOIN multi_leg_trades t ON l.trade_id=t.id "
+                "WHERE t.status IN ('OPEN','EXIT_PENDING') AND l.status='OPEN' AND t.trade_mode='LIVE'"
+            )
+        )
 
         now_iso = datetime.now(timezone.utc).isoformat()
-        active_kite_sigs = set()
         active_kite_specs: dict[str, int] = {}
         active_kite_exp_specs: dict[str, int] = {}
         active_kite_symbols: dict[str, int] = {}
@@ -3371,7 +3354,6 @@ def sync_direct_kite_positions() -> None:
             if parsed.get("symbol") in monitored_bases:
                 base_sym = parsed["symbol"]
             abs_qty = abs(net_qty)
-            active_kite_sigs.add(f"{base_sym}:{option_type}:{int(strike)}:{side}:{abs_qty}")
             active_kite_specs[f"{base_sym}:{option_type}:{int(strike)}:{side}"] = abs_qty
             if exp_str:
                 active_kite_exp_specs[f"{base_sym}:{option_type}:{int(strike)}:{side}:{exp_str}"] = abs_qty
@@ -3380,8 +3362,10 @@ def sync_direct_kite_positions() -> None:
         # Safety guard: only allow auto-close reconciliation when positions snapshot is valid.
         allow_reconcile_close = bool(snap_ok and net_positions)
 
-        # 1. Auto-close stale rows across EVERY setup type if position is flat on Kite (expiry-aware)
+        # 1. Reconcile independent rows. Confirmed book legs have their own fill ledger.
         for dt in (db_trades if allow_reconcile_close else []):
+            if dt["status"] != "OPEN" or str(dt.get("leg_group_id") or "").startswith(BOOK_GROUP_PREFIX):
+                continue
             # Only reconcile trades that were actually sent to broker (not shadow trades)
             if _is_shadow_live_trade(dt):
                 continue
@@ -3654,7 +3638,14 @@ def sync_direct_kite_positions() -> None:
                     )
 
         # 3. Adopt unmonitored direct Kite positions into DB (gated by manage_direct_kite_positions)
-        if config.get("manage_direct_kite_positions", False):
+        if snap_ok and config.get("manage_direct_kite_positions", False):
+            grouped_symbols = {row["symbol"] for row in conn.execute(
+                "SELECT symbol FROM direct_kite_books WHERE status IN ('OPEN', 'EXIT_PENDING')"
+            )}
+            from collections import Counter
+            matching_symbols = Counter(
+                row.get("tradingsymbol") for row in net_positions if int(row.get("quantity") or 0)
+            )
             for p in net_positions:
                 net_qty = int(p.get("quantity", 0) or 0)
                 if net_qty == 0:
@@ -3662,6 +3653,8 @@ def sync_direct_kite_positions() -> None:
 
                 avg_price = float(p.get("average_price") or 0.0)
                 ts = p.get("tradingsymbol", "")
+                if matching_symbols[ts] != 1:
+                    continue
                 base_sym = None
                 for mb in monitored_bases:
                     if ts.startswith(mb):
@@ -3678,12 +3671,13 @@ def sync_direct_kite_positions() -> None:
                 if parsed.get("symbol") in monitored_bases:
                     base_sym = parsed["symbol"]
 
+                if base_sym in grouped_symbols:
+                    continue
                 abs_qty = abs(net_qty)
-                sig = f"{base_sym}:{option_type}:{int(strike)}:{side}:{abs_qty}"
-                spec_key = f"{base_sym}:{option_type}:{int(strike)}:{side}"
-
-                # If already tracked in open DB trades, do not duplicate
-                if sig in open_db_signatures or spec_key in open_db_specs:
+                expiry_val = get_expiry_for_tradingsymbol(ts)
+                spec_key = (base_sym, expiry_val, option_type, strike)
+                if (not expiry_val or spec_key in open_db_specs
+                        or (base_sym, "", option_type, strike) in open_db_specs):
                     continue
 
                 init_mode = config.get("direct_kite_initialization_mode", "fixed_pct")
@@ -3719,6 +3713,7 @@ def sync_direct_kite_positions() -> None:
                             "Failed to resolve futures symbol for %s: %s", base_sym, e
                         )
 
+                if symbol_key:
                     try:
                         res = kite.ltp(symbol_key)
                         if res and symbol_key in res:
@@ -3749,6 +3744,9 @@ def sync_direct_kite_positions() -> None:
                     prev_und = get_previous_underlying(base_sym)
                     if prev_und:
                         underlying_price = float(prev_und["price"] or 0.0)
+                if avg_price <= 0 or (option_type in ("CE", "PE") and underlying_price <= 0):
+                    log.warning("Skipped Direct Kite adoption for %s: no usable entry or underlying price", ts)
+                    continue
 
                 atr = None
                 if init_mode == "dynamic" and underlying_price > 0:
@@ -3761,7 +3759,7 @@ def sync_direct_kite_positions() -> None:
                         if chart_data and base_sym in chart_data:
                             tf_data = chart_data[base_sym]
                             pay_1h = tf_data.get("1h") or {}
-                        atr = pay_1h.get("atr_14")
+                            atr = pay_1h.get("atr_14")
                     except Exception as chart_err:
                         log.warning(
                             "Failed to fetch chart indicators for direct dynamic SL: %s",
@@ -3827,18 +3825,15 @@ def sync_direct_kite_positions() -> None:
                         sl_premium = round(avg_price * (1 + min(sl_pct, 0.35)), 2)
                         tgt_premium = round(avg_price * (1 - tgt_pct), 2)
 
-                lot_size_val = LOT_SIZES.get(base_sym, 1)
-                lots = max(1, abs_qty // lot_size_val)
-
-                expiry_val = get_expiry_for_tradingsymbol(ts)
-                if not expiry_val:
-                    log.warning(
-                        "Skipping direct Kite position adoption for %s — "
-                        "could not resolve expiry from tradingsymbol '%s'",
-                        base_sym,
-                        ts,
-                    )
+                resolved = resolve_instrument(base_sym, expiry_val, strike, option_type) or {}
+                lot_size_val = int(
+                    (resolved.get("lot_size") if resolved.get("tradingsymbol") == ts else None)
+                    or LOT_SIZES.get(base_sym, 1)
+                )
+                if lot_size_val <= 0 or abs_qty % lot_size_val:
+                    log.warning("Skipped Direct Kite adoption for %s: unmatched lot size", ts)
                     continue
+                lots = abs_qty // lot_size_val
 
                 shadow_mode = config.get("live_shadow_mode", True)
                 trade_data = {
@@ -3866,7 +3861,7 @@ def sync_direct_kite_positions() -> None:
                     "trade_mode": "LIVE",
                     "setup_type": "DIRECT_KITE",
                     "decision_reason": f"Adopted {ts} from Kite",
-                    "signal_key": f"kite_direct_{ts}",
+                    "signal_key": f"kite_direct_{ts}:{now_iso}",
                     "broker_order_id": "direct",
                     "broker_status": "COMPLETE",
                     "broker_message": "Adopted manually placed position",
@@ -3876,8 +3871,8 @@ def sync_direct_kite_positions() -> None:
 
                 inserted_id = insert_live_trade(trade_data, conn=conn)
                 if inserted_id:
-                    open_db_signatures.append(sig)
-                    log.info("Adopted Kite direct position: %s as %s", ts, sig)
+                    open_db_specs.add(spec_key)
+                    log.info("Adopted Kite direct position %s as trade %s", ts, inserted_id)
                     try:
                         from src.alerts.telegram_dispatcher import send_text
 
