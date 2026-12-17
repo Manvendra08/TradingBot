@@ -3484,7 +3484,13 @@ def sync_direct_kite_positions() -> None:
                         kite_qty,
                         new_lots,
                     )
-                    conn.execute("UPDATE live_trades SET lots=? WHERE id=?", (new_lots, dt["id"]))
+                    matched_pos = next((p for p in net_positions if p.get("tradingsymbol") == dt_ts), None) if dt_ts else None
+                    avg_px = float((matched_pos or {}).get("average_price") or 0.0)
+                    if avg_px > 0:
+                        price_col = "entry_underlying" if ot == "FUT" else "entry_premium"
+                        conn.execute(f"UPDATE live_trades SET lots=?, {price_col}=? WHERE id=?", (new_lots, avg_px, dt["id"]))
+                    else:
+                        conn.execute("UPDATE live_trades SET lots=? WHERE id=?", (new_lots, dt["id"]))
 
         # 2. Auto-close stale LIVE multileg legs/books when flat on Kite (expiry-aware).
         # PAPER/SHADOW books never touch Kite, so they must never be reconciled here.
