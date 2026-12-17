@@ -1323,7 +1323,7 @@ def run_playbooks(snap: HealthSnapshot, sm: StateMachine) -> list[PlaybookResult
                 continue
             try:
                 with closing(sqlite3.connect(f"file:{BOT_DB_PATH}?mode=ro", uri=True, timeout=5)) as conn:
-                    singles, books = live_risk_positions(conn, symbols, friday=True)
+                    singles, books = live_risk_positions(conn, symbols, friday=True, now=now_ist)
                 count = len(singles) + len(books)
                 if count:
                     _escalate(

@@ -1,6 +1,10 @@
 """Shared selection for the P09 and P10 watchdogs."""
 
+import json
 import sqlite3
+from datetime import datetime
+
+from config.settings import IST
 
 from src.engine.exit_evaluator import is_fully_hedged_limited_loss
 
@@ -9,7 +13,7 @@ MCX_SYMBOLS = ("NATURALGAS", "CRUDEOIL", "GOLD", "SILVER", "COPPER")
 
 
 def live_risk_positions(
-    conn: sqlite3.Connection, symbols: tuple[str, ...], *, friday: bool = False,
+    conn: sqlite3.Connection, symbols: tuple[str, ...], *, friday: bool = False, now: datetime | None = None,
 ) -> tuple[list[dict], list[tuple[dict, list[dict]]]]:
     conn.row_factory = sqlite3.Row
     placeholders = ", ".join("?" for _ in symbols)
@@ -28,15 +32,23 @@ def live_risk_positions(
         if not friday or book["status"] != "OPEN" or not is_fully_hedged_limited_loss(book, legs):
             books.append((book, legs))
     if friday:
+        now = now or datetime.now(IST)
         kept_groups = set()
         for group in {str(trade.get("leg_group_id") or "") for trade in singles}:
             if not group.startswith("direct-book:"):
                 continue
             book_id = group.removeprefix("direct-book:")
             manual = conn.execute(
-                "SELECT status, expiry FROM direct_kite_books WHERE id=?", (book_id,),
+                "SELECT status, expiry, last_evaluation FROM direct_kite_books WHERE id=?", (book_id,),
             ).fetchone()
             if manual is None or manual["status"] != "OPEN":
+                continue
+            try:
+                evidence = json.loads(manual["last_evaluation"] or "{}")
+                checked_at = datetime.fromisoformat(evidence["evaluated_at"])
+                if not 0 <= (now - checked_at).total_seconds() <= 20 * 60 or evidence.get("should_exit") is not False:
+                    continue
+            except (KeyError, TypeError, ValueError):
                 continue
             manual_legs = [
                 {**dict(row), "lots": row["quantity"], "expiry": manual["expiry"]}

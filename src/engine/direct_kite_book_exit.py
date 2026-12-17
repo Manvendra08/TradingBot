@@ -25,6 +25,10 @@ _SPOT_KEYS = {"NIFTY": "NSE:NIFTY 50", "BANKNIFTY": "NSE:NIFTY BANK", "SENSEX": 
 
 
 def book_execution_enabled(book: dict, config: dict) -> bool:
+    approval = book.get("live_approved_at")
+    approved_today = bool(
+        approval and datetime.fromisoformat(approval).astimezone(IST).date() == datetime.now(IST).date()
+    )
     return (
         config.get("manage_direct_kite_positions") is True
         and config.get("direct_kite_books_live_enabled") is True
@@ -32,6 +36,7 @@ def book_execution_enabled(book: dict, config: dict) -> bool:
         and config.get("live_broker_disabled") is False
         and config.get("trading_paused") is False
         and book["auto_exit"] == 1
+        and approved_today
         and get_decision_matrix_mode(book["symbol"]) == "enforce"
     )
 
@@ -39,7 +44,10 @@ def book_execution_enabled(book: dict, config: dict) -> bool:
 def _authorized(book: dict) -> None:
     if not book_execution_enabled(book, load_runtime_config()):
         raise BookSafetyError("Direct Kite book execution is disabled")
-    auth = authorize_broker_execution(book["symbol"], operation="EXIT", scan_context={"expiry": book["expiry"]})
+    auth = authorize_broker_execution(
+        book["symbol"], operation="EXIT", scan_context={"expiry": book["expiry"]},
+        require_kill_switch_read=True,
+    )
     if not auth.is_authorized or auth.is_shadow:
         raise BookSafetyError(f"Direct Kite book exit blocked by broker authorization: {auth.reason}")
 
@@ -123,6 +131,7 @@ def _read_fill(kite, leg: dict, order_id: str) -> float:
     order = history[-1] if isinstance(history, list) and history else {}
     opposite = "BUY" if leg["side"] == "SELL" else "SELL"
     if (order.get("status") != "COMPLETE" or str(order.get("order_id")) != order_id
+            or order.get("tag") != leg["exit_tag"]
             or order.get("tradingsymbol") != leg["tradingsymbol"] or order.get("exchange") != leg["exchange"]
             or order.get("product") != leg["product"] or order.get("transaction_type") != opposite
             or int(order.get("filled_quantity") or 0) != leg["quantity"]):
@@ -159,7 +168,8 @@ def _place_leg_exit(kite, leg: dict, price: float) -> str:
     order_id = kite.place_order(
         variety=kite.VARIETY_REGULAR, exchange=leg["exchange"], tradingsymbol=leg["tradingsymbol"],
         transaction_type="BUY" if leg["side"] == "SELL" else "SELL", quantity=leg["quantity"],
-        product=leg["product"], order_type=kite.ORDER_TYPE_LIMIT, price=price, tag=leg["exit_tag"],
+        product=leg["product"], order_type=kite.ORDER_TYPE_LIMIT, validity=kite.VALIDITY_IOC,
+        price=price, tag=leg["exit_tag"],
     )
     if not order_id:
         raise BookSafetyError("Kite returned no order ID")
@@ -168,7 +178,7 @@ def _place_leg_exit(kite, leg: dict, price: float) -> str:
 
 def _verify_unchanged_order_history(orders: list[dict], book: dict, legs: list[dict]) -> None:
     own_tags = {leg["exit_tag"] for leg in legs if leg["exit_tag"]}
-    confirmed = datetime.fromisoformat(book["confirmed_at"])
+    confirmed = datetime.fromisoformat(book["live_approved_at"])
     for order in orders:
         if (not order["tradingsymbol"].startswith(book["symbol"]) or order.get("tag") in own_tags
                 or not int(order.get("filled_quantity") or 0)):
@@ -238,6 +248,17 @@ def unwind_book(kite, book_id: int, reason: str) -> bool:
                 if claimed.rowcount != 1:
                     raise BookSafetyError("Another worker owns this exit")
             leg["exit_tag"] = tag
+            try:
+                # Any gate change during broker checks blocks the actual submission.
+                _authorized(book)
+            except Exception:
+                with get_conn() as conn:
+                    conn.execute(
+                        "UPDATE direct_kite_book_legs SET exit_tag=NULL WHERE trade_id=? AND exit_tag=? AND exit_order_id IS NULL",
+                        (leg["trade_id"], tag),
+                    )
+                    _release_unsubmitted_claim(conn, book_id)
+                raise
             order_id = _place_leg_exit(kite, leg, price)
             with get_conn() as conn:
                 conn.execute(
@@ -255,6 +276,36 @@ def unwind_book(kite, book_id: int, reason: str) -> bool:
             (datetime.now(timezone.utc).isoformat(), book_id),
         )
     return True
+
+
+def _release_unsubmitted_claim(conn, book_id: int) -> None:
+    conn.execute(
+        "UPDATE direct_kite_books SET status='OPEN', exit_reason=NULL WHERE id=? AND status='EXIT_PENDING' "
+        "AND NOT EXISTS (SELECT 1 FROM direct_kite_book_legs WHERE book_id=? AND exit_tag IS NOT NULL)",
+        (book_id, book_id),
+    )
+
+
+def renew_live_approval(kite, book_id: int, operator: str) -> None:
+    """Operator confirms today's broker lifecycle before any new submission."""
+    book, legs = get_book(book_id)
+    if (not operator.strip() or book["auto_exit"] != 1 or book["status"] not in {"OPEN", "EXIT_PENDING"}
+            or any(leg["exit_tag"] and leg["exit_filled"] < leg["quantity"] for leg in legs)):
+        raise BookSafetyError("Renewal requires prior live approval and verified state for every submitted order")
+    checked_at = datetime.now(timezone.utc).isoformat()
+    check_inventory(kite, book, legs)
+    orders = check_working_orders(kite, book["symbol"])
+    _verify_unchanged_order_history(orders, {**book, "live_approved_at": checked_at}, legs)
+    with get_conn() as conn:
+        changed = conn.execute(
+            "UPDATE direct_kite_books SET live_approved_at=?, live_approved_by=? "
+            "WHERE id=? AND status=? AND live_approved_at IS ? "
+            "AND NOT EXISTS (SELECT 1 FROM direct_kite_book_legs WHERE book_id=? "
+            "AND exit_tag IS NOT NULL AND exit_filled<quantity)",
+            (checked_at, operator.strip(), book_id, book["status"], book["live_approved_at"], book_id),
+        )
+        if changed.rowcount != 1:
+            raise BookSafetyError("Book changed during live approval renewal")
 
 
 def reconcile_flat_book(kite, book_id: int) -> None:
@@ -315,13 +366,22 @@ def monitor_books(symbol: str, context: dict, intel: dict) -> bool:
     for book in books:
         try:
             if book["status"] == "EXIT_PENDING":
-                if book_execution_enabled(book, config):
-                    unwind_book(kite, book["id"], book["exit_reason"] or "Resume pending exit")
-                continue
+                with get_conn() as conn:
+                    _release_unsubmitted_claim(conn, book["id"])
+                    status = conn.execute("SELECT status FROM direct_kite_books WHERE id=?", (book["id"],)).fetchone()
+                if status and status["status"] == "EXIT_PENDING":
+                    if book_execution_enabled(book, config):
+                        unwind_book(kite, book["id"], book["exit_reason"] or "Resume pending exit")
+                    continue
             decision = evaluate_open_book(kite, book["id"], market_state)
             if decision["should_exit"] and book_execution_enabled(book, config):
                 unwind_book(kite, book["id"], decision["exit_reason"])
         except Exception as exc:
             complete = False
             log.warning("Direct Kite book %s held for review: %s", book["id"], exc)
+            with get_conn() as conn:
+                conn.execute(
+                    "UPDATE direct_kite_books SET last_evaluation=NULL WHERE id=? AND status='OPEN'",
+                    (book["id"],),
+                )
     return complete

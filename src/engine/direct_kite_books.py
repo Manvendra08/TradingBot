@@ -110,6 +110,14 @@ def check_inventory(kite, book: dict, legs: list[dict]) -> None:
     actual = {key: (int(row["quantity"]), int(row["instrument_token"])) for key, row in current.items()}
     if actual != expected:
         raise BookSafetyError("Kite quantities, contracts or products differ from the confirmed book")
+    if any(
+        not math.isclose(
+            float(current[position_key(leg)]["average_price"]), leg["entry_premium"],
+            rel_tol=0, abs_tol=leg["tick_size"] / 2,
+        )
+        for leg in legs if position_key(leg) in current
+    ):
+        raise BookSafetyError("Kite entry price differs from the confirmed book cost basis")
 
 
 def check_working_orders(kite, symbol: str) -> list[dict]:
@@ -223,6 +231,7 @@ def confirm_book(kite, trade_ids: list[int], stop_rupees: float, fingerprint: st
     plan = preview_book(kite, trade_ids, stop_rupees, auto_exit=auto_exit)
     if plan["confirmation"] != fingerprint:
         raise BookSafetyError("Book changed since preview. Review the new preview before confirming")
+    operator = operator.strip()
     now = datetime.now(timezone.utc).isoformat()
     with get_conn() as conn:
         current_rows = _load_candidates(trade_ids, conn)
@@ -234,9 +243,10 @@ def confirm_book(kite, trade_ids: list[int], stop_rupees: float, fingerprint: st
                     or row["decision_reason"] != f'Adopted {leg["tradingsymbol"]} from Kite'):
                 raise BookSafetyError("Adoption rows changed while confirming the book")
         book_id = conn.execute(
-            "INSERT INTO direct_kite_books (symbol, expiry, broker_account, confirmed_by, confirmed_at, stop_rupees, auto_exit) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
-            (plan["symbol"], plan["expiry"], plan["broker_account"], operator.strip(), now, stop_rupees, int(auto_exit)),
+            "INSERT INTO direct_kite_books (symbol, expiry, broker_account, confirmed_by, confirmed_at, stop_rupees, "
+            "auto_exit, live_approved_at, live_approved_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            (plan["symbol"], plan["expiry"], plan["broker_account"], operator, now, stop_rupees, int(auto_exit),
+             now if auto_exit else None, operator if auto_exit else None),
         ).fetchone()["id"]
         for leg in plan["legs"]:
             conn.execute(

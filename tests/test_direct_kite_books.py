@@ -14,6 +14,7 @@ from src.models import schema
 class SimulatedKite:
     VARIETY_REGULAR = "regular"
     ORDER_TYPE_LIMIT = "LIMIT"
+    VALIDITY_IOC = "IOC"
 
     def __init__(self, legs):
         self.account = "TEST_ACCOUNT"
@@ -212,6 +213,7 @@ def test_unwind_is_short_first_with_restart_and_tag_recovery(manual_book, monkey
     with pytest.raises(TimeoutError):
         exits.unwind_book(kite, book_id, "HARD_RISK")
     assert [(order["transaction_type"], order["product"]) for order in kite.submitted] == [("BUY", "MIS")]
+    assert kite.submitted[0]["validity"] == "IOC"
     kite.fail_after_submit = False
     with pytest.raises(books.BookSafetyError, match="verified full fill"):
         exits.unwind_book(kite, book_id, "HARD_RISK")
@@ -269,14 +271,24 @@ def test_ops_account_wide_automation_cannot_bypass_book_gate(manual_book, monkey
 
 
 def test_friday_watchdog_respects_confirmed_carry_but_reports_pending_book(manual_book):
+    import json
     from src.ops.weekend_risk import live_risk_positions
 
     kite, ids = manual_book
     book_id = _confirm(kite, ids)
+    now = datetime.now(IST)
     with schema.get_conn() as conn:
-        assert live_risk_positions(conn, ("NIFTY",), friday=True) == ([], [])
+        rows, _ = live_risk_positions(conn, ("NIFTY",), friday=True, now=now)
+        assert len(rows) == 1
+        conn.execute(
+            "UPDATE direct_kite_books SET last_evaluation=? WHERE id=?",
+            (json.dumps({"evaluated_at": now.isoformat(), "should_exit": False}), book_id),
+        )
+        assert live_risk_positions(conn, ("NIFTY",), friday=True, now=now) == ([], [])
+        rows, _ = live_risk_positions(conn, ("NIFTY",), friday=True, now=now + timedelta(minutes=21))
+        assert len(rows) == 1
         conn.execute("UPDATE direct_kite_books SET status='EXIT_PENDING' WHERE id=?", (book_id,))
-        rows, _ = live_risk_positions(conn, ("NIFTY",), friday=True)
+        rows, _ = live_risk_positions(conn, ("NIFTY",), friday=True, now=now)
     assert len(rows) == 1 and rows[0]["side"] == "SELL"
 
 
@@ -343,3 +355,56 @@ def test_monitor_records_decision_while_global_live_gate_is_off(manual_book, mon
     assert exits.monitor_books("NIFTY", {}, {})
     assert "TARGET" in books.get_book(book_id)[0]["last_evaluation"]
     assert not kite.submitted
+
+
+def test_previous_session_approval_expires_and_operator_can_renew(manual_book, monkeypatch):
+    kite, ids = manual_book
+    book_id = _confirm(kite, ids, auto_exit=True)
+    config = _enable_broker_gate(monkeypatch)
+    with schema.get_conn() as conn:
+        conn.execute(
+            "UPDATE direct_kite_books SET live_approved_at=? WHERE id=?",
+            ((datetime.now(IST) - timedelta(days=1)).isoformat(), book_id),
+        )
+    with pytest.raises(books.BookSafetyError, match="execution is disabled"):
+        exits.unwind_book(kite, book_id, "HARD_RISK")
+    assert not kite.submitted
+    exits.renew_live_approval(kite, book_id, "renewing-operator")
+    book = books.get_book(book_id)[0]
+    assert book["live_approved_by"] == "renewing-operator"
+    assert exits.book_execution_enabled(book, config)
+    assert not kite.submitted
+
+
+def test_gate_rechecked_after_broker_preflight_before_submit(manual_book, monkeypatch):
+    kite, ids = manual_book
+    book_id = _confirm(kite, ids, auto_exit=True)
+    config = _enable_broker_gate(monkeypatch)
+    prices = exits.closing_prices
+
+    def close_gate_after_quote(client, legs, now):
+        result = prices(client, legs, now)
+        if len(legs) == 1:
+            config["direct_kite_books_live_enabled"] = False
+        return result
+
+    monkeypatch.setattr(exits, "closing_prices", close_gate_after_quote)
+    with pytest.raises(books.BookSafetyError, match="execution is disabled"):
+        exits.unwind_book(kite, book_id, "HARD_RISK")
+    book, legs = books.get_book(book_id)
+    assert book["status"] == "OPEN"
+    assert all(leg["exit_tag"] is None for leg in legs)
+    assert not kite.submitted
+
+
+def test_strict_book_exit_refuses_unreadable_db_kill_switch(monkeypatch):
+    from config import runtime_config
+    from src.engine import broker_gate
+
+    monkeypatch.setattr(runtime_config, "load_runtime_config", lambda: {
+        "live_broker_disabled": False, "live_shadow_mode": False, "trading_paused": False,
+    })
+    with patch("src.models.schema.get_conn", side_effect=OSError("DB busy")):
+        auth = broker_gate.authorize_broker_execution("NIFTY", "EXIT", require_kill_switch_read=True)
+    assert not auth.is_authorized
+    assert "kill switch check failed" in auth.reason

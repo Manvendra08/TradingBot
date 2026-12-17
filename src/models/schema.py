@@ -949,6 +949,8 @@ _MIGRATIONS = [
     )"""),
     ("M172_direct_kite_books_active_symbol", """CREATE UNIQUE INDEX IF NOT EXISTS ux_direct_kite_book_symbol
         ON direct_kite_books (symbol) WHERE status IN ('OPEN', 'EXIT_PENDING')"""),
+    ("M173_direct_kite_book_live_approval_time", "ALTER TABLE direct_kite_books ADD COLUMN live_approved_at TEXT"),
+    ("M174_direct_kite_book_live_approval_operator", "ALTER TABLE direct_kite_books ADD COLUMN live_approved_by TEXT"),
 ]
 
 

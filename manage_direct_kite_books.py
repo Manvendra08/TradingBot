@@ -5,7 +5,7 @@ import getpass
 import json
 from dataclasses import asdict
 
-from src.engine.direct_kite_book_exit import evaluate_open_book, reconcile_flat_book, unwind_book
+from src.engine.direct_kite_book_exit import evaluate_open_book, reconcile_flat_book, renew_live_approval, unwind_book
 from src.engine.direct_kite_books import (
     BookSafetyError, confirm_book, get_book, list_books, list_candidates, payoff, preview_book,
 )
@@ -24,10 +24,10 @@ def main() -> int:
             command.add_argument("--operator", default=getpass.getuser())
     commands.add_parser("list")
     commands.add_parser("candidates")
-    for name in ("show", "evaluate", "unwind", "reconcile-flat"):
+    for name in ("show", "evaluate", "unwind", "reconcile-flat", "renew-live"):
         command = commands.add_parser(name)
         command.add_argument("book_id", type=int)
-        if name in ("unwind", "reconcile-flat"):
+        if name in ("unwind", "reconcile-flat", "renew-live"):
             command.add_argument("--confirm-book-id", required=True, type=int)
     args = parser.parse_args()
 
@@ -42,7 +42,7 @@ def main() -> int:
         else:
             from src.engine.live_trading import get_kite_client
 
-            if args.command in ("unwind", "reconcile-flat") and args.confirm_book_id != args.book_id:
+            if args.command in ("unwind", "reconcile-flat", "renew-live") and args.confirm_book_id != args.book_id:
                 raise BookSafetyError("Book ID confirmation does not match")
             kite = get_kite_client()
             if not kite:
@@ -57,6 +57,9 @@ def main() -> int:
                 result = evaluate_open_book(kite, args.book_id)
             elif args.command == "unwind":
                 result = {"closed": unwind_book(kite, args.book_id, f"Operator unwind requested by {getpass.getuser()}")}
+            elif args.command == "renew-live":
+                renew_live_approval(kite, args.book_id, getpass.getuser())
+                result = {"book_id": args.book_id, "live_approval_renewed": True}
             else:
                 reconcile_flat_book(kite, args.book_id)
                 result = {"closed": True}
