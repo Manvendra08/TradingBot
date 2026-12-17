@@ -1310,9 +1310,14 @@ def run_playbooks(snap: HealthSnapshot, sm: StateMachine) -> list[PlaybookResult
 
     # ── P10: Friday Weekend Gap Risk Watchdog ──
     if now_ist.weekday() == 4:  # Friday
+        from src.engine.time_guards import get_nse_fno_close_time
+
         time_val = now_ist.hour * 100 + now_ist.minute
-        # Check NSE/BSE after CAS close (15:42 - 15:55 IST)
-        if 1542 <= time_val <= 1555:
+        close_hour, close_minute = get_nse_fno_close_time(now_ist)
+        close_minutes = close_hour * 60 + close_minute
+        now_minutes = now_ist.hour * 60 + now_ist.minute
+        # Keep the two-minute grace period after the F&O close.
+        if 2 <= now_minutes - close_minutes <= 15:
             try:
                 conn = sqlite3.connect(f"file:{BOT_DB_PATH}?mode=ro", uri=True, timeout=5.0)
                 conn.row_factory = sqlite3.Row

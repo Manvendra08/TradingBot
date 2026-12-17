@@ -575,6 +575,53 @@ class TestSchemaHealthStamps:
 
 
 
+@pytest.mark.parametrize(
+    ("friday", "clock", "should_check"),
+    [
+        (4, "15:41", False),
+        (4, "15:42", True),
+        (4, "15:55", True),
+        (4, "15:56", False),
+        (11, "15:42", False),
+        (11, "15:45", False),
+        (11, "15:46", False),
+        (11, "15:47", True),
+        (11, "16:00", True),
+        (11, "16:01", False),
+    ],
+)
+def test_p10_nse_friday_window_follows_close(tmp_db, friday, clock, should_check):
+    from ops_agent import HealthSnapshot, StateMachine, run_playbooks
+
+    now = datetime.fromisoformat(f"2026-12-{friday:02d}T{clock}:00+05:30")
+    conn = sqlite3.connect(tmp_db)
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO live_trades (opened_at, status, symbol, option_type, entry_underlying) "
+                "VALUES (?, 'OPEN', 'NIFTY', 'CE', 0.0)",
+                (now.isoformat(),),
+            )
+    finally:
+        conn.close()
+
+    snapshot = HealthSnapshot(
+        heartbeat_age_s=1,
+        heartbeat_ok=True,
+        open_positions=1,
+        open_live_positions=1,
+        read_source="sqlite",
+    )
+    with (
+        patch("ops_agent._get_validated_now_ist", return_value=now),
+        patch("ops_agent._is_market_hours", return_value=True),
+        patch("ops_agent._run_emergency_flat", return_value=True) as flatten,
+    ):
+        results = run_playbooks(snapshot, StateMachine())
+    assert any(result.action_taken == "P10_friday_nse_flat" for result in results) is should_check
+    assert flatten.call_count == int(should_check)
+
+
 def test_p13_routes_unqueued_alerts_once(tmp_db, monkeypatch):
     import ops_agent
 
