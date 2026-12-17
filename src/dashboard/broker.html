@@ -3853,7 +3853,11 @@
                     groups[base].pnl += pnl;
                     totalM2M += pnl;
 
-                    if ((p.exit_mode || "").toUpperCase() === "KITE") {
+                    const isKiteDirect =
+                        (p.exit_mode || "").toUpperCase() === "KITE" ||
+                        (p.setup_type || "").toUpperCase() === "DIRECT_KITE" ||
+                        (p.broker_order_id || "").toLowerCase() === "direct";
+                    if (isKiteDirect) {
                         kiteM2M += pnl;
                     } else {
                         botM2M += pnl;
@@ -3948,14 +3952,16 @@
                         : "0 0 6px #ff9f1c";
                     const dotTitle = isLive ? "Live" : "Shadow";
                     const dotHtml = `<span style="width:8px; height:8px; border-radius:50%; display:inline-block; background-color:${dotColor}; box-shadow:${dotShadow}; margin-right:4px;" title="${dotTitle}"></span>`;
-                    const modeTitle =
-                        p.exit_mode === "KITE"
-                            ? "Kite Direct"
-                            : "Bot Automated";
-                    const modeHtml =
-                        p.exit_mode === "KITE"
-                            ? `<img src="/static/kite-logo.png" alt="" style="width:14px; height:14px; object-fit:contain; vertical-align:middle;" title="${modeTitle}" />`
-                            : `<span style="font-size:14px; cursor:help;" title="${modeTitle}">🤖</span>`;
+                    const isKiteDirect =
+                        (p.exit_mode || "").toUpperCase() === "KITE" ||
+                        (p.setup_type || "").toUpperCase() === "DIRECT_KITE" ||
+                        (p.broker_order_id || "").toLowerCase() === "direct";
+                    const modeTitle = isKiteDirect
+                        ? "Kite Direct"
+                        : "Bot Automated";
+                    const modeHtml = isKiteDirect
+                        ? `<img src="/static/kite-logo.png" alt="" style="width:14px; height:14px; object-fit:contain; vertical-align:middle;" title="${modeTitle}" />`
+                        : `<span style="font-size:14px; cursor:help;" title="${modeTitle}">🤖</span>`;
 
                     const tradeModeHtml = `<div style="display:flex; align-items:center; gap:6px;">${dotHtml} ${modeHtml}</div>`;
 
@@ -4014,15 +4020,17 @@
                 };
 
                 if (groupActive) {
+                    const isDirectKite = (p) =>
+                        (p.exit_mode || "").toUpperCase() === "KITE" ||
+                        (p.setup_type || "").toUpperCase() === "DIRECT_KITE" ||
+                        (p.broker_order_id || "").toLowerCase() === "direct";
                     const botLiveTrades = openPositions.filter(
-                        (p) => (p.exit_mode || "").toUpperCase() !== "KITE" && p.trade_status !== "SHADOW" && p.broker_status !== "SHADOW",
+                        (p) => !isDirectKite(p) && p.trade_status !== "SHADOW" && p.broker_status !== "SHADOW",
                     );
                     const botShadowTrades = openPositions.filter(
-                        (p) => (p.exit_mode || "").toUpperCase() !== "KITE" && (p.trade_status === "SHADOW" || p.broker_status === "SHADOW"),
+                        (p) => !isDirectKite(p) && (p.trade_status === "SHADOW" || p.broker_status === "SHADOW"),
                     );
-                    const kiteTrades = openPositions.filter(
-                        (p) => (p.exit_mode || "").toUpperCase() === "KITE",
-                    );
+                    const kiteTrades = openPositions.filter(isDirectKite);
 
                     if (botLiveTrades.length > 0) {
                         tableHtml += `
@@ -4240,14 +4248,16 @@
                                 : "0 0 6px #ff9f1c";
                             const dotTitle = isLive ? "Live" : "Shadow";
                             const dotHtml = `<span style="width:8px; height:8px; border-radius:50%; display:inline-block; background-color:${dotColor}; box-shadow:${dotShadow}; margin-right:4px;" title="${dotTitle}"></span>`;
-                            const modeTitle =
-                                p.exit_mode === "KITE"
-                                    ? "Kite Direct"
-                                    : "Bot Automated";
-                            const modeHtml =
-                                p.exit_mode === "KITE"
-                                    ? `<img src="/static/kite-logo.png" alt="" style="width:14px; height:14px; object-fit:contain; vertical-align:middle;" title="${modeTitle}" />`
-                                    : `<span style="font-size:14px; cursor:help;" title="${modeTitle}">🤖</span>`;
+                            const isKiteDirect =
+                                (p.exit_mode || "").toUpperCase() === "KITE" ||
+                                (p.setup_type || "").toUpperCase() === "DIRECT_KITE" ||
+                                (p.broker_order_id || "").toLowerCase() === "direct";
+                            const modeTitle = isKiteDirect
+                                ? "Kite Direct"
+                                : "Bot Automated";
+                            const modeHtml = isKiteDirect
+                                ? `<img src="/static/kite-logo.png" alt="" style="width:14px; height:14px; object-fit:contain; vertical-align:middle;" title="${modeTitle}" />`
+                                : `<span style="font-size:14px; cursor:help;" title="${modeTitle}">🤖</span>`;
 
                             const tradeModeHtml = `<div style="display:flex; align-items:center; gap:6px;">${dotHtml} ${modeHtml}</div>`;
 
