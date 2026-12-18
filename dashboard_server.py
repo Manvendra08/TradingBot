@@ -3328,9 +3328,14 @@ def _fetch_real_kite_positions(kite) -> list[dict]:
                                         tgt_val = t
 
                 trade_status = db_trade.get("trade_status") or "LIVE"
+                is_direct_kite_db = (
+                    (db_trade.get("setup_type") or "").upper() == "DIRECT_KITE"
+                    or (db_trade.get("broker_order_id") or "").lower() == "direct"
+                )
+                exit_mode_val = "KITE" if is_direct_kite_db else "BOT"
 
-                # Check for same-expiry split where user has manual overlay
-                if db_side == side and abs(qty) > db_qty:
+                # Check for same-expiry split where user has manual overlay on a bot-placed trade
+                if not is_direct_kite_db and db_side == side and abs(qty) > db_qty:
                     # 1. BOT portion
                     if option_type == "FUT":
                         bot_entry = float(db_trade.get("entry_underlying") or entry_px)
@@ -3395,8 +3400,10 @@ def _fetch_real_kite_positions(kite) -> list[dict]:
                         }
                     )
                 else:
-                    # Single BOT trade display (either same qty or reduced qty)
-                    if option_type == "FUT":
+                    # Single trade display (BOT trade, or adopted DIRECT_KITE position)
+                    if is_direct_kite_db and entry_px > 0:
+                        bot_entry = entry_px
+                    elif option_type == "FUT":
                         bot_entry = float(db_trade.get("entry_underlying") or entry_px)
                     else:
                         bot_entry = float(
@@ -3420,7 +3427,9 @@ def _fetch_real_kite_positions(kite) -> list[dict]:
                             "sl_premium": sl_val,
                             "target_premium": tgt_val,
                             "pnl_rupees": pnl,
-                            "exit_mode": "BOT",
+                            "exit_mode": exit_mode_val,
+                            "setup_type": db_trade.get("setup_type"),
+                            "broker_order_id": db_trade.get("broker_order_id"),
                             "trade_status": trade_status,
                             "status": "OPEN",
                             "tradingsymbol": tradingsymbol,
