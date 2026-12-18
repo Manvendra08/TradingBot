@@ -59,6 +59,8 @@ from src.stockfut.setups import (
     estimated_trade_cost,
     bias_label,
     build_watchlist,
+    countertrend_config,
+    scan_counts,
     is_daily_reversal,
     is_retryable_skip,
     matrix_permission,
@@ -927,6 +929,8 @@ def _run_eod_scan_pipeline(
     drop_reasons: Optional[Dict[str, str]] = None,
 ) -> Tuple[List[WatchRow], str, str]:
     """Shared universe scan pipeline used by both 15:10 provisional logger and 19:30 EOD scan."""
+    if drop_reasons is None:
+        drop_reasons = {}
     cfg = load_stockfut_config()
     client = get_kite_data_client()
     builder = UniverseBuilder(cfg=cfg, kite_client=client)
@@ -962,6 +966,11 @@ def _run_eod_scan_pipeline(
         drop_reasons=drop_reasons,
     )
     if not universe:
+        log_stockfut_decision(
+            kind="SCAN_COUNTS", symbol="UNIVERSE",
+            payload={"scan_date": asof_str, "scan_time": asof_time,
+                     "baseline": scan_counts({}, drop_reasons, [])},
+        )
         return [], "NEUTRAL", asof_str
 
     features_map: Dict[str, Dict[str, Any]] = {}
@@ -1058,21 +1067,39 @@ def _run_eod_scan_pipeline(
     regime = _compute_live_regime(client, nifty_daily=nifty_daily, features_map=features_map)
     open_symbols: Set[str] = {str(t["symbol"]).upper() for t in get_open_stockfut_trades()}
 
-    top_watchlist = build_watchlist(
+    scan_inputs: Dict[str, Any] = dict(
         universe=universe,
         features_map=features_map,
         zones_map=zones_map,
         regime=regime,
         asof_date=asof_str,
         asof_time=asof_time,
-        cfg=cfg,
         capital=equity,
         daily_candles_map=candles_map,
         live_basis_map=live_basis_map,
         exclude_symbols=open_symbols,
-        persist=persist,
-        drop_reasons=drop_reasons,
     )
+    shadow_drops = drop_reasons.copy()
+    top_watchlist = build_watchlist(
+        **scan_inputs, cfg=cfg, persist=persist, drop_reasons=drop_reasons,
+    )
+    try:
+        shadow = build_watchlist(
+            **scan_inputs, cfg=countertrend_config(cfg), persist=False, drop_reasons=shadow_drops,
+        )
+        log_stockfut_decision(
+            kind="SCAN_COUNTS", symbol="UNIVERSE",
+            payload={
+                "scan_date": asof_str, "scan_time": asof_time, "regime": regime,
+                "baseline": scan_counts(features_map, drop_reasons, top_watchlist),
+                "countertrend_shadow": scan_counts(features_map, shadow_drops, shadow),
+                "shadow_picks": [
+                    {"symbol": row.symbol, "side": row.side, "score": row.score} for row in shadow
+                ],
+            },
+        )
+    except Exception:
+        log.exception("Stock futures scan comparison failed")
     return top_watchlist, regime, asof_str
 
 

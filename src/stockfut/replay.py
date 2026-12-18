@@ -565,7 +565,7 @@ class ReplayEngine:
                 if not perm:
                     continue
                 side, min_score = perm
-                score = calculate_setup_score(feat, b_lbl, regime)
+                score = calculate_setup_score(feat, b_lbl, regime, cfg=self.cfg)
                 if score < min_score:
                     continue
 

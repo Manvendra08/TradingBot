@@ -75,12 +75,12 @@ DEFAULT_STOCKFUT_CONFIG: Dict[str, Any] = {
         "STRONG_BULL": {
             "RISK_ON": {"side": "LONG", "min_score": 65},
             "NEUTRAL": {"side": "LONG", "min_score": 70},
-            "RISK_OFF": {"side": "LONG", "min_score": 80},
+            "RISK_OFF": {"side": "LONG", "min_score": 90, "regime_points": 12},
         },
         "BULL": {
             "RISK_ON": {"side": "LONG", "min_score": 70},
             "NEUTRAL": {"side": "LONG", "min_score": 75},
-            "RISK_OFF": None,
+            "RISK_OFF": {"side": "LONG", "min_score": 90, "regime_points": 12},
         },
         "NEUTRAL": {
             "RISK_ON": None,
@@ -88,12 +88,12 @@ DEFAULT_STOCKFUT_CONFIG: Dict[str, Any] = {
             "RISK_OFF": None,
         },
         "BEAR": {
-            "RISK_ON": None,
+            "RISK_ON": {"side": "SHORT", "min_score": 90, "regime_points": 12},
             "NEUTRAL": {"side": "SHORT", "min_score": 75},
             "RISK_OFF": {"side": "SHORT", "min_score": 70},
         },
         "STRONG_BEAR": {
-            "RISK_ON": {"side": "SHORT", "min_score": 80},
+            "RISK_ON": {"side": "SHORT", "min_score": 90, "regime_points": 12},
             "NEUTRAL": {"side": "SHORT", "min_score": 70},
             "RISK_OFF": {"side": "SHORT", "min_score": 65},
         },

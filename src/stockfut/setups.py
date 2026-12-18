@@ -9,6 +9,7 @@ Implements Section 4.3:
 
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import logging
 import math
@@ -156,7 +157,42 @@ def matrix_permission(bias: str, regime: str, cfg: Optional[Dict[str, Any]] = No
     return side, min_score
 
 
-def calculate_setup_score(f: Dict[str, Any], bias: str, regime: str) -> int:
+def countertrend_config(baseline: Dict[str, Any]) -> Dict[str, Any]:
+    """Build an isolated countertrend policy using configured permissions."""
+    trial = deepcopy(baseline)
+    for bias, regime, side in (("BEAR", "RISK_ON", "SHORT"), ("BULL", "RISK_OFF", "LONG")):
+        for label in (bias, "STRONG_" + bias):
+            trial["matrix_permissions"][label].setdefault(regime, {
+                "side": side, "min_score": 90, "regime_points": 12,
+            })
+    return trial
+
+
+def scan_counts(
+    features: Dict[str, Dict[str, Any]], drops: Dict[str, str], rows: List[WatchRow],
+) -> Dict[str, Dict[str, int]]:
+    """Count one terminal outcome per symbol, including pre-direction exclusions."""
+    counts: Dict[str, Dict[str, int]] = {}
+
+    def record(reason: str, side: str) -> None:
+        group = counts.setdefault(reason, {"LONG": 0, "SHORT": 0, "UNCLASSIFIED": 0})
+        group[side] += 1
+
+    for sym, reason in drops.items():
+        feat = features.get(sym)
+        bias = stock_bias(feat) if feat else 0
+        side = "UNCLASSIFIED"
+        if abs(bias) >= 2:
+            side = "LONG" if bias > 0 else "SHORT"
+        record(reason.split("(", 1)[0].strip(), side)
+    for row in rows:
+        record("SELECTED", row.side)
+    return counts
+
+
+def calculate_setup_score(
+    f: Dict[str, Any], bias: str, regime: str, *, cfg: Optional[Dict[str, Any]] = None,
+) -> int:
     """
     Calculate composite setup score 0-100:
     - Trend: 25
@@ -202,7 +238,8 @@ def calculate_setup_score(f: Dict[str, Any], bias: str, regime: str) -> int:
     elif regime == "NEUTRAL":
         regime_score = 12
     else:
-        regime_score = 5
+        cell = (cfg or {}).get("matrix_permissions", {}).get(bias, {}).get(regime) or {}
+        regime_score = int(cell.get("regime_points", 5))
 
     total = trend_score + rs_score + oi_score + regime_score
     return max(0, min(100, total))
@@ -638,7 +675,7 @@ def build_watchlist(
         side, min_score = perm
 
         # 3. Composite score
-        score = calculate_setup_score(feat, b_label, regime)
+        score = calculate_setup_score(feat, b_label, regime, cfg=config)
         if score < min_score:
             if drop_reasons is not None:
                 drop_reasons[sym_u] = f"SCORE_BELOW_MIN({score}<{min_score})"
@@ -670,11 +707,12 @@ def build_watchlist(
         if not plan:
             if drop_reasons is not None:
                 drop_reasons[sym_u] = "GEOMETRY_FAILED"
-            log_stockfut_decision(
-                kind="SKIP",
-                symbol=sym,
-                payload={"reason": "GEOMETRY_FAILED", "side": side, "entry": entry_price},
-            )
+            if persist:
+                log_stockfut_decision(
+                    kind="SKIP",
+                    symbol=sym,
+                    payload={"reason": "GEOMETRY_FAILED", "side": side, "entry": entry_price},
+                )
             continue
 
         # 6. Sizing: Use fixed min_lots from stockfut.json for all trades
@@ -693,26 +731,28 @@ def build_watchlist(
         if skip_reason:
             if drop_reasons is not None:
                 drop_reasons[sym_u] = skip_reason
-            log_stockfut_decision(
-                kind="SKIP",
-                symbol=sym,
-                payload={"reason": skip_reason, "lots": risk_safe_lots, "sl_dist": plan["sl_distance"]},
-            )
+            if persist:
+                log_stockfut_decision(
+                    kind="SKIP",
+                    symbol=sym,
+                    payload={"reason": skip_reason, "lots": risk_safe_lots, "sl_dist": plan["sl_distance"]},
+                )
             continue
         
         if lots > risk_safe_lots:
             if drop_reasons is not None:
                 drop_reasons[sym_u] = "FIXED_LOTS_EXCEED_RISK_CAP"
-            log_stockfut_decision(
-                kind="SKIP",
-                symbol=sym,
-                payload={
-                    "reason": "FIXED_LOTS_EXCEED_RISK_CAP",
-                    "fixed_lots": lots,
-                    "risk_safe_lots": risk_safe_lots,
-                    "sl_dist": plan["sl_distance"],
-                },
-            )
+            if persist:
+                log_stockfut_decision(
+                    kind="SKIP",
+                    symbol=sym,
+                    payload={
+                        "reason": "FIXED_LOTS_EXCEED_RISK_CAP",
+                        "fixed_lots": lots,
+                        "risk_safe_lots": risk_safe_lots,
+                        "sl_dist": plan["sl_distance"],
+                    },
+                )
             continue
 
         snap_id: Optional[str] = None
@@ -765,6 +805,9 @@ def build_watchlist(
     # Sort by score descending and cap at 20
     candidates.sort(key=lambda x: x.score, reverse=True)
     top_watchlist = candidates[:20]
+    if drop_reasons is not None:
+        for row in candidates[20:]:
+            drop_reasons[row.symbol.upper()] = "RANK_CUTOFF"
 
     # Persist to database
     if persist:

@@ -15,9 +15,9 @@ from src.stockfut.setups import (
 
 
 def test_matrix_permission_cells():
-    # STRONG_BEAR in RISK_ON requires score >= 80
+    # Countertrend entries require score >= 90
     perm = matrix_permission("STRONG_BEAR", "RISK_ON")
-    assert perm == ("SHORT", 80)
+    assert perm == ("SHORT", 90)
 
     # BULL in RISK_OFF is not permitted
     assert matrix_permission("BULL", "RISK_OFF") is None
@@ -448,3 +448,87 @@ def test_build_watchlist_reverses_on_cash_zones_with_basis_shift():
     )
     assert len(wl) == 1
     assert wl[0].planned_entry == 1020.0
+
+
+def test_countertrend_permissions_are_symmetric_and_configurable() -> None:
+    from config.stockfut_loader import load_stockfut_config
+    from src.stockfut.setups import countertrend_config
+
+    baseline = load_stockfut_config()
+    trial = countertrend_config(baseline)
+    for bias, regime, side in (
+        ("BEAR", "RISK_ON", "SHORT"), ("BULL", "RISK_OFF", "LONG"),
+    ):
+        for label in (bias, "STRONG_" + bias):
+            assert matrix_permission(label, regime, baseline) == (side, 90)
+            assert matrix_permission(label, regime, trial) == (side, 90)
+            assert calculate_setup_score({}, label, regime, cfg=baseline) == (
+                calculate_setup_score({}, label, regime) + 7
+            )
+    trial["matrix_permissions"]["BEAR"]["RISK_ON"]["min_score"] = 93
+    assert matrix_permission("BEAR", "RISK_ON", baseline) == ("SHORT", 90)
+
+
+def test_rejection_counts_and_read_only_scan(monkeypatch) -> None:
+    from src.stockfut import setups
+    from src.stockfut.universe import Contract
+
+    def unexpected_write(**kwargs: object) -> None:
+        raise AssertionError("Read-only replay attempted a write")
+
+    monkeypatch.setattr(setups, "log_stockfut_decision", unexpected_write)
+    monkeypatch.setattr(setups, "is_daily_reversal", lambda **kwargs: "TEST")
+    monkeypatch.setattr(setups, "calculate_future_sl_target", lambda **kwargs: None)
+    features = {
+        "A": {"rs_rank_index": 80, "rs_rank_sector": 80, "oi_flow_20d": "LONG_BUILDUP"},
+        "B": {"rs_rank_index": 20, "rs_rank_sector": 20},
+        "C": {},
+    }
+    drops: dict[str, str] = {}
+    rows = setups.build_watchlist(
+        universe=[Contract(s, s, "2026-12-29", 1, 5) for s in features],
+        features_map=features, zones_map={s: [Zone(90, 95, "SUPPORT", 3)] for s in features},
+        regime="RISK_ON", asof_date="2026-12-14", persist=False, drop_reasons=drops,
+    )
+    counts = setups.scan_counts(features, drops, rows)
+    assert counts["GEOMETRY_FAILED"]["LONG"] == 1
+    assert counts["MATRIX_DENIED"]["SHORT"] == 1
+    assert counts["MISSING_FEATURES"]["UNCLASSIFIED"] == 1
+    assert sum(sum(group.values()) for group in counts.values()) == 3
+
+
+def test_shadow_short_at_threshold_still_requires_valid_geometry() -> None:
+    from config.stockfut_loader import load_stockfut_config
+    from src.stockfut.setups import build_watchlist, countertrend_config
+    from src.stockfut.universe import Contract
+
+    daily = [{"high": 1010, "low": 990, "close": 1005} for _ in range(29)]
+    daily.append({"high": 1020, "low": 995, "close": 1000})
+    feat = {
+        "close": 1000, "ema20": 1020, "ema50": 1050, "ema20_slope": -0.2,
+        "ema50_slope": -0.2, "adx14": 40, "atr14": 20, "rs_rank_index": 0,
+        "oi_flow_5d": "SHORT_BUILDUP", "vol_vs_avg": 1.3,
+        "rs_rank_sector": 0, "has_sector_rs": True, "oi_flow_20d": "SHORT_BUILDUP",
+    }
+    zones = [Zone(1018, 1022, "RESISTANCE", 3), Zone(930, 940, "SUPPORT", 3)]
+    baseline = load_stockfut_config()
+    trial = countertrend_config(baseline)
+    drops: dict[str, str] = {}
+
+    def scan(cfg: dict) -> list[WatchRow]:
+        drops.clear()
+        return build_watchlist(
+            [Contract("TEST", "TEST26DECFUT", "2026-12-29", 250, 10)],
+            {"TEST": feat}, {"TEST": zones}, "RISK_ON", "2026-12-14",
+            cfg=cfg, daily_candles_map={"TEST": daily}, persist=False, drop_reasons=drops,
+        )
+
+    assert [(row.side, row.score) for row in scan(baseline)] == [("SHORT", 92)]
+    assert [(row.side, row.score) for row in scan(trial)] == [("SHORT", 92)]
+    feat["adx14"] = 20
+    assert scan(trial) == []
+    assert drops["TEST"] == "SCORE_BELOW_MIN(87<90)"
+    feat["adx14"] = 40
+    zones[1] = Zone(980, 990, "SUPPORT", 3)
+    assert scan(trial) == []
+    assert drops["TEST"] == "GEOMETRY_FAILED"
