@@ -5657,13 +5657,14 @@ async def futures_page():
 @app.get("/api/futures/overview")
 async def get_futures_overview():
     """Stock Futures summary KPIs, regime, and capital utilization."""
-    from config.stockfut_loader import load_stockfut_config, load_stockfut_sectors
+    from config.runtime_config import load_runtime_config
+    from config.stockfut_loader import resolve_stockfut_equity, load_stockfut_config, load_stockfut_sectors
     from src.models.schema import get_open_stockfut_trades
     from src.stockfut.portfolio_risk import compute_portfolio_metrics, is_halted
 
     cfg = load_stockfut_config()
     sector_map = load_stockfut_sectors()
-    capital = float(cfg.get("capital_reference", 10000000.0))
+    capital = resolve_stockfut_equity(cfg, load_runtime_config().get("total_capital"))
     open_trades = get_open_stockfut_trades()
     risk_metrics = compute_portfolio_metrics(open_trades, equity=capital, cfg=cfg, sector_map=sector_map)
 
@@ -5703,7 +5704,7 @@ async def get_futures_overview():
     ]
     expectancy_r = (sum(r_multiples) / len(r_multiples)) if r_multiples else 0.0
 
-    from config.runtime_config import is_stockfut_live_enabled, load_runtime_config
+    from config.runtime_config import is_stockfut_live_enabled
 
     halted, halt_reason = is_halted()
     rt_cfg = load_runtime_config()
@@ -5945,13 +5946,14 @@ async def get_futures_trades(limit: int = 50, offset: int = 0):
 @app.get("/api/futures/risk")
 async def get_futures_risk():
     """Real-time portfolio exposure, net directional tilt, and gap stress."""
-    from config.stockfut_loader import load_stockfut_config, load_stockfut_sectors
+    from config.runtime_config import load_runtime_config
+    from config.stockfut_loader import resolve_stockfut_equity, load_stockfut_config, load_stockfut_sectors
     from src.models.schema import get_open_stockfut_trades
     from src.stockfut.portfolio_risk import compute_portfolio_metrics, is_halted
 
     cfg = load_stockfut_config()
     sector_map = load_stockfut_sectors()
-    capital = float(cfg.get("capital_reference", 10000000.0))
+    capital = resolve_stockfut_equity(cfg, load_runtime_config().get("total_capital"))
     open_trades = get_open_stockfut_trades()
     risk_info = compute_portfolio_metrics(open_trades, equity=capital, cfg=cfg, sector_map=sector_map)
     halted, halt_reason = is_halted()
@@ -5963,10 +5965,11 @@ async def get_futures_risk():
 @app.get("/api/futures/performance")
 async def get_futures_performance():
     """Equity curve trajectory, total P&L, and R-multiple progression."""
-    from config.stockfut_loader import load_stockfut_config
+    from config.runtime_config import load_runtime_config
+    from config.stockfut_loader import resolve_stockfut_equity, load_stockfut_config
 
     cfg = load_stockfut_config()
-    capital = float(cfg.get("capital_reference", 10000000.0))
+    capital = resolve_stockfut_equity(cfg, load_runtime_config().get("total_capital"))
 
     trades = _q("SELECT * FROM stockfut_trades WHERE status = 'CLOSED' ORDER BY exit_time ASC")
     curve = [{"trade_no": 0, "date": "Initial", "equity": capital, "realized_pnl": 0.0, "r_multiple": 0.0}]

@@ -17,16 +17,22 @@ from typing import Any, Dict, List, Optional, Tuple
 
 _IST = timezone(timedelta(hours=5, minutes=30))
 
-from config.stockfut_loader import load_stockfut_config, load_stockfut_sectors
+from config.holidays import NSE_STATIC_BY_YEAR
+from config.stockfut_loader import (
+    get_stockfut_risk_budget_fraction,
+    load_stockfut_config,
+    load_stockfut_sectors,
+)
 from src.engine.accounting import calculate_transaction_costs
 from src.engine.capital_allocator import calculate_future_lots, split_lots
 from src.engine.trade_plan import calculate_future_sl_target
 from src.stockfut.exits import evaluate_future_exit
-from src.stockfut.features import compute_atr, compute_ema, compute_features, market_regime
+from src.stockfut.features import compute_atr, compute_ema, compute_features, market_regime, merge_combined_oi
 from src.stockfut.levels import build_zones, prior_thesis_level
 from src.stockfut.portfolio_risk import check_entry
 from src.stockfut.setups import (
     bias_label,
+    build_watchlist,
     calculate_setup_score,
     estimated_trade_cost,
     is_daily_reversal,
@@ -35,6 +41,7 @@ from src.stockfut.setups import (
     stock_bias,
     WatchRow,
 )
+from src.stockfut.universe import Contract
 
 log = logging.getLogger("stockfut.replay")
 
@@ -61,6 +68,17 @@ def _replay_contract_expiry(scan_date: str) -> str:
         year, month = (day.year + 1, 1) if day.month == 12 else (day.year, day.month + 1)
         expiry = _monthly(year, month)
     return expiry.isoformat()
+
+
+def _historical_sessions(start: date, end: date) -> int:
+    """Use the bundled exchange calendar without refreshing it over the network."""
+    n = 0
+    day = start + timedelta(days=1)
+    while day <= end:
+        if day.weekday() < 5 and day not in NSE_STATIC_BY_YEAR.get(day.year, ()):
+            n += 1
+        day += timedelta(days=1)
+    return n
 
 
 def aggregate_nse_3h_sessions(candles_60m: List[Dict[str, Any]]) -> Dict[str, Dict[str, Dict[str, Any]]]:
@@ -147,6 +165,76 @@ class ReplayReport:
     trades: List[ReplayTrade] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class HistoricalFuture:
+    tradingsymbol: str
+    expiry: date
+    lot_size: int
+    daily: List[Dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class HistoricalReplayData:
+    """Daily cash, contract and regime snapshots captured independently of replay."""
+
+    index: List[Dict[str, Any]]
+    vix: List[Dict[str, Any]]
+    cash: Dict[str, List[Dict[str, Any]]]
+    futures: Dict[str, List[HistoricalFuture]]
+    regimes: Dict[str, str] = field(default_factory=dict)
+    exclusions: Dict[str, List[str]] = field(default_factory=dict)
+    mwpl: Dict[str, Dict[str, float]] = field(default_factory=dict)
+    auxiliary_oi: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
+
+    @classmethod
+    def from_records(
+        cls, records: Dict[str, Any], exclusions: Optional[Dict[str, List[str]]] = None,
+    ) -> HistoricalReplayData:
+        def candles(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            return sorted(
+                ({**row, "date": date.fromisoformat(str(row["date"])[:10]).isoformat()} for row in rows),
+                key=lambda row: row["date"],
+            )
+
+        cash: Dict[str, List[Dict[str, Any]]] = {}
+        futures: Dict[str, List[HistoricalFuture]] = {}
+        auxiliary_oi: Dict[str, List[Dict[str, Any]]] = {}
+        reserved = {"index", "vix", "dates", "mwpl"}
+        for symbol, item in records.items():
+            if symbol in reserved:
+                continue
+            cash[symbol] = candles(item["cash"])
+            if "contracts" in item:
+                futures[symbol] = [
+                    HistoricalFuture(
+                        contract["tradingsymbol"], date.fromisoformat(contract["expiry"]),
+                        int(contract["lot_size"]), candles(contract["daily"]),
+                    )
+                    for contract in item["contracts"]
+                ]
+            else:
+                # Older captures have metadata for the near leg only. The
+                # second leg can corroborate OI, but is never traded by proxy.
+                expiry = date.fromisoformat(item["expiry"])
+                legs = item["fut"]
+                futures[symbol] = [HistoricalFuture(
+                    f"{symbol}:{expiry}", expiry, int(item["lot"]), candles(legs[0]),
+                )] if legs else []
+                if len(legs) > 1:
+                    auxiliary_oi[symbol] = candles(legs[1])
+            futures[symbol].sort(key=lambda contract: contract.expiry)
+            if any(c.lot_size <= 0 for c in futures[symbol]):
+                raise ValueError(f"Invalid futures lot size for {symbol}")
+        index = candles(records["index"])
+        if not index or not cash or not any(futures.values()):
+            raise ValueError("Historical replay requires index, cash and futures candles")
+        return cls(
+            index=index, vix=candles(records.get("vix", [])), cash=cash, futures=futures,
+            regimes=records.get("dates", {}), exclusions=exclusions or {},
+            mwpl=records.get("mwpl", {}), auxiliary_oi=auxiliary_oi,
+        )
+
+
 class ReplayEngine:
     """Deterministic Replay Engine for Stock Futures."""
 
@@ -192,7 +280,7 @@ class ReplayEngine:
             exit_date=exit_date,
             entry_price=entry_p,
             exit_price=exit_p,
-            lots=pos["lots"],
+            lots=pos_lots,
             lot_size=size,
             sl=pos["sl"],
             t1=pos["t1"],
@@ -251,6 +339,8 @@ class ReplayEngine:
         trades: List[ReplayTrade],
         phase: str = "ALL",
         skip_entered_today: bool = False,
+        historical: Optional[HistoricalReplayData] = None,
+        previous_regime: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         remaining_positions: List[Dict[str, Any]] = []
         try:
@@ -266,9 +356,10 @@ class ReplayEngine:
 
         for pos in open_positions:
             sym = pos["symbol"]
-            sym_bars = symbol_daily_data.get(sym, [])
+            sym_bars = symbol_daily_data.get(pos.get("tradingsymbol", sym), [])
             curr_bar = next((b for b in sym_bars if b["date"] == curr_date), None)
-            prev_bar = next((b for b in sym_bars if b["date"] == prev_date), None)
+            thesis_bars = historical.cash.get(sym, []) if historical else sym_bars
+            prev_bar = next((b for b in thesis_bars if b["date"] == prev_date), None)
 
             if not curr_bar:
                 remaining_positions.append(pos)
@@ -288,7 +379,7 @@ class ReplayEngine:
                     "low": open_px,
                     "atr": pos["atr"],
                 }
-                history = [bar for bar in sym_bars if bar["date"] <= prev_date]
+                history = [bar for bar in thesis_bars if bar["date"] <= prev_date]
                 dec = evaluate_future_exit(
                     trade=pos,
                     market=market_snapshot,
@@ -298,12 +389,19 @@ class ReplayEngine:
                     ),
                     now=now_dt,
                     cfg=self.cfg,
+                    **({"session_counter": _historical_sessions, "regime": previous_regime} if historical else {}),
                 )
-                if dec and dec.action == "EXIT_ALL" and dec.rule in ("GAP_THROUGH", "THESIS_BREAK"):
+                open_rules = (
+                    ("GAP_THROUGH", "THESIS_BREAK", "TRAIL", "TIME_STOP", "EXPIRY", "HARD_STOP")
+                    if historical else ("GAP_THROUGH", "THESIS_BREAK")
+                )
+                if dec and dec.action == "EXIT_ALL" and dec.rule in open_rules:
                     is_long = str(pos.get("side", "LONG")).upper() == "LONG"
                     exit_p = open_px * (1.0 - slip if is_long else 1.0 + slip)
                     trades.append(self._close_pos_record(pos, exit_p, curr_date, d_idx, dec.rule))
                 else:
+                    if historical and dec and dec.action == "TIGHTEN_SL" and dec.new_sl:
+                        pos["sl"] = dec.new_sl
                     remaining_positions.append(pos)
                 continue
 
@@ -328,6 +426,7 @@ class ReplayEngine:
                 now=now_dt,
                 cfg=self.cfg,
                 evaluate_gap=not entered_today,
+                **({"session_counter": _historical_sessions} if historical else {}),
             )
             if dec and dec.action == "EXIT_ALL":
                 if dec.rule == "GAP_THROUGH":
@@ -413,6 +512,207 @@ class ReplayEngine:
             trades=trades,
         )
 
+    def _build_historical_scan(
+        self, data: HistoricalReplayData, day: str, open_symbols: set[str],
+    ) -> Tuple[str, List[WatchRow]]:
+        today = date.fromisoformat(day)
+        start = (today - timedelta(days=120)).isoformat()
+        index = [b for b in data.index if start <= b["date"] <= day]
+        contracts: List[Contract] = []
+        history: Dict[str, List[Dict[str, Any]]] = {}
+        basis: Dict[str, float] = {}
+        combined: Dict[str, List[Optional[int]]] = {}
+        daily_exclusions = set(data.exclusions.get(day, []))
+        daily_mwpl = data.mwpl.get(day, {})
+        min_sessions = int(self.cfg.get("min_sessions_to_expiry_near", 1))
+        min_oi = float(self.cfg.get("min_oi_value_cr", 50)) * 10_000_000
+        mwpl_max = float(self.cfg.get("mwpl_max_pct", 80))
+        whitelist = {s.upper() for s in self.cfg.get("whitelist", [])}
+
+        for sym, futures in data.futures.items():
+            if (sym in daily_exclusions or daily_mwpl.get(sym, 0) >= mwpl_max
+                    or (whitelist and sym.upper() not in whitelist)):
+                continue
+            cash = [bar for bar in data.cash[sym] if start <= bar["date"] <= day]
+            if len(cash) < 25 or cash[-1]["date"] != day:
+                continue
+            # Contract chains in a snapshot can include contracts first listed
+            # after this scan date. Only consider contracts that traded by day.
+            active = [
+                future for future in futures
+                if future.expiry >= today and future.daily and future.daily[0]["date"] <= day
+            ]
+            if not active:
+                continue
+            selected = active[0]
+            sessions = _historical_sessions(today, selected.expiry)
+            if sessions < min_sessions or selected.expiry == today:
+                if len(active) < 2:
+                    continue
+                selected = active[1]
+                sessions = _historical_sessions(today, selected.expiry)
+                if sessions < min_sessions or selected.expiry == today:
+                    continue
+            futures_close = next((bar for bar in reversed(selected.daily) if bar["date"] == day), None)
+            if not futures_close:
+                continue
+            close = float(futures_close["close"])
+            cash_close = float(cash[-1]["close"])
+            if close <= 0 or cash_close <= 0 or float(futures_close.get("oi") or 0) * close < min_oi:
+                continue
+            contracts.append(Contract(sym, selected.tradingsymbol, selected.expiry.isoformat(), selected.lot_size, sessions))
+            history[sym] = cash
+            basis[sym] = round(close - cash_close, 2)
+            legs = [future.daily for future in active[:2]]
+            if len(legs) == 1 and sym in data.auxiliary_oi:
+                legs.append(data.auxiliary_oi[sym])
+            combined[sym] = merge_combined_oi(cash, legs) if len(legs) == 2 else [None] * len(cash)
+
+        from src.stockfut.features import build_sector_peer_returns
+
+        peer_returns = build_sector_peer_returns(history, self.sector_map)
+        returns = [
+            (float(bars[-1]["close"]) / float(bars[-20]["close"]) - 1.0) * 100.0
+            for bars in history.values() if float(bars[-20]["close"]) > 0
+        ]
+        features = {}
+        for sym, cash in history.items():
+            feat = compute_features(
+                sym, cash, index_daily=index, universe_20d_returns=returns,
+                combined_oi_daily=combined[sym], sector_peer_return_20d=peer_returns.get(sym),
+            )
+            if feat:
+                features[sym] = feat
+        vix = [b for b in data.vix if b["date"] <= day][-2:]
+        vix_close = vix[-1]["close"] if vix and vix[-1]["date"] == day else None
+        vix_change = None
+        if vix_close is not None and len(vix) == 2 and vix[0]["close"] > 0:
+            vix_change = (vix_close / vix[0]["close"] - 1.0) * 100.0
+        above = sum(feat["close"] > feat["ema50"] for feat in features.values())
+        regime = data.regimes.get(day) or market_regime(
+            index_daily=index,
+            universe_breadth_pct_above_ema50=(above / len(features) * 100.0) if features else None,
+            vix_value=vix_close,
+            vix_change_pct=vix_change,
+        )
+        return regime, build_watchlist(
+            universe=contracts,
+            features_map=features,
+            zones_map={sym: build_zones(history[sym], atr=feat["atr14"]) for sym, feat in features.items()},
+            regime=regime,
+            asof_date=day,
+            cfg=self.cfg,
+            capital=self.capital,
+            daily_candles_map=history,
+            live_basis_map=basis,
+            exclude_symbols=open_symbols,
+            persist=False,
+        )
+
+    def _fill_open_rows(
+        self, rows: List[WatchRow], bars: Dict[str, List[Dict[str, Any]]], day: str,
+        idx: int, positions: List[Dict[str, Any]], funnel: Dict[str, int],
+        historical: Optional[HistoricalReplayData] = None,
+    ) -> None:
+        cap = self.capital * get_stockfut_risk_budget_fraction(self.cfg) * float(self.cfg.get("max_risk_multiplier", 1.25))
+        trading_day = date.fromisoformat(day)
+        min_sessions = int(self.cfg.get("min_sessions_to_expiry_near", 1))
+        for row in rows:
+            key = row.tradingsymbol if historical else row.symbol
+            bar = next((b for b in bars.get(key, []) if b["date"] == day), None)
+            if not bar:
+                continue
+            if historical and (
+                row.symbol in historical.exclusions.get(day, [])
+                or any(pos["symbol"] == row.symbol for pos in positions)
+                or _historical_sessions(trading_day, date.fromisoformat(row.expiry)) < min_sessions
+            ):
+                continue
+            price = float(bar["open"])
+            quote = {"price": price, "bid": price - 0.05, "ask": price + 0.05}
+            atr = float(row.atr or abs(row.planned_entry - row.sl))
+            ok, _ = open_check(
+                row, quote=quote, atr=atr, cfg=self.cfg,
+                max_drift_atr=float(self.cfg.get("entry_max_drift_atr", 0.6)),
+                max_spread_pct=float(self.cfg.get("max_spread_pct", 0.10)),
+                hard_max_spread_pct=float(self.cfg.get("hard_max_spread_pct", 0.20)),
+                max_spread_sl_ratio=float(self.cfg.get("max_spread_sl_ratio", 0.10)),
+                min_r_multiple=float(self.cfg.get("open_min_r_multiple", self.cfg.get("midday_min_r_multiple", 1.25))),
+                asof=None if historical else trading_day, min_sessions_near=min_sessions,
+                mwpl_dict=historical.mwpl.get(day) if historical else None,
+                mwpl_max=float(self.cfg.get("mwpl_max_pct", 80)),
+            )
+            if not ok:
+                continue
+            funnel["open_check_pass"] += 1
+            fill = quote["ask"] if row.side == "LONG" else quote["bid"]
+            sl_dist = abs(fill - row.sl)
+            risk = sl_dist * row.lots * row.lot_size + estimated_trade_cost(row, fill, row.sl)
+            if risk > cap:
+                continue
+            candidate = dict(symbol=row.symbol, side=row.side, lots=row.lots, lot_size=row.lot_size, entry_price=fill)
+            ok, _ = check_entry(
+                candidate, positions, equity=self.capital, cfg=self.cfg, sector_map=self.sector_map,
+                respect_halts=False,
+            )
+            if not ok:
+                continue
+            t1_lots, t2_lots = split_lots(row.lots)
+            positions.append(dict(
+                **candidate, tradingsymbol=key, expiry=row.expiry, entry_date=day, entry_time=day,
+                entry_idx=idx, remaining_lots=row.lots, t1_lots=t1_lots, t2_lots=t2_lots,
+                remaining_qty=row.lots * row.lot_size, sl=row.sl, t1=row.t1, t2=row.t2,
+                sl_distance=sl_dist, atr=atr, status="OPEN",
+            ))
+            funnel["filled"] += 1
+            if historical:
+                funnel[f"filled_{row.side.lower()}"] += 1
+
+    def run_historical(
+        self, data: HistoricalReplayData, start: Optional[str] = None, end: Optional[str] = None,
+    ) -> ReplayReport:
+        """Run an offline, next-session futures replay on dated snapshots."""
+        start = start or min(data.regimes, default=data.index[0]["date"])
+        end = end or data.index[-1]["date"]
+        days = sorted({bar["date"] for bar in data.index if start <= bar["date"] <= end})
+        if not days:
+            raise ValueError("The replay dates do not overlap the index history")
+        execution_bars = {
+            contract.tradingsymbol: contract.daily
+            for futures in data.futures.values() for contract in futures
+        }
+        scan_days = data.regimes.keys() if data.regimes else set(days)
+        positions: List[Dict[str, Any]] = []
+        trades: List[ReplayTrade] = []
+        armed: List[WatchRow] = []
+        funnel = dict(scans=0, selected_long=0, selected_short=0,
+                      open_check_pass=0, filled=0, filled_long=0, filled_short=0, end_marks=0)
+        prev = days[0]
+        regime = None
+        for idx, day in enumerate(days):
+            positions = self._step_exits(
+                positions, execution_bars, day, prev, idx, trades, phase="OPEN",
+                historical=data, previous_regime=regime,
+            )
+            self._fill_open_rows(armed, execution_bars, day, idx, positions, funnel, historical=data)
+            positions = self._step_exits(
+                positions, execution_bars, day, prev, idx, trades, phase="EOD", historical=data,
+            )
+            armed = []
+            if day in scan_days:
+                regime, armed = self._build_historical_scan(data, day, {p["symbol"] for p in positions})
+                funnel["scans"] += 1
+                for row in armed:
+                    funnel[f"selected_{row.side.lower()}"] += 1
+            prev = day
+        for pos in positions:
+            last = next(
+                b for b in reversed(execution_bars[pos["tradingsymbol"]]) if b["date"] <= days[-1]
+            )
+            trades.append(self._close_pos_record(pos, float(last["close"]), days[-1], len(days) - 1, "END_MARK"))
+            funnel["end_marks"] += 1
+        return self._build_report(trades, funnel)
+
     def run_replay(
         self,
         symbol_daily_data: Dict[str, List[Dict[str, Any]]],
@@ -444,11 +744,11 @@ class ReplayEngine:
             "filled": 0,
         }
 
-        budget_pct = float(self.cfg.get("risk_budget_pct", 0.75))
+        budget_pct = get_stockfut_risk_budget_fraction(self.cfg) * 100
         max_risk_mult = float(self.cfg.get("max_risk_multiplier", 1.25))
         min_sl_atr = float(self.cfg.get("sl_atr_min", 0.55))
         max_sl_atr = float(self.cfg.get("sl_atr_max", 2.0))
-        opp_buf = float(self.cfg.get("opposing_zone_atr_buffer", 0.35))
+        opp_buf = self.cfg.get("opposing_zone_atr_buffer")
         target_r_ratio = float(self.cfg.get("target_r_ratio", 1.4))
 
         armed_queue: List[WatchRow] = []
@@ -463,81 +763,7 @@ class ReplayEngine:
                 open_positions, symbol_daily_data, curr_date, prev_date, d_idx, trades, phase="OPEN"
             )
 
-            # 2. MORNING (09:30): Execute ARMED candidates from yesterday's scan
-            for row in armed_queue:
-                sym = row.symbol
-                sym_bars = symbol_daily_data.get(sym, [])
-                curr_bar = next((b for b in sym_bars if b["date"] == curr_date), None)
-                if not curr_bar:
-                    continue
-
-                quote = {
-                    "price": float(curr_bar["open"]),
-                    "bid": float(curr_bar["open"]) - 0.05,
-                    "ask": float(curr_bar["open"]) + 0.05,
-                }
-                # Check 09:30 open gate
-                open_atr = float(row.atr or abs(row.planned_entry - row.sl))
-                passed_open, open_reason = open_check(
-                    row,
-                    quote=quote,
-                    atr=open_atr,
-                    max_drift_atr=float(self.cfg.get("entry_max_drift_atr", 0.6)),
-                    max_spread_pct=float(self.cfg.get("max_spread_pct", 0.10)),
-                    hard_max_spread_pct=float(self.cfg.get("hard_max_spread_pct", 0.20)),
-                    max_spread_sl_ratio=float(self.cfg.get("max_spread_sl_ratio", 0.10)),
-                    min_r_multiple=float(self.cfg.get("open_min_r_multiple", self.cfg.get("midday_min_r_multiple", 1.25))),
-                    asof=datetime.fromisoformat(curr_date).date(),
-                    min_sessions_near=int(self.cfg.get("min_sessions_to_expiry_near", 1)),
-                )
-                if not passed_open:
-                    continue
-                funnel["open_check_pass"] += 1
-
-                # Daily input lacks a 09:30 order book. Use the quoted side of the open proxy.
-                fill_price = quote["ask"] if row.side == "LONG" else quote["bid"]
-                sl_distance = abs(fill_price - row.sl)
-                cap = self.capital * budget_pct / 100 * max_risk_mult
-                if sl_distance * row.lots * row.lot_size + estimated_trade_cost(row, fill_price, row.sl) > cap:
-                    continue
-                c_dict = {
-                    "symbol": sym,
-                    "side": row.side,
-                    "lots": row.lots,
-                    "lot_size": row.lot_size,
-                    "entry_price": fill_price,
-                }
-                passed_risk, _ = check_entry(
-                    c_dict, open_positions, equity=self.capital, cfg=self.cfg, sector_map=self.sector_map
-                )
-                if not passed_risk:
-                    continue
-
-                # Fill trade
-                t1_lots, t2_lots = split_lots(row.lots)
-                new_pos = {
-                    "symbol": sym,
-                    "side": row.side,
-                    "expiry": row.expiry,
-                    "entry_date": curr_date,
-                    "entry_time": curr_date,
-                    "entry_idx": d_idx,
-                    "entry_price": fill_price,
-                    "lots": row.lots,
-                    "remaining_lots": row.lots,
-                    "lot_size": row.lot_size,
-                    "t1_lots": t1_lots,
-                    "t2_lots": t2_lots,
-                    "remaining_qty": row.lots * row.lot_size,
-                    "sl": row.sl,
-                    "t1": row.t1,
-                    "t2": row.t2,
-                    "sl_distance": abs(fill_price - row.sl),
-                    "atr": float(row.atr or abs(fill_price - row.sl)),
-                    "status": "OPEN",
-                }
-                open_positions.append(new_pos)
-                funnel["filled"] += 1
+            self._fill_open_rows(armed_queue, symbol_daily_data, curr_date, d_idx, open_positions, funnel)
 
             # Clear single-shot armed queue
             armed_queue = []
@@ -661,11 +887,11 @@ class ReplayEngine:
         open_positions: List[Dict[str, Any]] = []
         candidates: List[Dict[str, Any]] = []
         funnel_b = {"scanned": 0, "candidate": 0, "triggered_3h": 0, "geometry_pass": 0, "filled": 0}
-        budget_pct = float(self.cfg.get("risk_budget_pct", 0.75))
+        budget_pct = get_stockfut_risk_budget_fraction(self.cfg) * 100
         max_risk_mult = float(self.cfg.get("max_risk_multiplier", 1.25))
         min_sl_atr = float(self.cfg.get("sl_atr_min", 0.55))
         max_sl_atr = float(self.cfg.get("sl_atr_max", 2.0))
-        opp_buf = float(self.cfg.get("opposing_zone_atr_buffer", 0.35))
+        opp_buf = self.cfg.get("opposing_zone_atr_buffer")
 
         for d_idx in range(start_idx, len(all_dates)):
             curr_date = all_dates[d_idx]
@@ -737,7 +963,8 @@ class ReplayEngine:
 
                 c_dict = {"symbol": sym, "side": side, "lots": lots, "lot_size": lot_size, "entry_price": c3}
                 passed_risk, _ = check_entry(
-                    c_dict, open_positions, equity=self.capital, cfg=self.cfg, sector_map=self.sector_map
+                    c_dict, open_positions, equity=self.capital, cfg=self.cfg, sector_map=self.sector_map,
+                    respect_halts=False,
                 )
                 if not passed_risk:
                     continue

@@ -1,6 +1,7 @@
 """Tests for stock futures feature calculation."""
 
 from src.stockfut.features import (
+    build_sector_peer_returns,
     classify_oi_flow,
     compute_atr,
     compute_features,
@@ -91,6 +92,28 @@ def test_missing_sector_does_not_copy_nifty_rs():
     assert f["rs_rank_index"] == 70.0
     assert f["rs_rank_sector"] == 50.0
     assert f["has_sector_rs"] is False
+
+
+def test_sector_peer_returns_exclude_self_and_mismatched_window():
+    from datetime import date, timedelta
+
+    def bars(step: float, offset: int = 0) -> list[dict]:
+        return [
+            {
+                "date": (date(2026, 11, 1) + timedelta(days=i + offset)).isoformat(),
+                "close": 100 + i * step, "high": 101 + i * step, "low": 99 + i * step,
+            }
+            for i in range(25)
+        ]
+
+    histories = {"A": bars(2), "B": bars(0), "C": bars(4, 1), "D": bars(-1)}
+    peers = build_sector_peer_returns(histories, {"A": "BANK", "B": "BANK", "C": "BANK", "D": "IT"})
+    assert peers.keys() == {"A", "B"}
+    assert peers["A"] == 0.0
+    fast = compute_features("A", histories["A"], sector_peer_return_20d=peers["A"])
+    slow = compute_features("B", histories["B"], sector_peer_return_20d=peers["B"])
+    assert fast is not None and fast["has_sector_rs"] and fast["rs_rank_sector"] == 70.0
+    assert slow is not None and slow["has_sector_rs"] and slow["rs_rank_sector"] == 30.0
 
 
 def test_merge_combined_oi_aligns_near_and_next_by_date():

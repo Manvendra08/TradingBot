@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
+from config.stockfut_loader import load_stockfut_config
 from src.engine.accounting import calculate_transaction_costs
 from src.fetchers.kite_fetcher import KiteDataClient, get_kite_data_client
 from src.models.schema import (
@@ -333,8 +334,9 @@ class StockfutReconciler:
                                 updates["status"] = "PARTIAL"
                                 eff_status = "PARTIAL"
                                 est_atr = resolve_trade_atr(trade)
+                                buffer = float(load_stockfut_config().get("runner_sl_entry_buffer_atr", 0.25)) * est_atr
                                 raw_runner_sl = round(
-                                    entry_px - 0.25 * est_atr if is_long else entry_px + 0.25 * est_atr,
+                                    entry_px - buffer if is_long else entry_px + buffer,
                                     2,
                                 )
                                 tightened = LiveExecutor._tighten_sl_monotonically(side, cur_sl, raw_runner_sl)

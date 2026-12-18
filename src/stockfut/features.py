@@ -12,6 +12,8 @@ Implements Section 3.2:
 from __future__ import annotations
 
 import logging
+import math
+from statistics import median
 from typing import Any, Dict, List, Optional, Tuple
 
 log = logging.getLogger("stockfut.features")
@@ -147,6 +149,36 @@ def compute_relative_strength_rank(sym_return_20d: float, benchmark_returns_20d:
     return round((below / len(benchmark_returns_20d)) * 100.0, 1)
 
 
+def build_sector_peer_returns(
+    histories: Dict[str, List[Dict[str, Any]]], sector_map: Dict[str, str],
+) -> Dict[str, float]:
+    """Calculate median peer returns using the same start and end dates as each stock."""
+    grouped: Dict[Tuple[str, str, str], Dict[str, float]] = {}
+    for symbol, bars in histories.items():
+        sector = sector_map.get(symbol.upper())
+        if not sector or sector in ("UNKNOWN", "OTHER") or len(bars) < 20:
+            continue
+        start, end = bars[-20], bars[-1]
+        start_date, end_date = (str(bar.get("date") or "")[:10] for bar in (start, end))
+        if not start_date or not end_date or start_date >= end_date:
+            continue
+        try:
+            start_price, end_price = float(start["close"]), float(end["close"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if min(start_price, end_price) <= 0 or not all(math.isfinite(px) for px in (start_price, end_price)):
+            continue
+        grouped.setdefault((sector, start_date, end_date), {})[symbol] = (
+            (end_price - start_price) / start_price * 100.0
+        )
+
+    return {
+        symbol: median(value for peer, value in group.items() if peer != symbol)
+        for group in grouped.values() if len(group) > 1
+        for symbol in group
+    }
+
+
 def compute_features(
     symbol: str,
     daily: List[Dict[str, Any]],
@@ -154,6 +186,8 @@ def compute_features(
     sector_daily: Optional[List[Dict[str, Any]]] = None,
     universe_20d_returns: Optional[List[float]] = None,
     combined_oi_daily: Optional[List[Optional[int]]] = None,
+    *,
+    sector_peer_return_20d: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Compute daily deterministic features for a stock.
@@ -198,10 +232,13 @@ def compute_features(
         rs_nifty = compute_relative_strength_rank(ret_20d, universe_20d_returns)
 
     rs_sector = 50.0
-    has_sector_rs = bool(sector_daily and len(sector_daily) >= 20)
-    if has_sector_rs:
-        sec_closes = [float(b["close"]) for b in sector_daily]  # type: ignore[arg-type]
-        sec_ret_20d = (sec_closes[-1] - sec_closes[-20]) / sec_closes[-20] * 100.0 if sec_closes[-20] > 0 else 0.0
+    sec_ret_20d = sector_peer_return_20d
+    if sector_daily and len(sector_daily) >= 20:
+        sec_start, sec_end = float(sector_daily[-20]["close"]), float(sector_daily[-1]["close"])
+        if sec_start > 0 and sec_end > 0:
+            sec_ret_20d = (sec_end - sec_start) / sec_start * 100.0
+    has_sector_rs = sec_ret_20d is not None and math.isfinite(sec_ret_20d)
+    if sec_ret_20d is not None and has_sector_rs:
         rs_sector = 70.0 if ret_20d > sec_ret_20d + 2.0 else (30.0 if ret_20d < sec_ret_20d - 2.0 else 50.0)
 
     # 5. OI Flows on combined near+next month OI (preserve None for missing observations)

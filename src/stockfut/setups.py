@@ -17,7 +17,11 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from config.stockfut_loader import load_stockfut_config
+from config.stockfut_loader import (
+    DEFAULT_STOCKFUT_SCORING_WEIGHTS,
+    get_stockfut_risk_budget_fraction,
+    load_stockfut_config,
+)
 from config.runtime_config import load_runtime_config
 from src.engine.capital_allocator import calculate_future_lots
 from src.engine.trade_plan import calculate_future_sl_target
@@ -158,13 +162,13 @@ def matrix_permission(bias: str, regime: str, cfg: Optional[Dict[str, Any]] = No
 
 
 def countertrend_config(baseline: Dict[str, Any]) -> Dict[str, Any]:
-    """Build an isolated countertrend policy using configured permissions."""
+    """Replay the 75/80-point proposal independently of production permissions."""
     trial = deepcopy(baseline)
     for bias, regime, side in (("BEAR", "RISK_ON", "SHORT"), ("BULL", "RISK_OFF", "LONG")):
-        for label in (bias, "STRONG_" + bias):
-            trial["matrix_permissions"][label].setdefault(regime, {
-                "side": side, "min_score": 90, "regime_points": 12,
-            })
+        for label, minimum in ((bias, 80), ("STRONG_" + bias, 75)):
+            trial["matrix_permissions"][label][regime] = {
+                "side": side, "min_score": minimum, "regime_points": 12,
+            }
     return trial
 
 
@@ -188,6 +192,21 @@ def scan_counts(
     for row in rows:
         record("SELECTED", row.side)
     return counts
+
+
+def _regime_fit_points(bias: str, regime: str, cfg: Dict[str, Any]) -> int:
+    aligned = (bias in ("STRONG_BULL", "BULL") and regime == "RISK_ON") or (
+        bias in ("STRONG_BEAR", "BEAR") and regime == "RISK_OFF"
+    )
+    if aligned:
+        points = 20
+    elif regime == "NEUTRAL":
+        points = 12
+    else:
+        cell = cfg.get("matrix_permissions", {}).get(bias, {}).get(regime) or {}
+        points = int(cell.get("regime_points", 5))
+    weight = cfg.get("scoring_weights", DEFAULT_STOCKFUT_SCORING_WEIGHTS)["regime_fit"]
+    return int(points * weight / 20)
 
 
 def calculate_setup_score(
@@ -231,17 +250,14 @@ def calculate_setup_score(
         oi_score += 10
     oi_score = min(30, oi_score)
 
-    regime_score = 0
-    if (bias in ("STRONG_BULL", "BULL") and regime == "RISK_ON") or \
-       (bias in ("STRONG_BEAR", "BEAR") and regime == "RISK_OFF"):
-        regime_score = 20
-    elif regime == "NEUTRAL":
-        regime_score = 12
-    else:
-        cell = (cfg or {}).get("matrix_permissions", {}).get(bias, {}).get(regime) or {}
-        regime_score = int(cell.get("regime_points", 5))
-
-    total = trend_score + rs_score + oi_score + regime_score
+    config = cfg or {}
+    weights = config.get("scoring_weights", DEFAULT_STOCKFUT_SCORING_WEIGHTS)
+    total = (
+        int(trend_score * weights["trend"] / 25)
+        + int(rs_score * weights["relative_strength"] / 25)
+        + int(oi_score * weights["oi_flow"] / 30)
+        + _regime_fit_points(bias, regime, config)
+    )
     return max(0, min(100, total))
 
 
@@ -394,10 +410,15 @@ def _check_hygiene_and_regime(
     elif asof is not None:
         return "INVALID_EXPIRY"
     if current_regime:
+        config = cfg or load_stockfut_config()
         side_upper = row.side.upper()
         reg = current_regime.upper()
-        perm = matrix_permission(row.bias, reg, cfg=cfg)
-        if not perm or perm[0] != side_upper or row.score < perm[1]:
+        perm = matrix_permission(row.bias, reg, cfg=config)
+        score = row.score
+        scan_regime = row.regime.upper()
+        if scan_regime != reg:
+            score += _regime_fit_points(row.bias, reg, config) - _regime_fit_points(row.bias, scan_regime, config)
+        if not perm or perm[0] != side_upper or score < perm[1]:
             return f"REGIME_FLIPPED ({row.bias}x{reg})"
     return None
 
@@ -625,11 +646,11 @@ def build_watchlist(
     Freezes scan snapshot for each candidate (skipped when persist=False).
     """
     config = cfg or load_stockfut_config()
-    budget_pct = float(config.get("risk_budget_pct", 0.75))
+    budget_pct = get_stockfut_risk_budget_fraction(config) * 100.0
     target_r_ratio = float(config.get("target_r_ratio", 1.4))
     min_sl_atr = float(config.get("sl_atr_min", 0.55))
     max_sl_atr = float(config.get("sl_atr_max", 2.0))
-    opp_buf = float(config.get("opposing_zone_atr_buffer", 0.35))
+    legacy_zone_buffer = config.get("opposing_zone_atr_buffer")
     max_risk_mult = float(config.get("max_risk_multiplier", 1.25))
     excluded = {s.upper() for s in (exclude_symbols or set())}
 
@@ -702,7 +723,7 @@ def build_watchlist(
             target_r_ratio=target_r_ratio,
             min_sl_atr=min_sl_atr,
             max_sl_atr=max_sl_atr,
-            opposing_zone_atr_buffer=opp_buf,
+            opposing_zone_atr_buffer=float(legacy_zone_buffer) if legacy_zone_buffer is not None else None,
         )
         if not plan:
             if drop_reasons is not None:
@@ -715,17 +736,15 @@ def build_watchlist(
                 )
             continue
 
-        # 6. Sizing: Use fixed min_lots from stockfut.json for all trades
-        # (bypassing dynamic risk-based sizing to enforce uniform position sizing).
-        lots = int(config.get("min_lots", 2))
-        
-        # Verify the fixed lot size doesn't breach risk limits
+        # 6. Size to stop risk within the configured lot bounds.
+        min_lots = int(config.get("min_lots", 2))
+        max_lots = int(config.get("max_lots", min_lots))
         risk_safe_lots, skip_reason = calculate_future_lots(
             sl_distance=plan["sl_distance"],
             lot_size=contract.lot_size,
             capital=capital,
             budget_pct=budget_pct,
-            min_lots=lots,
+            min_lots=min_lots,
             max_risk_mult=max_risk_mult,
         )
         if skip_reason:
@@ -739,21 +758,7 @@ def build_watchlist(
                 )
             continue
         
-        if lots > risk_safe_lots:
-            if drop_reasons is not None:
-                drop_reasons[sym_u] = "FIXED_LOTS_EXCEED_RISK_CAP"
-            if persist:
-                log_stockfut_decision(
-                    kind="SKIP",
-                    symbol=sym,
-                    payload={
-                        "reason": "FIXED_LOTS_EXCEED_RISK_CAP",
-                        "fixed_lots": lots,
-                        "risk_safe_lots": risk_safe_lots,
-                        "sl_dist": plan["sl_distance"],
-                    },
-                )
-            continue
+        lots = min(max_lots, risk_safe_lots)
 
         snap_id: Optional[str] = None
         if persist:

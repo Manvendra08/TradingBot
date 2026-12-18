@@ -2,12 +2,77 @@
 
 from src.stockfut.portfolio_risk import (
     check_entry,
+    check_mode_loss_limits,
+    compute_portfolio_metrics,
     daily_loss_exceeded,
     weekly_loss_exceeded,
     consecutive_losses_exceeded,
     set_halt,
     is_halted,
 )
+
+
+def test_drawdown_latches_by_mode_before_daily_limit(tmp_path, monkeypatch):
+    from src.models.schema import init_db
+
+    monkeypatch.setattr("src.models.schema.DB_PATH", str(tmp_path / "risk.db"))
+    monkeypatch.setattr("src.stockfut.portfolio_risk.HALT_STATE_FILE", tmp_path / "halt.json")
+    init_db()
+
+    blocked, reason = check_mode_loss_limits("LIVE", equity=100_000, unrealized_pnl=-8_000)
+    assert not blocked
+    assert reason.startswith("DRAWDOWN_KILL_SWITCH_BREACHED")
+    assert is_halted("LIVE")[0]
+    assert is_halted()[0]
+    assert not is_halted("PAPER")[0]
+    candidate = {"symbol": "INFY", "side": "LONG", "lots": 2, "lot_size": 10, "entry_price": 1000}
+    assert not check_entry(candidate, [], equity=100_000, mode="LIVE")[0]
+    assert check_entry(candidate, [], equity=100_000, mode="PAPER") == (True, "OK")
+    assert check_mode_loss_limits("PAPER", equity=100_000) == (True, "OK")
+    assert not check_mode_loss_limits("LIVE", equity=100_000, unrealized_pnl=1_000)[0]
+    set_halt(True, reason="MANUAL_OPERATOR_PAUSE")
+    assert is_halted("PAPER") == (True, "MANUAL_OPERATOR_PAUSE")
+    set_halt(False)
+    assert not is_halted()[0]
+    assert check_mode_loss_limits("LIVE", equity=100_000, unrealized_pnl=1_000) == (True, "OK")
+
+
+def test_invalid_halt_state_blocks_entries(tmp_path, monkeypatch):
+    halt_file = tmp_path / "halt.json"
+    halt_file.write_text('{"halted": "false"}', encoding="utf-8")
+    monkeypatch.setattr("src.stockfut.portfolio_risk.HALT_STATE_FILE", halt_file)
+    assert is_halted("LIVE") == (True, "HALT_STATE_UNAVAILABLE")
+    assert check_mode_loss_limits("LIVE", equity=100_000) == (False, "SYSTEM_HALTED: HALT_STATE_UNAVAILABLE")
+
+
+def test_net_notional_is_measured_against_equity():
+    small = {"symbol": "INFY", "side": "LONG", "lots": 1, "lot_size": 100, "entry_price": 500}
+    larger = {**small, "entry_price": 650}
+    cfg = {"max_net_directional_pct": 0.60}
+    assert check_entry(small, [], equity=100_000, cfg=cfg, respect_halts=False) == (True, "OK")
+    assert check_entry(larger, [], equity=100_000, cfg=cfg, respect_halts=False)[1] == (
+        "NET_EXPOSURE_BREACH (65.0% of equity > 60.0%)"
+    )
+    metrics = compute_portfolio_metrics([small], equity=100_000, cfg=cfg)
+    assert metrics["net_directional_pct"] == 50.0
+    assert metrics["max_gross_notional_multiple"] == 1.2
+    assert metrics["configured_max_gross_notional_multiple"] == 2.0
+
+
+def test_drawdown_write_failure_still_blocks_entries(tmp_path, monkeypatch):
+    from src.models.schema import init_db
+
+    monkeypatch.setattr("src.models.schema.DB_PATH", str(tmp_path / "risk.db"))
+    monkeypatch.setattr("src.stockfut.portfolio_risk.HALT_STATE_FILE", tmp_path / "halt.json")
+    init_db()
+
+    def fail_write(*args, **kwargs):
+        raise OSError("simulated disk write failure")
+
+    monkeypatch.setattr("src.stockfut.portfolio_risk.os.replace", fail_write)
+    allowed, reason = check_mode_loss_limits("LIVE", equity=100_000, unrealized_pnl=-8_000)
+    assert not allowed
+    assert reason.startswith("DRAWDOWN_HALT_PERSIST_FAILED")
 
 
 def test_partial_pnl_keeps_its_original_session_attribution(tmp_path, monkeypatch):

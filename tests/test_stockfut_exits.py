@@ -56,7 +56,7 @@ def test_t1_books_floor_half_and_moves_stop_to_entry_minus_quarter_atr():
     assert dec.new_sl == 1292.0
 
 
-def test_expiry_exit_on_expiry_day():
+def test_expiry_exit_before_delivery_window():
     expiry = "2026-11-26"  # Expiry date
     trade = {
         "symbol": "SBIN",
@@ -73,14 +73,21 @@ def test_expiry_exit_on_expiry_day():
     }
     market = {"price": 810.0, "open": 810.0, "high": 815.0, "low": 808.0}
 
-    # 1. 3 sessions before expiry (2026-11-23) -> Should NOT exit on EXPIRY rule
-    now_dt_before = datetime(2026, 11, 23, 9, 30, tzinfo=IST)
-    dec_before = evaluate_future_exit(trade, market, now=now_dt_before)
+    cfg = {"expiry_squareoff_sessions": 3}
+    now_dt_before = datetime(2026, 11, 20, 9, 30, tzinfo=IST)
+    dec_before = evaluate_future_exit(trade, market, now=now_dt_before, cfg=cfg, session_counter=lambda *_: 4)
     assert dec_before is None
 
-    # 2. On expiry day (2026-11-26) -> Must exit to avoid physical delivery
+    # Inside the delivery buffer, expiry takes priority over booking T1.
+    near_expiry = datetime(2026, 11, 23, 9, 30, tzinfo=IST)
+    dec_near = evaluate_future_exit(
+        trade, {**market, "price": 845, "high": 845}, now=near_expiry, cfg=cfg, session_counter=lambda *_: 3,
+    )
+    assert dec_near is not None and (dec_near.rule, dec_near.action) == ("EXPIRY", "EXIT_ALL")
+
+    # On expiry day, the exit also works without a trading-session lookup.
     now_dt_expiry = datetime(2026, 11, 26, 15, 10, tzinfo=IST)
-    dec_expiry = evaluate_future_exit(trade, market, now=now_dt_expiry)
+    dec_expiry = evaluate_future_exit(trade, market, now=now_dt_expiry, cfg=cfg)
     assert dec_expiry is not None
     assert dec_expiry.rule == "EXPIRY"
     assert dec_expiry.action == "EXIT_ALL"

@@ -85,10 +85,18 @@ def _insert_open_live_trade(**overrides) -> int:
 def _runtime_config(shadow=False):
     return {
         "live_shadow_mode": shadow,
+        "live_broker_disabled": False,
+        "trading_paused": False,
         "live_enabled_broker_symbols": ["NIFTY", "BANKNIFTY"],
         "live_max_concurrent_positions": 5,
         "live_symbol_lots": {"NIFTY": 1},
     }
+
+
+@pytest.fixture(autouse=True)
+def mock_broker_gate_environment(monkeypatch):
+    monkeypatch.setattr("config.runtime_config.load_runtime_config", _runtime_config)
+    monkeypatch.setattr("src.engine.broker_gate._is_market_open", lambda *args, **kwargs: True)
 
 
 def test_kill_switch_still_allows_existing_fut_target_exit():
@@ -380,6 +388,21 @@ def test_live_entry_blocks_fallback_symbol_before_broker_order():
     assert row["status"] == "REJECTED"
     assert row["broker_status"] == "REJECTED"
     assert "fallback tradingsymbol" in row["reason"]
+
+
+def test_stockfut_entry_submits_the_preflighted_limit_without_refetching_quotes():
+    from src.engine.live_trading import place_kite_order
+
+    kite = MagicMock()
+    place_kite_order(
+        kite, symbol="INFY", exchange="NFO", tradingsymbol="INFY26DECFUT",
+        transaction_type="BUY", quantity=400, shadow_mode=False, lot_size=400,
+        stockfut_entry_limit=1510.20, stockfut_order_tag="SF_TEST",
+    )
+    kite.quote.assert_not_called()
+    kite.ltp.assert_not_called()
+    assert kite.place_order.call_args.kwargs["price"] == 1510.20
+    assert kite.place_order.call_args.kwargs["product"] == kite.PRODUCT_NRML
 
 
 def test_place_kite_order_pricing_rules():

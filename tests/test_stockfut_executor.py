@@ -21,6 +21,8 @@ def isolated_execution_db(tmp_path, monkeypatch):
 
 
 def _broker_position(kite, quantity=1100):
+    kite.order_margins.return_value = [{"total": 100000, "charges": {"total": 100}}]
+    kite.margins.return_value = {"net": 900000, "utilised": {"debits": 100000}}
     kite.positions.return_value = {"net": [{
         "exchange": "NFO", "product": "NRML", "tradingsymbol": _sample_row().tradingsymbol,
         "quantity": quantity,
@@ -57,6 +59,79 @@ def test_live_executor_blocks_when_broker_gate_denies():
         ex = LiveExecutor(kite_client=MagicMock())
         tid = ex.enter(row, quote={"price": 1125.0, "bid": 1124.8, "ask": 1125.2})
     assert tid is None
+
+
+def test_live_entry_requires_fresh_margin_and_projected_headroom(monkeypatch):
+    kite = MagicMock()
+    _broker_position(kite)
+    row = _sample_row()
+    executor = LiveExecutor(kite_client=SimpleNamespace(kite=kite))
+    monkeypatch.setattr("src.stockfut.executor.authorize_broker_execution", lambda *a, **kw:
+                        SimpleNamespace(is_authorized=True, is_shadow=False, reason="OK"))
+    submit = MagicMock(return_value=None)
+    monkeypatch.setattr(executor, "_submit", submit)
+    quote = {"ask": 1125.2}
+
+    kite.margins.side_effect = [
+        {"net": 900000, "utilised": {"debits": 100000}},
+        {"net": 250000, "utilised": {"debits": 750000}},
+        TimeoutError("Kite unavailable"),
+    ]
+    assert executor.enter(row, quote) is None
+    assert not executor.entry_preflight_rejection
+    assert executor.enter(row, quote) is None
+    assert executor.entry_preflight_rejection.startswith("PROJECTED_MARGIN_HEADROOM_BREACH")
+    assert executor.enter(row, quote) is None
+    assert executor.entry_preflight_rejection == "MARGIN_PREFLIGHT_UNAVAILABLE"
+    assert submit.call_count == 1
+    assert kite.margins.call_count == 3
+    order, = kite.order_margins.call_args.args[0]
+    assert (order["product"], order["transaction_type"], order["quantity"], order["price"]) == (
+        "NRML", "BUY", 1100, 1125.2,
+    )
+
+
+@pytest.mark.parametrize("fresh_quote", [True, False])
+def test_stop_retries_confirmed_zero_fill_only_with_fresh_depth(monkeypatch, fresh_quote):
+    from datetime import datetime, timedelta
+
+    from src.models.schema import insert_stockfut_trade
+    from src.stockfut.executor import IST
+
+    row = _sample_row()
+    kite = MagicMock()
+    _broker_position(kite)
+    stamp = datetime.now(IST) - timedelta(seconds=0 if fresh_quote else 120)
+    client = SimpleNamespace(kite=kite, get_futures_quotes=lambda _: {
+        row.tradingsymbol: {"timestamp": stamp.isoformat(), "bid": 1099.0},
+    })
+    executor = LiveExecutor(kite_client=client)
+    monkeypatch.setattr("src.stockfut.executor.authorize_broker_execution", lambda *a, **kw:
+                        SimpleNamespace(is_authorized=True, is_shadow=False, reason="OK"))
+    submit = MagicMock(side_effect=[
+        {"qty": 0, "status": "CANCELLED"},
+        {"qty": 1100, "price": 1099.0, "intent_id": None},
+    ])
+    protect = MagicMock()
+    monkeypatch.setattr(executor, "_submit", submit)
+    monkeypatch.setattr(executor, "_protect_trade", protect)
+    trade_id = insert_stockfut_trade({
+        "symbol": row.symbol, "tradingsymbol": row.tradingsymbol, "expiry": row.expiry,
+        "side": "LONG", "lots": 2, "lot_size": 550, "remaining_qty": 1100,
+        "entry_price": 1125, "entry_time": datetime.now(IST).isoformat(),
+        "sl": row.sl, "initial_sl": row.sl, "t1": row.t1, "t2": row.t2,
+        "t1_lots": 1, "t2_lots": 1, "status": "OPEN", "mode": "LIVE",
+    })
+    closed = executor.apply_exit(trade_id, ExitDecision("HARD_STOP", "EXIT_ALL", 2), {"bid": 1100.0})
+    assert closed == fresh_quote
+    assert submit.call_count == (2 if fresh_quote else 1)
+    if fresh_quote:
+        assert submit.call_args.kwargs["price"] == 1099
+        assert get_stockfut_trade_by_id(trade_id)["status"] == "CLOSED"
+        protect.assert_not_called()
+    else:
+        protect.assert_called_once()
+        assert get_stockfut_trade_by_id(trade_id)["status"] == "OPEN"
 
 
 def test_entry_timeout_recovers_late_partial_fill_without_resubmission(monkeypatch):

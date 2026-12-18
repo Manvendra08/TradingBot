@@ -24,20 +24,36 @@ def test_loader_fails_closed_on_bad_json(tmp_path: Path):
     bad_file = tmp_path / "bad_stockfut.json"
     bad_file.write_text("{ corrupt json ...", encoding="utf-8")
     cfg = load_stockfut_config(bad_file)
-    assert cfg["stockfut_live_enabled"] is False
+    assert "stockfut_live_enabled" not in cfg
+    assert cfg["capital_reference"] == 0
     assert cfg["min_lots"] == DEFAULT_STOCKFUT_CONFIG["min_lots"]
     assert cfg["target_r_ratio"] == 1.4
 
 
 def test_loader_loads_valid_config():
     cfg = load_stockfut_config()
-    assert cfg["stockfut_live_enabled"] is False
+    assert "stockfut_live_enabled" not in cfg
     assert cfg["min_lots"] == 2
     assert cfg["target_r_ratio"] == 1.4
     assert "STRONG_BULL" in cfg["matrix_permissions"]
     sectors = load_stockfut_sectors()
     assert sectors.get("RELIANCE") == "OIL_GAS"
     assert sectors.get("HDFCBANK") == "BANKING"
+
+
+def test_stockfut_allocation_and_legacy_risk_budget(tmp_path: Path):
+    from config.stockfut_loader import get_stockfut_risk_budget_fraction, resolve_stockfut_equity
+
+    path = tmp_path / "stockfut.json"
+    path.write_text(json.dumps({"stockfut_live_enabled": True, "risk_budget_pct": 0.8, "min_lots": 3}))
+    cfg = load_stockfut_config(path)
+    assert "stockfut_live_enabled" not in cfg
+    assert get_stockfut_risk_budget_fraction(cfg) == 0.008
+    assert cfg["max_lots"] == 3
+    assert resolve_stockfut_equity(cfg, 4000000) == 4000000
+    assert resolve_stockfut_equity(cfg, 10000000) == 5000000
+    assert resolve_stockfut_equity(cfg, float("nan")) == 0
+    assert resolve_stockfut_equity(cfg, None) == 0
 
 
 def test_trade_roundtrip_persists_split_lots():

@@ -862,18 +862,18 @@ def calculate_future_sl_target(
     target_r_ratio: float = 1.4,
     min_sl_atr: float = 0.55,
     max_sl_atr: float = 2.0,
-    opposing_zone_atr_buffer: float = 0.35,
+    opposing_zone_atr_buffer: float | None = None,
 ) -> dict | None:
     """
     Calculate price-level stop loss, T1, and T2 for stock futures swing trades.
     Enforces Section 4.2 geometry gates:
     - SL distance inside [min_sl_atr, max_sl_atr] * ATR (default 0.55 - 2.0x ATR)
     - When opposing zones exist beyond entry:
-      - Nearest opposing zone >= opposing_zone_atr_buffer * SL distance
       - T1 distance >= target_r_ratio * SL distance
     - When no opposing zone exists beyond entry (breakout / blue-sky):
       - T1 defaults to target_r_ratio * R and T2 to 2.5 * R
-    Returns None if stop geometry or opposing-zone clearance fails.
+    An explicitly supplied legacy opposing_zone_atr_buffer still sets a
+    minimum opposing-zone distance as a multiple of the SL distance.
     """
     if entry <= 0 or atr <= 0 or not zones:
         return None
@@ -924,17 +924,13 @@ def calculate_future_sl_target(
         opp_edge_key = "low" if is_long else "high"
         opp_zones.sort(key=lambda z: float(_zone_val(z, opp_edge_key, 0.0)), reverse=not is_long)
         nearest_edge = float(_zone_val(opp_zones[0], opp_edge_key, 0.0))
-        dist_to_opp = dir_sign * (nearest_edge - entry)
-
-        # Gate 2: Opposing zone too close check
-        if dist_to_opp < opposing_zone_atr_buffer * sl_dist:
-            return None
-
         t1 = nearest_edge - dir_sign * 0.05 * atr
         t1_dist = dir_sign * (t1 - entry)
 
-        # Gate 3: T1 distance >= target_r_ratio * SL distance
-        if t1_dist < target_r_ratio * sl_dist:
+        min_t1_dist = target_r_ratio * sl_dist
+        if opposing_zone_atr_buffer is not None:
+            min_t1_dist = max(min_t1_dist, opposing_zone_atr_buffer * sl_dist - 0.05 * atr)
+        if t1_dist < min_t1_dist:
             return None
 
         min_t2_dist = max(2.5 * sl_dist, t1_dist + sl_dist)

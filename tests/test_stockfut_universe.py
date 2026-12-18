@@ -34,7 +34,7 @@ def test_banned_and_event_names_excluded():
     assert "INFY" in symbols
 
 
-def test_near_month_used_until_expiry_day():
+def test_near_month_used_only_until_entry_safety_window():
     mock_client = MagicMock()
     # Contract 1: near month expiry 2026-11-26
     # Contract 2: next month expiry 2026-12-31
@@ -45,9 +45,9 @@ def test_near_month_used_until_expiry_day():
 
     builder = UniverseBuilder(kite_client=mock_client)
 
-    # 1. Day before expiry (2026-11-25) -> should pick current month (NOV)
+    # Five sessions left -> use the near expiry.
     res_before = builder.build_universe(
-        asof=date(2026, 11, 25),
+        asof=date(2026, 11, 18),
         capital=10000000.0,
         ban_list=set(),
         mwpl_dict={},
@@ -56,16 +56,16 @@ def test_near_month_used_until_expiry_day():
     assert len(res_before) == 1
     assert res_before[0].tradingsymbol == "RELIANCE26NOVFUT"
 
-    # 2. Expiry day itself (2026-11-26) -> should pick next month (DEC)
-    res_expiry = builder.build_universe(
-        asof=date(2026, 11, 26),
-        capital=10000000.0,
-        ban_list=set(),
-        mwpl_dict={},
-        events_dict={},
-    )
-    assert len(res_expiry) == 1
-    assert res_expiry[0].tradingsymbol == "RELIANCE26DECFUT"
+    for asof in (date(2026, 11, 25), date(2026, 11, 26)):
+        res_expiry = builder.build_universe(
+            asof=asof,
+            capital=10000000.0,
+            ban_list=set(),
+            mwpl_dict={},
+            events_dict={},
+        )
+        assert len(res_expiry) == 1
+        assert res_expiry[0].tradingsymbol == "RELIANCE26DECFUT"
 
 
 def test_unsizable_two_lots_at_2atr_excluded():

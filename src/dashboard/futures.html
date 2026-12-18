@@ -469,9 +469,9 @@
                     <span class="kpi-sub" id="kpi-gross-mult">0.00x / 2.0x Max Gross</span>
                 </div>
                 <div class="kpi-card">
-                    <span class="kpi-title">Net Directional Tilt</span>
+                    <span class="kpi-title">Net Notional / Capital</span>
                     <span class="kpi-val" id="kpi-net-tilt">0.0% FLAT</span>
-                    <span class="kpi-sub" id="kpi-net-tilt-sub">Directional skew limit: 100%</span>
+                    <span class="kpi-sub" id="kpi-net-tilt-sub">Net notional limit: 60%</span>
                 </div>
                 <div class="kpi-card">
                     <span class="kpi-title">Realized P&L</span>
@@ -620,7 +620,7 @@
 
                         <div class="gauge-item">
                             <div class="gauge-header">
-                                <span>Net Directional Tilt</span>
+                                <span>Net Notional / Capital</span>
                                 <span id="gauge-net-val" style="font-family: var(--mono);">0.0% / 60%</span>
                             </div>
                             <div class="gauge-bar-bg">
@@ -731,7 +731,7 @@
                     tiltEl.className = "kpi-val " + (d.net_direction === "LONG" ? "text-green" : (d.net_direction === "SHORT" ? "text-red" : ""));
                     const tiltSubEl = document.getElementById("kpi-net-tilt-sub");
                     if (tiltSubEl && d.max_net_directional_pct != null) {
-                        tiltSubEl.textContent = "Directional skew limit: " + d.max_net_directional_pct + "%";
+                        tiltSubEl.textContent = "Net notional limit: " + d.max_net_directional_pct + "%";
                     }
 
                     const rPnl = Number(d.total_realized_pnl || 0);

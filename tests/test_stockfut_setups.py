@@ -19,8 +19,7 @@ def test_matrix_permission_cells():
     perm = matrix_permission("STRONG_BEAR", "RISK_ON")
     assert perm == ("SHORT", 90)
 
-    # BULL in RISK_OFF is not permitted
-    assert matrix_permission("BULL", "RISK_OFF") is None
+    assert matrix_permission("BULL", "RISK_OFF") == ("LONG", 90)
 
     # STRONG_BULL in RISK_ON requires score >= 65
     assert matrix_permission("STRONG_BULL", "RISK_ON") == ("LONG", 65)
@@ -459,14 +458,20 @@ def test_countertrend_permissions_are_symmetric_and_configurable() -> None:
     for bias, regime, side in (
         ("BEAR", "RISK_ON", "SHORT"), ("BULL", "RISK_OFF", "LONG"),
     ):
-        for label in (bias, "STRONG_" + bias):
+        for label, shadow_minimum in ((bias, 80), ("STRONG_" + bias, 75)):
             assert matrix_permission(label, regime, baseline) == (side, 90)
-            assert matrix_permission(label, regime, trial) == (side, 90)
+            assert matrix_permission(label, regime, trial) == (side, shadow_minimum)
             assert calculate_setup_score({}, label, regime, cfg=baseline) == (
                 calculate_setup_score({}, label, regime) + 7
             )
     trial["matrix_permissions"]["BEAR"]["RISK_ON"]["min_score"] = 93
     assert matrix_permission("BEAR", "RISK_ON", baseline) == ("SHORT", 90)
+
+
+def test_setup_score_uses_configured_weights() -> None:
+    feature = {"adx14": 30, "ema20_slope": 0.2, "rs_rank_index": 50, "rs_rank_sector": 50}
+    cfg = {"scoring_weights": {"trend": 40, "relative_strength": 35, "oi_flow": 25, "regime_fit": 0}}
+    assert calculate_setup_score(feature, "BULL", "RISK_ON", cfg=cfg) == 75
 
 
 def test_rejection_counts_and_read_only_scan(monkeypatch) -> None:
@@ -492,7 +497,7 @@ def test_rejection_counts_and_read_only_scan(monkeypatch) -> None:
     )
     counts = setups.scan_counts(features, drops, rows)
     assert counts["GEOMETRY_FAILED"]["LONG"] == 1
-    assert counts["MATRIX_DENIED"]["SHORT"] == 1
+    assert counts["SCORE_BELOW_MIN"]["SHORT"] == 1
     assert counts["MISSING_FEATURES"]["UNCLASSIFIED"] == 1
     assert sum(sum(group.values()) for group in counts.values()) == 3
 
@@ -526,8 +531,9 @@ def test_shadow_short_at_threshold_still_requires_valid_geometry() -> None:
     assert [(row.side, row.score) for row in scan(baseline)] == [("SHORT", 92)]
     assert [(row.side, row.score) for row in scan(trial)] == [("SHORT", 92)]
     feat["adx14"] = 20
-    assert scan(trial) == []
+    assert scan(baseline) == []
     assert drops["TEST"] == "SCORE_BELOW_MIN(87<90)"
+    assert [(row.side, row.score) for row in scan(trial)] == [("SHORT", 87)]
     feat["adx14"] = 40
     zones[1] = Zone(980, 990, "SUPPORT", 3)
     assert scan(trial) == []

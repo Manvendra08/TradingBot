@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
+import json
 import logging
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from config.stockfut_loader import load_stockfut_config
 from src.fetchers.kite_fetcher import get_kite_data_client
-from src.stockfut.replay import ReplayEngine
+from src.stockfut.replay import HistoricalReplayData, ReplayEngine
+from src.stockfut.setups import countertrend_config
 from src.stockfut.universe import UniverseBuilder
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -71,26 +75,84 @@ def run_live_3h_ab(capital: float, days: int, max_symbols: int) -> None:
     )
 
 
-def main():
+def run_historical_comparison(
+    candles: Path, exclusions: Path | None, capital: float, start: str | None, end: str | None,
+) -> None:
+    """Compare policies on the same recorded historical tape using no broker calls."""
+    with candles.open(encoding="utf-8-sig") as stream:
+        records = dict(json.loads(line) for line in stream if line.strip())
+    excluded = json.loads(exclusions.read_text(encoding="utf-8-sig")) if exclusions else None
+    data = HistoricalReplayData.from_records(records, exclusions=excluded)
+    current = load_stockfut_config()
+    previous = deepcopy(current)
+    for label, regime in (("BULL", "RISK_OFF"), ("BEAR", "RISK_ON")):
+        previous["matrix_permissions"][label][regime] = None
+        direction = "SHORT" if label == "BEAR" else "LONG"
+        previous["matrix_permissions"]["STRONG_" + label][regime] = {"side": direction, "min_score": 80}
+    policies = {
+        "prior_thresholds": previous,
+        "active_90": current,
+        "shadow": countertrend_config(current),
+        **{f"active_90_drift_{drift:.2f}": {**current, "entry_max_drift_atr": drift} for drift in (0.30, 0.45, 0.60)
+           if drift != current.get("entry_max_drift_atr")},
+    }
+    if data.mwpl:
+        policies.update(
+            {f"active_90_mwpl_{threshold:.0f}": {**current, "mwpl_max_pct": threshold}
+             for threshold in (70.0, 80.0) if threshold != current.get("mwpl_max_pct")}
+        )
+
+    for policy, cfg in policies.items():
+        result = ReplayEngine(cfg=cfg, capital=capital).run_historical(data, start=start, end=end)
+        print(json.dumps({
+            "policy": policy,
+            **result.funnel,
+            "net_pnl": result.net_pnl,
+            "transaction_costs": result.total_costs,
+            "realized_drawdown_including_end_marks": result.max_drawdown,
+            "long_net_pnl": result.long_stats.get("net_pnl", 0.0),
+            "short_net_pnl": result.short_stats.get("net_pnl", 0.0),
+        }))
+
+    log.info(
+        "Replay inputs: %d symbols, %d recorded regimes, VIX=%s, MWPL=%s, "
+        "exclusions=%s, capital=%.0f. Entry uses a next-session open and a synthetic tick spread. "
+        "No order book, midday retry, broker margin, or live loss-limit simulation.",
+        len(data.cash), len(data.regimes), bool(data.vix), bool(data.mwpl), bool(exclusions), capital,
+    )
+    if data.auxiliary_oi:
+        log.info("Some later contracts supply OI only because their expiry and lot size were not archived")
+    if not data.mwpl:
+        log.info("MWPL sensitivity was skipped because the capture has no historical MWPL")
+
+
+def main() -> None:
     parser = argparse.ArgumentParser(description="Stock Futures Replay Harness")
-    parser.add_argument("--capital", type=float, default=10000000.0, help="Initial capital in INR")
-    parser.add_argument("--start", type=str, default="2023-01-01", help="Start date (YYYY-MM-DD)")
-    parser.add_argument("--end", type=str, default="2026-11-20", help="End date (YYYY-MM-DD)")
-    parser.add_argument("--ab-3h", action="store_true", help="Run 60d Kite cash 60m A/B test (09:30 vs 12:20 3H)")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--history", type=Path, help="Replay a JSONL capture with index and per-symbol futures history")
+    mode.add_argument("--ab-3h", action="store_true", help="Run 60d Kite cash 60m A/B test (09:30 vs 12:20 3H)")
+    parser.add_argument("--exclusions", type=Path, help="Optional historical date-to-symbol exclusions JSON")
+    parser.add_argument("--capital", type=float, help="Initial capital in INR")
+    parser.add_argument("--start", type=str, help="Start date (YYYY-MM-DD)")
+    parser.add_argument("--end", type=str, help="End date (YYYY-MM-DD)")
     parser.add_argument("--days", type=int, default=60, help="Lookback days for --ab-3h")
     parser.add_argument("--max-symbols", type=int, default=40, help="Max symbols for --ab-3h (0=all)")
     args = parser.parse_args()
+    capital = args.capital if args.capital is not None else float(load_stockfut_config()["capital_reference"])
+    if capital <= 0:
+        parser.error("--capital must be positive")
 
     if args.ab_3h:
-        run_live_3h_ab(capital=args.capital, days=args.days, max_symbols=args.max_symbols)
+        run_live_3h_ab(capital=capital, days=args.days, max_symbols=args.max_symbols)
         return
 
-    log.info("Initializing Stock Futures Replay Harness for capital ₹%.0f...", args.capital)
-    engine = ReplayEngine(capital=args.capital)
-    # Empty placeholder data run for CLI validation
-    report = engine.run_replay(symbol_daily_data={}, lot_sizes={})
-    log.info("Replay completed. Total Trades: %d, Net Win Rate: %.1f%%, Expectancy: %.2fR",
-             report.total_trades, report.net_positive_rate, report.expectancy_r)
+    try:
+        for value in (args.start, args.end):
+            if value:
+                datetime.strptime(value, "%Y-%m-%d")
+        run_historical_comparison(args.history, args.exclusions, capital, args.start, args.end)
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        parser.error(f"Invalid replay input: {exc}")
 
 
 if __name__ == "__main__":

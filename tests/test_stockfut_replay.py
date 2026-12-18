@@ -2,7 +2,13 @@
 
 from datetime import datetime, timedelta, timezone
 
-from src.stockfut.replay import ReplayEngine, ReplayTrade, aggregate_nse_3h_sessions
+from src.stockfut.replay import (
+    HistoricalReplayData,
+    ReplayEngine,
+    ReplayTrade,
+    aggregate_nse_3h_sessions,
+)
+from src.stockfut.setups import WatchRow
 
 
 def test_replay_initialization():
@@ -63,3 +69,83 @@ def test_replay_contract_expiry_helper_rolls_near_month_end():
     from src.stockfut.replay import _replay_contract_expiry
     assert _replay_contract_expiry("2026-11-10") == "2026-11-23"
     assert _replay_contract_expiry("2026-11-28") == "2026-12-29"
+
+
+def test_historical_replay_uses_next_session_contract_open_and_counts_remaining_lots(monkeypatch):
+    def bar(day, open_price=100.0, high=102.0, low=99.0, close=101.0):
+        return {"date": day, "open": open_price, "high": high, "low": low, "close": close}
+
+    days = ["2026-12-01", "2026-12-02", "2026-12-03"]
+    cash = [bar(day, 200, 202, 199, 201) for day in days]
+    futures = [bar(days[0], high=125), bar(days[1], high=112), bar(days[2], high=122)]
+    historical = HistoricalReplayData.from_records({
+        "index": cash,
+        "dates": {days[0]: "RISK_ON"},
+        "TEST": {"cash": cash, "lot": 500, "expiry": "2026-12-29", "fut": [futures]},
+    })
+    row = WatchRow(
+        scan_date=days[0], scan_time="19:30:00", symbol="TEST",
+        tradingsymbol="TEST:2026-12-29", expiry="2026-12-29", side="LONG",
+        bias="STRONG_BULL", score=100, planned_entry=100, sl=95, t1=110, t2=120,
+        lots=2, lot_size=500, r_multiple=2, atr=10,
+    )
+    monkeypatch.setattr(ReplayEngine, "_build_historical_scan", lambda *args: ("RISK_ON", [row]))
+    result = ReplayEngine().run_historical(historical)
+    assert result.funnel["filled"] == 1
+    assert [trade.entry_date for trade in result.trades] == [days[1], days[1]]
+    assert [trade.exit_date for trade in result.trades] == [days[1], days[2]]
+    assert [trade.lots for trade in result.trades] == [1, 1]
+    assert [trade.exit_price for trade in result.trades] == [110, 120]
+    assert result.net_pnl < result.gross_pnl
+
+
+def test_historical_scan_rolls_contract_and_uses_only_asof_features(monkeypatch):
+    from src.stockfut import replay
+
+    scan_day = "2026-12-01"
+    days = [(datetime.fromisoformat(scan_day) + timedelta(days=i)).date().isoformat()
+            for i in range(-26, 2)]
+    cash = [dict(date=day, open=100, high=101, low=99, close=100, volume=100) for day in days]
+    near = [{**row, "close": 120, "oi": 100_000} for row in cash]
+    later = [{**row, "close": 130, "oi": 200_000} for row in cash]
+    later[-1]["close"] = 10_000
+    data = HistoricalReplayData.from_records({
+        "index": cash,
+        "vix": [{"date": days[-3], "close": 20}, {"date": scan_day, "close": 10},
+                {"date": days[-1], "close": 100}],
+        "TEST": {
+            "cash": cash,
+            "contracts": [
+                {"tradingsymbol": "NEAR", "expiry": "2026-12-02", "lot_size": 10, "daily": near},
+                {"tradingsymbol": "NEXT", "expiry": "2026-12-29", "lot_size": 20, "daily": later},
+            ],
+        },
+    })
+    feature_inputs, regime_inputs, scan_inputs = {}, {}, {}
+
+    def compute_features(symbol, history, **kwargs):
+        feature_inputs.update(history=history, **kwargs)
+        return {"close": 100, "ema50": 99, "atr14": 2}
+
+    def market_regime(**kwargs):
+        regime_inputs.update(kwargs)
+        return "RISK_ON"
+
+    def build_watchlist(**kwargs):
+        scan_inputs.update(kwargs)
+        return []
+
+    monkeypatch.setattr(replay, "compute_features", compute_features)
+    monkeypatch.setattr(replay, "market_regime", market_regime)
+    monkeypatch.setattr(replay, "build_watchlist", build_watchlist)
+    engine = ReplayEngine(cfg={"min_sessions_to_expiry_near": 5, "min_oi_value_cr": 0})
+    assert engine._build_historical_scan(data, scan_day, set()) == ("RISK_ON", [])
+    assert feature_inputs["history"][-1]["date"] == scan_day
+    assert feature_inputs["combined_oi_daily"][-1] == 300_000
+    assert scan_inputs["universe"][0].tradingsymbol == "NEXT"
+    assert scan_inputs["universe"][0].lot_size == 20
+    assert scan_inputs["live_basis_map"] == {"TEST": 30}
+    assert scan_inputs["persist"] is False
+    assert regime_inputs["universe_breadth_pct_above_ema50"] == 100
+    assert regime_inputs["vix_value"] == 10
+    assert regime_inputs["vix_change_pct"] == -50

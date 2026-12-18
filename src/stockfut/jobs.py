@@ -27,7 +27,12 @@ from config.runtime_config import (
     is_stockfut_paper_enabled,
     load_runtime_config,
 )
-from config.stockfut_loader import load_stockfut_config, load_stockfut_sectors
+from config.stockfut_loader import (
+    get_stockfut_risk_budget_fraction,
+    load_stockfut_config,
+    load_stockfut_sectors,
+    resolve_stockfut_equity,
+)
 from src.fetchers.kite_fetcher import get_kite_data_client
 from src.fetchers.nse_eod_fetcher import fetch_ban_list, fetch_events, fetch_mwpl
 from src.alerts.futures_digest import (
@@ -44,9 +49,11 @@ from src.models.schema import (
     log_stockfut_decision,
     update_stockfut_watchlist_status,
 )
-from src.stockfut.executor import LiveExecutor, PaperExecutor
+from src.stockfut.executor import LiveExecutor, PaperExecutor, is_current_futures_quote as _is_current_futures_quote
 from src.stockfut.exits import evaluate_future_exit, resolve_trade_atr
-from src.stockfut.features import compute_atr, compute_features, market_regime, merge_combined_oi
+from src.stockfut.features import (
+    build_sector_peer_returns, compute_atr, compute_features, market_regime, merge_combined_oi,
+)
 from src.stockfut.levels import build_zones, prior_thesis_level
 from src.stockfut.portfolio_risk import check_entry
 from src.stockfut.reconcile import (
@@ -157,7 +164,6 @@ def _load_execution_contexts(client: Any, live_on: bool, rt_cfg: Dict[str, Any])
     live_risk_positions: List[Dict[str, Any]] = list(live_open)
 
     broker_sync_ok = True
-    free_margin_pct: Optional[float] = None
     if live_on and not is_shadow:
         kite = getattr(client, "kite", None) if client else None
         if not kite or not hasattr(kite, "positions"):
@@ -195,16 +201,6 @@ def _load_execution_contexts(client: Any, live_on: bool, rt_cfg: Dict[str, Any])
             except Exception as e:
                 broker_sync_ok = False
                 log.warning("[STOCKFUT] Broker position sync failed (%s); blocking live entries (fail-closed)", e)
-
-        if kite and hasattr(kite, "margins"):
-            try:
-                m = kite.margins("equity") or {}
-                net_avail = float(m.get("net") or 0.0)
-                debits = float((m.get("utilised") or {}).get("debits") or 0.0)
-                total_limit = net_avail + max(0.0, debits)
-                free_margin_pct = max(0.0, min(1.0, net_avail / total_limit)) if total_limit > 0 else 0.0
-            except Exception as e:
-                log.warning("[STOCKFUT] Kite margin fetch failed: %s", e)
 
     all_open_tsyms = sorted({
         str(t.get("tradingsymbol") or "")
@@ -245,23 +241,9 @@ def _load_execution_contexts(client: Any, live_on: bool, rt_cfg: Dict[str, Any])
         "open_live_symbols": open_live_symbols,
         "live_risk_positions": live_risk_positions,
         "broker_sync_ok": broker_sync_ok,
-        "free_margin_pct": free_margin_pct,
         "live_unrealized_pnl": live_unrealized_pnl,
         "paper_unrealized_pnl": paper_unrealized_pnl,
     }
-
-
-def _is_current_futures_quote(quote: Dict[str, Any]) -> bool:
-    stamp = quote.get("timestamp")
-    if not stamp:
-        return False
-    try:
-        asof = datetime.fromisoformat(str(stamp))
-    except (TypeError, ValueError):
-        return False
-    if asof.tzinfo is None:
-        asof = asof.replace(tzinfo=IST)
-    return -5 <= (datetime.now(IST) - asof).total_seconds() <= 60
 
 
 def _execute_candidate_entry(
@@ -281,16 +263,18 @@ def _execute_candidate_entry(
     from src.stockfut.portfolio_risk import check_mode_loss_limits
 
     sym_upper = row.symbol.upper()
+    if equity <= 0:
+        return None, None, "CAPITAL_UNAVAILABLE", "CAPITAL_UNAVAILABLE"
     is_long = row.side.upper() in ("LONG", "BUY")
     exec_px = float(quote.get("ask") or quote["price"]) if is_long else float(quote.get("bid") or quote["price"])
     exec_sl_dist = (exec_px - row.sl) if is_long else (row.sl - exec_px)
     exec_risk = exec_sl_dist * row.lots * row.lot_size + estimated_trade_cost(row, exec_px, row.sl)
     hard_risk_cap = (
         equity
-        * (float(cfg.get("risk_budget_pct", 0.75)) / 100.0)
+        * get_stockfut_risk_budget_fraction(cfg)
         * float(cfg.get("max_risk_multiplier", 1.25))
     )
-    if exec_sl_dist <= 0 or (hard_risk_cap > 0 and exec_risk > hard_risk_cap):
+    if exec_sl_dist <= 0 or hard_risk_cap <= 0 or exec_risk > hard_risk_cap:
         msg = f"EXECUTABLE_RISK_EXCEEDED (₹{exec_risk:,.0f} > ₹{hard_risk_cap:,.0f})"
         return None, None, msg, msg
 
@@ -327,12 +311,13 @@ def _execute_candidate_entry(
                     ctx["live_risk_positions"],
                     equity=equity,
                     cfg=cfg,
-                    free_margin_pct=ctx["free_margin_pct"],
                     sector_map=sector_map,
-                    require_margin_data=(live_mode == "LIVE"),
+                    mode=live_mode,
                 )
                 if ok_l:
-                    live_tid = live_exec.enter(row, quote=quote, order_tag=f"SF_LIVE_{window_tag}_{row.symbol}")
+                    live_tid = live_exec.enter(
+                        row, quote=quote, order_tag=f"SF_LIVE_{window_tag}_{row.symbol}", expected_mode=live_mode,
+                    )
                     if live_tid:
                         ctx["open_live_symbols"].add(sym_upper)
                         ctx["live_risk_positions"].append({
@@ -342,10 +327,13 @@ def _execute_candidate_entry(
                             "lots": row.lots,
                             "lot_size": row.lot_size,
                             "remaining_qty": row.lots * row.lot_size,
-                            "entry_price": float(quote["price"]),
+                            "entry_price": exec_px,
                         })
                     else:
                         live_reason = "LIVE_ORDER_OR_GATE_BLOCKED"
+                        preflight_reason = getattr(live_exec, "entry_preflight_rejection", None)
+                        if isinstance(preflight_reason, str) and preflight_reason:
+                            live_reason = preflight_reason
                         if live_mode == "LIVE" and any(
                             o["symbol"] == sym_upper for o in get_pending_stockfut_orders()
                         ):
@@ -374,7 +362,9 @@ def _execute_candidate_entry(
             if not ok_p_loss:
                 paper_reason = rsn_p_loss
             else:
-                ok_p, rsn_p = check_entry(c_cand, ctx["paper_open"], equity=equity, cfg=cfg, sector_map=sector_map)
+                ok_p, rsn_p = check_entry(
+                    c_cand, ctx["paper_open"], equity=equity, cfg=cfg, sector_map=sector_map, mode="PAPER",
+                )
                 if ok_p:
                     paper_tid = paper_exec.enter(row, quote=quote, order_tag=f"SF_PAPER_{window_tag}_{row.symbol}")
                     if paper_tid:
@@ -574,7 +564,7 @@ def _run_morning_execution_locked() -> None:
 
     ctx = _load_execution_contexts(client=client, live_on=live_on, rt_cfg=rt_cfg)
     sector_map = load_stockfut_sectors()
-    equity = float(cfg.get("capital_reference", 10000000.0))
+    equity = resolve_stockfut_equity(cfg, rt_cfg.get("total_capital"))
 
     # EOD scans run on Day T (or last trading session); morning execution runs at Day T+1 09:30 IST.
     today_date = datetime.now(IST).date()
@@ -822,7 +812,7 @@ def _run_midday_retry_locked() -> None:
     paper_exec = PaperExecutor(cfg=cfg)
     live_exec = LiveExecutor(cfg=cfg, kite_client=client)
     sector_map = load_stockfut_sectors()
-    equity = float(cfg.get("capital_reference", 10000000.0))
+    equity = resolve_stockfut_equity(cfg, rt_cfg.get("total_capital"))
 
     live_quotes = client.get_futures_quotes([r["tradingsymbol"] for r in retry_rows])
     ban_list, events_dict, current_regime, mwpl_dict = _load_live_hygiene(client, cfg)
@@ -938,7 +928,9 @@ def _run_eod_scan_pipeline(
     now_dt = datetime.now(IST)
     asof = now_dt.date()
     asof_str = asof.strftime("%Y-%m-%d")
-    equity = float(cfg.get("capital_reference", 10000000.0))
+    equity = resolve_stockfut_equity(cfg, load_runtime_config().get("total_capital"))
+    if equity <= 0:
+        raise ValueError("Stock futures capital allocation is unavailable")
 
     futures_quotes_map: Dict[str, Dict[str, Any]] = {}
     fut_by_sym: Dict[str, List[Dict[str, Any]]] = {}
@@ -1046,7 +1038,10 @@ def _run_eod_scan_pipeline(
         except Exception as e:
             log.debug("[%s] Scan candle fetch error: %s", sym, e)
 
-    # Pass 2: Compute full features with cross-universe relative strength & futures OI
+    # Pass 2: Use aligned peer histories and futures OI for relative strength and scoring.
+    sector_returns = build_sector_peer_returns(
+        {sym: data["daily"] for sym, data in raw_stock_data.items()}, load_stockfut_sectors(),
+    )
     for sym, d in raw_stock_data.items():
         daily = d["daily"]
         oi_series = d["oi_series"]
@@ -1057,6 +1052,7 @@ def _run_eod_scan_pipeline(
             index_daily=nifty_daily,
             universe_20d_returns=universe_20d_returns,
             combined_oi_daily=oi_series,
+            sector_peer_return_20d=sector_returns.get(sym),
         )
         if not feat:
             continue
@@ -1215,8 +1211,7 @@ def job_stockfut_eod_scan() -> None:
 
 def _evaluate_intraday_paper_exits(now_dt: Optional[datetime] = None) -> None:
     """
-    Evaluate quote-only intraday exits (HARD_STOP, T1_HIT, T2_HIT, EXPIRY)
-    for open PAPER positions during NSE market hours (09:15-15:30 IST).
+    Evaluate opening gaps and quote-only exits for managed stock futures positions.
     Daily-bar exits (THESIS_BREAK, TRAIL, REGIME_TURN, TIME_STOP) stay at 09:30 IST.
     """
     now_ist = now_dt or datetime.now(IST)
@@ -1253,6 +1248,8 @@ def _evaluate_intraday_paper_exits(now_dt: Optional[datetime] = None) -> None:
         q = quotes.get(tsym)
         if not q or float(q.get("price") or 0.0) <= 0.0:
             continue
+        if trade.get("mode") == "LIVE" and not _is_current_futures_quote(q):
+            continue
 
         ltp = float(q["price"])
         est_atr = _resolve_trade_atr(trade)
@@ -1262,8 +1259,13 @@ def _evaluate_intraday_paper_exits(now_dt: Optional[datetime] = None) -> None:
             "ask": float(q.get("ask") or ltp),
             "atr": est_atr,
         }
+        entry_day = str(trade.get("entry_time") or "")[:10]
+        if t_now < dt_time(9, 29) and entry_day and entry_day < now_ist.date().isoformat():
+            opening_price = float((q.get("ohlc") or {}).get("open") or 0)
+            if opening_price > 0:
+                intraday_market["open"] = opening_price
         dec = evaluate_future_exit(
-            trade=trade, market=intraday_market, now=now_ist, cfg=cfg, evaluate_gap=False
+            trade=trade, market=intraday_market, now=now_ist, cfg=cfg, evaluate_gap="open" in intraday_market
         )
         if not dec or dec.rule not in allowed_rules:
             continue
@@ -1291,7 +1293,7 @@ def _evaluate_intraday_paper_exits(now_dt: Optional[datetime] = None) -> None:
 
 
 def job_stockfut_reconcile() -> None:
-    """15-minute periodic broker reconciliation + intraday exit monitor."""
+    """Broker reconciliation and intraday exit monitor."""
     if not is_trading_day():
         return
     now_ist = datetime.now(IST)
@@ -1367,7 +1369,18 @@ def register_stockfut_jobs(scheduler: Any) -> None:
         replace_existing=True,
     )
 
-    # 5. Every 15 minutes reconciliation between 09:15 and 15:30 (Mon-Fri)
+    # Check the first continuous quotes after the pre-open auction.
+    scheduler.add_job(
+        job_stockfut_reconcile,
+        "cron",
+        hour=9,
+        minute=16,
+        day_of_week="mon-fri",
+        id="stockfut_reconcile_open_0916",
+        replace_existing=True,
+    )
+
+    # Regular reconciliation throughout the session.
     scheduler.add_job(
         job_stockfut_reconcile,
         "cron",

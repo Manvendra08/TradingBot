@@ -152,6 +152,10 @@ test_*.txt
 # graft's local graph cache — regenerable, not committed (run `graft build`).
 /graft/
 
+# Stock futures operator halt and per-mode drawdown latches
+/data/stockfut_halt.json
+/data/stockfut_halt_*.json
+
 # YouTube Generator Output
 Social Channels/YouTube/output/
 Social Channels/YouTube/pipeline.log

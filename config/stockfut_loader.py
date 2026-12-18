@@ -7,6 +7,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import math
 from pathlib import Path
 from typing import Any, Dict
 
@@ -14,6 +15,12 @@ logger = logging.getLogger("stockfut.config")
 
 CONFIG_PATH = Path(__file__).resolve().parent / "stockfut.json"
 SECTORS_PATH = Path(__file__).resolve().parent / "stockfut_sectors.json"
+DEFAULT_STOCKFUT_SCORING_WEIGHTS = {
+    "trend": 25,
+    "relative_strength": 25,
+    "oi_flow": 30,
+    "regime_fit": 20,
+}
 
 
 def load_stockfut_sectors(sectors_path: Path | str | None = None) -> Dict[str, str]:
@@ -32,25 +39,25 @@ def load_stockfut_sectors(sectors_path: Path | str | None = None) -> Dict[str, s
         return {}
 
 DEFAULT_STOCKFUT_CONFIG: Dict[str, Any] = {
-    "stockfut_live_enabled": False,
-    "capital_reference": 10000000.0,
-    "risk_budget_pct": 0.75,
+    "capital_reference": 5000000.0,
+    "risk_budget_fraction": 0.0075,
     "min_lots": 2,
+    "max_lots": 2,
     "max_risk_multiplier": 1.25,
     "max_open_positions": 6,
     "max_positions_per_sector": 2,
-    "max_net_directional_pct": 1.0,
+    "max_net_directional_pct": 0.60,
     "max_gross_notional_mult": 2.0,
     "gap_stress_loss_cap_pct": 0.06,
-    "margin_headroom_min_pct": 0.05,
+    "margin_headroom_min_pct": 0.20,
     "daily_loss_limit_pct": 0.02,
     "weekly_loss_limit_pct": 0.04,
     "consecutive_loss_limit": 3,
     "drawdown_kill_switch_pct": 0.08,
-    "min_sessions_to_expiry_near": 1,
-    "expiry_squareoff_sessions": 0,
+    "min_sessions_to_expiry_near": 5,
+    "expiry_squareoff_sessions": 3,
     "events_blackout_sessions": 7,
-    "mwpl_max_pct": 80.0,
+    "mwpl_max_pct": 70.0,
     "min_oi_value_cr": 50.0,
     "universe_max_spread_pct": 0.15,
     "max_spread_pct": 0.10,
@@ -59,18 +66,12 @@ DEFAULT_STOCKFUT_CONFIG: Dict[str, Any] = {
     "sl_atr_min": 0.55,
     "sl_atr_max": 2.0,
     "target_r_ratio": 1.4,
-    "opposing_zone_atr_buffer": 0.35,
     "entry_max_drift_atr": 0.6,
     "midday_min_r_multiple": 1.25,
     "midday_min_sl_atr": 0.4,
     "gtt_sl_limit_buffer_atr": 0.3,
     "runner_sl_entry_buffer_atr": 0.25,
-    "scoring_weights": {
-        "trend": 25,
-        "relative_strength": 25,
-        "oi_flow": 30,
-        "regime_fit": 20,
-    },
+    "scoring_weights": DEFAULT_STOCKFUT_SCORING_WEIGHTS,
     "matrix_permissions": {
         "STRONG_BULL": {
             "RISK_ON": {"side": "LONG", "min_score": 65},
@@ -107,14 +108,31 @@ def load_stockfut_config(config_path: Path | str | None = None) -> Dict[str, Any
     path = Path(config_path) if config_path else CONFIG_PATH
     if not path.is_file():
         logger.warning("Stockfut config file not found at %s; using safe defaults", path)
-        return copy.deepcopy(DEFAULT_STOCKFUT_CONFIG)
+        return {**copy.deepcopy(DEFAULT_STOCKFUT_CONFIG), "capital_reference": 0.0}
 
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
         if not isinstance(data, dict):
             logger.error("Stockfut config is not a JSON object; failing closed")
-            return copy.deepcopy(DEFAULT_STOCKFUT_CONFIG)
+            return {**copy.deepcopy(DEFAULT_STOCKFUT_CONFIG), "capital_reference": 0.0}
+
+        data.pop("stockfut_live_enabled", None)
+        fraction = get_stockfut_risk_budget_fraction(data)
+        if "risk_budget_pct" in data:
+            data["risk_budget_fraction"] = fraction
+            del data["risk_budget_pct"]
+        min_lots = data.get("min_lots", DEFAULT_STOCKFUT_CONFIG["min_lots"])
+        max_lots = data.setdefault("max_lots", min_lots)
+        if type(min_lots) is not int or type(max_lots) is not int or not 1 <= min_lots <= max_lots:
+            raise ValueError("stock futures lots must be positive integers with max_lots >= min_lots")
+        weights = data.get("scoring_weights", DEFAULT_STOCKFUT_SCORING_WEIGHTS)
+        if (
+            not isinstance(weights, dict) or weights.keys() != DEFAULT_STOCKFUT_SCORING_WEIGHTS.keys()
+            or any(type(weight) is not int or weight < 0 for weight in weights.values())
+            or sum(weights.values()) != 100
+        ):
+            raise ValueError("scoring_weights must define four nonnegative integer weights totaling 100")
 
         # Merge with defaults to ensure all keys exist
         merged = copy.deepcopy(DEFAULT_STOCKFUT_CONFIG)
@@ -122,4 +140,27 @@ def load_stockfut_config(config_path: Path | str | None = None) -> Dict[str, Any
         return merged
     except Exception as exc:
         logger.error("Failed to parse stockfut config at %s: %s; failing closed", path, exc)
-        return copy.deepcopy(DEFAULT_STOCKFUT_CONFIG)
+        return {**copy.deepcopy(DEFAULT_STOCKFUT_CONFIG), "capital_reference": 0.0}
+
+
+def get_stockfut_risk_budget_fraction(cfg: Dict[str, Any]) -> float:
+    """Return a fraction. Convert the legacy risk_budget_pct percentage points."""
+    if "risk_budget_fraction" in cfg:
+        fraction = float(cfg["risk_budget_fraction"])
+    else:
+        fraction = float(cfg.get("risk_budget_pct", 0.75)) / 100.0
+    if not 0 < fraction <= 1:
+        raise ValueError("stock futures risk budget fraction must be in (0, 1]")
+    return fraction
+
+
+def resolve_stockfut_equity(cfg: Dict[str, Any], runtime_capital: Any) -> float:
+    """Use portfolio capital as a hard ceiling on the explicit StockFut allocation."""
+    try:
+        capital = float(runtime_capital)
+        allocation = float(cfg.get("capital_reference", capital))
+    except (ValueError, TypeError, OverflowError):
+        return 0.0
+    if not math.isfinite(capital) or not math.isfinite(allocation) or min(capital, allocation) <= 0:
+        return 0.0
+    return min(capital, allocation)

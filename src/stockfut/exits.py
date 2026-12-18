@@ -10,7 +10,7 @@ Priority order:
 7. TRAIL: After T1, daily close below last swing low or support zone (Exit remainder)
 8. REGIME_TURN: Market regime flips against trade (Tighten SL)
 9. TIME_STOP: T1 not hit in 5 sessions, or 10 sessions total (Exit all)
-10. EXPIRY: Flat 5 sessions before expiry (delivery-margin window)
+EXPIRY runs before discretionary rules once inside the configured delivery window.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set
 
 from src.stockfut.universe import count_trading_sessions, parse_date
 
@@ -80,6 +80,7 @@ def evaluate_future_exit(
     daily_support_level: Optional[float] = None,
     cfg: Optional[Dict[str, Any]] = None,
     evaluate_gap: bool = True,
+    session_counter: Callable[[date, date], int] = count_trading_sessions,
 ) -> Optional[ExitDecision]:
     """
     Evaluate exit rules in strict priority order.
@@ -94,7 +95,7 @@ def evaluate_future_exit(
             cfg = load_stockfut_config()
         except Exception:
             cfg = {}
-    expiry_squareoff_sessions = int(cfg.get("expiry_squareoff_sessions", 0))
+    expiry_squareoff_sessions = int(cfg.get("expiry_squareoff_sessions", 3))
 
     symbol = str(trade.get("symbol", "")).upper()
     side = str(trade.get("side", "LONG")).upper()
@@ -159,6 +160,22 @@ def evaluate_future_exit(
                 reason=f"Price traded through SL ({ltp:.2f} >= {current_sl:.2f})",
             )
 
+    # Expiry takes priority over discretionary exits and runner adjustments.
+    expiry_str = str(trade.get("expiry", ""))
+    if expiry_str:
+        try:
+            expiry_date = parse_date(expiry_str)
+            sessions_left = 0 if today >= expiry_date else session_counter(today, expiry_date)
+            if sessions_left <= expiry_squareoff_sessions:
+                return ExitDecision(
+                    rule="EXPIRY",
+                    action="EXIT_ALL",
+                    lots=remaining_lots,
+                    reason=f"{sessions_left} sessions to expiry; exit before physical delivery",
+                )
+        except (TypeError, ValueError) as exc:
+            log.warning("Stock futures expiry check failed for %s: %s", symbol, exc)
+
     # 3. THESIS_BREAK (Evaluated on last completed daily bar at 09:30)
     if last_daily_bar:
         last_close = float(last_daily_bar.get("close", 0.0))
@@ -200,7 +217,7 @@ def evaluate_future_exit(
         if t1_touched:
             # Move runner stop to entry - 0.25 * atr (for long) or entry + 0.25 * atr (for short),
             # never loosening an already tighter SL.
-            noise_buffer = 0.25 * atr
+            noise_buffer = float(cfg.get("runner_sl_entry_buffer_atr", 0.25)) * atr
             raw_runner_sl = round(entry_price - noise_buffer if is_long else entry_price + noise_buffer, 2)
             if current_sl > 0:
                 runner_sl = max(current_sl, raw_runner_sl) if is_long else min(current_sl, raw_runner_sl)
@@ -265,7 +282,7 @@ def evaluate_future_exit(
     if entry_time_str:
         try:
             entry_date = parse_date(entry_time_str)
-            sessions_held = count_trading_sessions(entry_date, today)
+            sessions_held = session_counter(entry_date, today)
             if status == "OPEN" and sessions_held >= 5:
                 return ExitDecision(
                     rule="TIME_STOP",
@@ -279,28 +296,6 @@ def evaluate_future_exit(
                     action="EXIT_ALL",
                     lots=remaining_lots,
                     reason=f"Maximum trade duration of 10 sessions reached (held {sessions_held} sessions)",
-                )
-        except Exception:
-            pass
-
-    # 10. EXPIRY (Exit on expiry day before physical delivery close)
-    expiry_str = str(trade.get("expiry", ""))
-    if expiry_str:
-        try:
-            expiry_date = parse_date(expiry_str)
-            sessions_to_exp = count_trading_sessions(today, expiry_date)
-            if today >= expiry_date or sessions_to_exp <= expiry_squareoff_sessions:
-                time_now = now_dt.time()
-                is_expiry_day = (today >= expiry_date or sessions_to_exp == 0)
-                if is_expiry_day and time_now >= datetime.strptime("15:00", "%H:%M").time():
-                    reason = f"Expiry day mandatory square-off at {time_now.strftime('%H:%M')} IST (avoid physical delivery)"
-                else:
-                    reason = f"Expiry reached: {sessions_to_exp} sessions to expiry (threshold <= {expiry_squareoff_sessions}); exit to avoid physical delivery"
-                return ExitDecision(
-                    rule="EXPIRY",
-                    action="EXIT_ALL",
-                    lots=remaining_lots,
-                    reason=reason,
                 )
         except Exception:
             pass

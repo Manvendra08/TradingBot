@@ -1,9 +1,9 @@
 """Stock Futures Universe & Hygiene Engine.
 Implements Section 3.1 of design:
 - Excludes banned stocks, MWPL > 80%, events within 7 sessions.
-- Contract choice: near month if >= 12 sessions left, else next month.
-- Sizing check: 2 lots at 2.0x ATR must not exceed hard risk cap.
-- Liquidity checks: OI value >= 50 Cr, spread <= 0.05%.
+- Contract choice: nearest expiry with enough sessions left for entry.
+- Sizing check: minimum lots at 2.0x ATR must fit the risk cap.
+- Liquidity checks: minimum OI value and maximum spread.
 Fail-closed on fetch errors.
 """
 
@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from config.stockfut_loader import load_stockfut_config
+from config.stockfut_loader import get_stockfut_risk_budget_fraction, load_stockfut_config
 from src.fetchers.kite_fetcher import KiteDataClient, get_kite_data_client
 from src.fetchers.nse_eod_fetcher import fetch_ban_list, fetch_mwpl, fetch_events, FetchError
 
@@ -80,11 +80,15 @@ class UniverseBuilder:
         Build the list of eligible stock futures contracts for the trade date.
         Fails closed on fetch errors.
         """
-        cap = float(capital if capital is not None else self.cfg.get("capital_reference", 10000000.0))
-        budget_pct = float(self.cfg.get("risk_budget_pct", 0.75)) / 100.0
+        cap = float(capital if capital is not None else self.cfg.get("capital_reference", 5000000.0))
+        if cap <= 0:
+            log.warning("Invalid equity; skipping STOCKFUT universe")
+            return []
+        budget_fraction = get_stockfut_risk_budget_fraction(self.cfg)
         max_risk_mult = float(self.cfg.get("max_risk_multiplier", 1.25))
-        hard_risk_cap = cap * budget_pct * max_risk_mult
-        min_sessions_near = int(self.cfg.get("min_sessions_to_expiry_near", 12))
+        hard_risk_cap = cap * budget_fraction * max_risk_mult
+        min_sessions_near = int(self.cfg.get("min_sessions_to_expiry_near", 5))
+        min_lots = int(self.cfg.get("min_lots", 2))
         mwpl_max = float(self.cfg.get("mwpl_max_pct", 80.0))
         events_blackout = int(self.cfg.get("events_blackout_sessions", 7))
         min_oi_value_cr = float(self.cfg.get("min_oi_value_cr", 50.0))
@@ -116,9 +120,14 @@ class UniverseBuilder:
             grouped.setdefault(c["symbol"], []).append(c)
 
         universe: List[Contract] = []
+        whitelist = {symbol.upper() for symbol in self.cfg.get("whitelist", [])}
 
         for symbol, contracts in grouped.items():
             sym_upper = symbol.upper()
+            if whitelist and sym_upper not in whitelist:
+                if drop_reasons is not None:
+                    drop_reasons[sym_upper] = "OUTSIDE_WHITELIST"
+                continue
 
             # Gate A: Ban List
             if sym_upper in ban_list:
@@ -185,20 +194,20 @@ class UniverseBuilder:
                     drop_reasons[sym_upper] = "NO_ELIGIBLE_EXPIRY"
                 continue
 
-            # Gate D: Sizing Check (2 lots at 2.0x ATR must not exceed hard cap)
+            # Gate D: Minimum lots at 2.0x ATR must fit the risk cap.
             lot_size = chosen_contract["lot_size"]
             if atr_map and sym_upper in atr_map:
                 daily_atr = atr_map[sym_upper]
                 if daily_atr > 0:
                     max_stop_dist = 2.0 * daily_atr
-                    risk_2_lots = 2 * (max_stop_dist * lot_size)
-                    if risk_2_lots > hard_risk_cap:
+                    min_size_risk = min_lots * max_stop_dist * lot_size
+                    if min_size_risk > hard_risk_cap:
                         log.debug(
-                            "[%s] Excluded: UNSIZABLE_2_LOTS (Risk: ₹%.0f > Hard Cap: ₹%.0f)",
-                            sym_upper, risk_2_lots, hard_risk_cap,
+                            "[%s] Excluded: UNSIZABLE_MIN_LOTS (Risk: ₹%.0f > Hard Cap: ₹%.0f)",
+                            sym_upper, min_size_risk, hard_risk_cap,
                         )
                         if drop_reasons is not None:
-                            drop_reasons[sym_upper] = "UNSIZABLE_2_LOTS"
+                            drop_reasons[sym_upper] = "UNSIZABLE_MIN_LOTS"
                         continue
 
             # Gate E: Liquidity Checks (OI value >= 50 Cr, spread <= max_spread_pct during market hours)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import uuid
 from dataclasses import asdict
 from datetime import datetime, timezone, timedelta
@@ -31,10 +32,24 @@ from src.models.schema import (
     update_stockfut_watchlist_status,
 )
 from src.stockfut.exits import ExitDecision, resolve_trade_atr
+from src.stockfut.portfolio_risk import is_halted
 from src.stockfut.setups import WatchRow
 
 log = logging.getLogger("stockfut.executor")
 IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def is_current_futures_quote(quote: Dict[str, Any]) -> bool:
+    stamp = quote.get("timestamp")
+    if not stamp:
+        return False
+    try:
+        asof = datetime.fromisoformat(str(stamp))
+    except (TypeError, ValueError):
+        return False
+    if asof.tzinfo is None:
+        asof = asof.replace(tzinfo=IST)
+    return -5 <= (datetime.now(IST) - asof).total_seconds() <= 60
 
 
 class PaperExecutor:
@@ -272,6 +287,7 @@ class LiveExecutor:
         self.cfg = cfg or load_stockfut_config()
         self._kite_client = kite_client
         self._tick_cache: Dict[str, float] = {}
+        self.entry_preflight_rejection: Optional[str] = None
 
     def _get_kite(self):
         client = self._kite_client or get_kite_data_client()
@@ -289,7 +305,7 @@ class LiveExecutor:
                 for inst in client.get_instruments("NFO"):
                     if str(inst.get("tradingsymbol", "")).upper() == ts_upper:
                         t_val = float(inst.get("tick_size") or 0.05)
-                        if t_val > 0:
+                        if math.isfinite(t_val) and t_val > 0:
                             tick = t_val
                         break
         except Exception as e:
@@ -676,7 +692,7 @@ class LiveExecutor:
         timestamp = datetime.fromisoformat(str(fill_time)) if fill_time else None
         if timestamp and timestamp.tzinfo is None:
             timestamp = timestamp.replace(tzinfo=IST)
-        return {"order_id": oid, "qty": qty, "price": price, "intent_id": tag, "time": timestamp}
+        return {"order_id": oid, "qty": qty, "price": price, "intent_id": tag, "time": timestamp, "status": status}
 
     def recover_orders(self, kite: Any, asof: datetime) -> Set[str]:
         """Apply terminal fills before position reconciliation. Quarantine uncertain contracts."""
@@ -710,21 +726,75 @@ class LiveExecutor:
                 log.exception("[%s] STOCKFUT order %s recovery failed", tsym, order["intent_id"])
         return blocked | {str(o["tradingsymbol"]) for o in get_pending_stockfut_orders()}
 
+    def _projected_margin_rejection(self, kite: Any, row: WatchRow, price: float) -> Optional[str]:
+        """Check shared equity funds against this exact NRML order before submission."""
+        try:
+            order = {
+                "exchange": "NFO",
+                "tradingsymbol": row.tradingsymbol,
+                "transaction_type": "BUY" if row.side == "LONG" else "SELL",
+                "variety": "regular",
+                "product": "NRML",
+                "order_type": "LIMIT",
+                "quantity": row.lots * row.lot_size,
+                "price": price,
+                "trigger_price": 0,
+            }
+            estimate, = kite.order_margins([order])
+            required = float(estimate["total"])
+            charges = float((estimate.get("charges") or {}).get("total", 0))
+            funds = kite.margins("equity")
+            available = float(funds["net"])
+            debits = float(funds["utilised"]["debits"])
+            minimum = float(self.cfg.get("margin_headroom_min_pct", 0.20))
+            if not all(math.isfinite(value) for value in (required, charges, available, debits, minimum)):
+                return "MARGIN_PREFLIGHT_INVALID"
+            if required <= 0 or charges < 0 or not 0 <= minimum <= 1:
+                return "MARGIN_PREFLIGHT_INVALID"
+            remaining = available - required - charges
+            total = available + max(0.0, debits)
+            if remaining < 0 or total <= 0:
+                return "PROJECTED_MARGIN_INSUFFICIENT"
+            headroom = remaining / total
+            if headroom < minimum:
+                return f"PROJECTED_MARGIN_HEADROOM_BREACH ({headroom:.1%} < {minimum:.1%})"
+        except Exception as exc:
+            log.warning("[%s] Stock futures margin preflight failed: %s", row.symbol, type(exc).__name__)
+            return "MARGIN_PREFLIGHT_UNAVAILABLE"
+        return None
+
     def enter(
         self, row: WatchRow, quote: Dict[str, Any], asof: Optional[datetime] = None,
-        order_tag: Optional[str] = None,
+        order_tag: Optional[str] = None, *, expected_mode: Optional[str] = None,
     ) -> Optional[int]:
-        auth = authorize_broker_execution(
-            row.symbol, operation="ENTRY",
-            scan_context={"strategy": "STOCKFUT", "asset_class": "STOCKFUT", "expiry": row.expiry},
-        )
+        self.entry_preflight_rejection = None
+        context = {"strategy": "STOCKFUT", "asset_class": "STOCKFUT", "expiry": row.expiry}
+        auth = authorize_broker_execution(row.symbol, operation="ENTRY", scan_context=context)
         if not auth.is_authorized and not auth.is_shadow:
+            self.entry_preflight_rejection = auth.reason
             return None
         shadow_mode = bool(auth.is_shadow)
+        if expected_mode is not None and expected_mode != ("SHADOW" if shadow_mode else "LIVE"):
+            self.entry_preflight_rejection = "ENTRY_MODE_CHANGED"
+            return None
         kite = self._get_kite()
         price = float(quote.get("ask" if row.side == "LONG" else "bid") or quote.get("price") or 0)
-        if price <= 0 or (not kite and not shadow_mode):
+        if not math.isfinite(price) or price <= 0 or (not kite and not shadow_mode):
             return None
+        if not shadow_mode:
+            # Never round through the executable price used by the risk check.
+            tick = self._resolve_tick_size(row.tradingsymbol)
+            if not math.isclose(round(price / tick) * tick, price, rel_tol=0.0, abs_tol=1e-7):
+                self.entry_preflight_rejection = "ENTRY_LIMIT_NOT_TICK_ALIGNED"
+                return None
+            self.entry_preflight_rejection = self._projected_margin_rejection(kite, row, price)
+            if self.entry_preflight_rejection:
+                return None
+            halted, reason = is_halted("LIVE")
+            auth = authorize_broker_execution(row.symbol, operation="ENTRY", scan_context=context)
+            if halted or not auth.is_authorized or auth.is_shadow:
+                self.entry_preflight_rejection = reason if halted else (auth.reason or "ENTRY_MODE_CHANGED")
+                return None
         now = asof or datetime.now(IST)
         fill = self._submit(
             kite, symbol=row.symbol, tradingsymbol=row.tradingsymbol,
@@ -815,10 +885,40 @@ class LiveExecutor:
             lot_size=lot_size, price=price, shadow_mode=shadow_mode,
             recovery={"kind": "EXIT", "trade_id": trade_id, "decision": asdict(decision)},
         )
+        if (
+            not shadow_mode and decision.action == "EXIT_ALL"
+            and decision.rule in {"HARD_STOP", "GAP_THROUGH", "EXPIRY", "EMERGENCY_FLATTEN"}
+            and fill and not fill["qty"] and fill.get("status") == "CANCELLED"
+        ):
+            client = self._kite_client or get_kite_data_client()
+            try:
+                fresh = (client.get_futures_quotes([tsym]) or {}).get(tsym) or {}
+                fresh_price = float(fresh.get("bid" if side == "SELL" else "ask") or 0)
+            except Exception as exc:
+                log.warning("[%s] Could not refresh failed exit quote: %s", symbol, type(exc).__name__)
+                fresh, fresh_price = {}, 0.0
+            if (
+                is_current_futures_quote(fresh) and math.isfinite(fresh_price) and fresh_price > 0
+                and self._get_live_broker_position_qty(kite, tsym) == expected_qty
+                and not any(o["symbol"] == symbol for o in get_pending_stockfut_orders())
+                and authorize_broker_execution(
+                    symbol, operation="EXIT",
+                    scan_context={"strategy": "STOCKFUT", "asset_class": "STOCKFUT", "expiry": trade["expiry"]},
+                ).is_authorized
+            ):
+                price = fresh_price
+                fill = self._submit(
+                    kite, symbol=symbol, tradingsymbol=tsym, side=side, quantity=quantity,
+                    lot_size=lot_size, price=price, shadow_mode=False,
+                    recovery={"kind": "EXIT", "trade_id": trade_id, "decision": asdict(decision)},
+                )
         if not fill:
+            log.critical("[%s] Stock futures exit for #%d requires order reconciliation", symbol, trade_id)
             return False
         if not fill["qty"]:
-            self._protect_trade(kite, trade, price, shadow_mode)
+            if (shadow_mode or self._get_live_broker_position_qty(kite, tsym) == expected_qty):
+                self._protect_trade(kite, trade, price, shadow_mode)
+            log.warning("[%s] Stock futures exit for #%d completed with no fill", symbol, trade_id)
             return False
         return self._apply_exit_fill(kite, trade, decision, fill, fill.get("time") or asof or datetime.now(IST), shadow_mode)
 
