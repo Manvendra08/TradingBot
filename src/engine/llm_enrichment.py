@@ -286,7 +286,7 @@ class CostRecord:
 
 @dataclass(frozen=True, slots=True)
 class CostTracker:
-    budget_limit: float = 1.00
+    budget_limit: float = 2.00
     records: tuple[CostRecord, ...] = ()
 
     def add(self, record: CostRecord) -> "CostTracker":
@@ -298,11 +298,14 @@ class CostTracker:
 
     @property
     def total_cost(self) -> float:
-        return sum(r.cost_usd for r in self.records)
+        from datetime import datetime, timezone, timedelta
+        ist = timezone(timedelta(hours=5, minutes=30))
+        today = datetime.now(ist).date()
+        return sum(r.cost_usd for r in self.records if datetime.fromtimestamp(r.timestamp, ist).date() == today)
 
     @property
     def over_budget(self) -> bool:
-        return self.total_cost > self.budget_limit
+        return self.total_cost >= self.budget_limit
 
 
 class BudgetExceededError(Exception):
@@ -340,7 +343,7 @@ _cost_tracker_lock = threading.Lock()
 
 
 def _get_llm_daily_budget() -> float:
-    """Read LLM daily budget from runtime_config.json or env, fallback to 10.00."""
+    """Read LLM daily budget from runtime_config.json or env, capped at 2.00 USD."""
     try:
         import json
         from pathlib import Path
@@ -351,16 +354,55 @@ def _get_llm_daily_budget() -> float:
                 config = json.load(f)
             budget = config.get("llm_daily_budget_usd")
             if budget is not None:
-                return float(budget)
+                value = float(budget)
+                return min(2.0, value) if 0 <= value < float("inf") else 0.0
     except Exception:
         pass
 
     import os
     env_budget = os.environ.get("LLM_DAILY_BUDGET_USD")
     if env_budget:
-        return float(env_budget)
+        try:
+            value = float(env_budget)
+            return min(2.0, value) if 0 <= value < float("inf") else 0.0
+        except ValueError:
+            return 0.0
 
-    return 10.00
+    return 2.00
+
+
+def reserve_daily_llm_budget(prompt: str, max_output_tokens: int, *, ledger_path=None) -> bool:
+    """Reserve a conservative estimated maximum before each provider attempt."""
+    import sqlite3
+    from contextlib import closing
+    from datetime import timezone, timedelta
+    from pathlib import Path
+
+    budget = _get_llm_daily_budget()
+    day = datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat()
+    # UTF-8 bytes bound ordinary text token counts. Reserve at the highest
+    # configured model rates, including output, for every attempted provider.
+    reservation = (len(prompt.encode("utf-8")) * 15 + max_output_tokens * 75) / 1_000_000
+    path = ledger_path or Path(__file__).resolve().parents[2] / "data" / "llm_daily_budget.sqlite3"
+    try:
+        with closing(sqlite3.connect(path, timeout=10)) as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS daily_budget (day TEXT PRIMARY KEY, reserved REAL NOT NULL)")
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT reserved FROM daily_budget WHERE day=?", (day,)).fetchone()
+            spent = row[0] if row else 0.0
+            if spent + reservation > budget:
+                conn.rollback()
+                return False
+            conn.execute(
+                "INSERT INTO daily_budget(day,reserved) VALUES (?,?) "
+                "ON CONFLICT(day) DO UPDATE SET reserved=excluded.reserved",
+                (day, spent + reservation),
+            )
+            conn.commit()
+            return True
+    except (OSError, sqlite3.Error) as exc:
+        log.error("[llm] Daily budget reservation failed: %s", exc)
+        return False
 
 
 _GLOBAL_COST_TRACKER = CostTracker(budget_limit=_get_llm_daily_budget())
@@ -3206,6 +3248,10 @@ def call_llm_api(
                 log.warning("[llm] Deadline reached, skipping remaining models")
                 return None
 
+            if not reserve_daily_llm_budget(prompt, provider.get("max_tokens_override", max_tokens)):
+                log.warning("[llm] Daily budget exhausted or unavailable")
+                return None
+
             if provider.get("use_antigravity_direct"):
                 try:
                     log.info(
@@ -3657,6 +3703,10 @@ def call_llm_api(
                     if retry_timeout <= 0:
                         log.debug("[llm] Retry skipped — insufficient time remaining")
                         break
+
+                    if not reserve_daily_llm_budget(prompt, provider.get("max_tokens_override", max_tokens)):
+                        log.warning("[llm] Daily budget exhausted before retry")
+                        return None
 
                     if _OPENCODE_HOST in provider["url"] and _httpx is not None:
                         retry_resp = _opencode_post(

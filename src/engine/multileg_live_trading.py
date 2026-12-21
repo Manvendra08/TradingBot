@@ -1629,20 +1629,8 @@ def _attempt_new_live_entry(
     else:
         conf_floor = 70
 
-    # For non-directional strategies (IRON_CONDOR, SHORT_STRANGLE, SHORT_STRADDLE),
-    # LLM's assessment of IV, chain quality, and expected move safety is authoritative.
-    # For directional spreads (BULL_PUT_SPREAD, BEAR_CALL_SPREAD), require min(llm, engine).
-    is_nondirectional = st_upper in ("IRON_CONDOR", "SHORT_STRANGLE", "SHORT_STRADDLE")
-    if is_nondirectional:
-        effective_confidence = llm_conf
-    elif engine_conf >= 60 and llm_conf >= conf_floor:
-        # If engine conviction is directional (>=60%) and LLM identifies high execution quality (>=conf_floor),
-        # weight towards execution quality to avoid false rejections on 60-69% engine signals
-        effective_confidence = int(round(0.35 * engine_conf + 0.65 * llm_conf))
-    elif engine_conf > 0 and llm_conf > 0:
-        effective_confidence = min(llm_conf, engine_conf)
-    else:
-        effective_confidence = llm_conf
+    # AI confidence can lower the deterministic engine confidence.
+    effective_confidence = min(max(0, engine_conf), max(0, llm_conf))
 
     combined_text = f"{entry_rationale} {thesis}".lower()
     no_trade_phrases = (
@@ -1751,6 +1739,10 @@ def _attempt_new_live_entry(
         check_book_conflicts = None
 
     strategy_type = verdict.strategy_type
+    from config.runtime_config import load_runtime_config
+    from src.engine.strategy_registry import focused_entry_allowed
+    if not focused_entry_allowed("MULTILEG", symbol, load_runtime_config(), strategy_type):
+        return {"action": "BLOCKED_STRATEGY_FOCUS", "reason": "Structure outside focused credit strategies"}
     # Convert Pydantic legs to mutable dicts and apply dashboard live lot sizing.
     legs = [
         leg.model_dump() if hasattr(leg, "model_dump") else (leg.dict() if hasattr(leg, "dict") else dict(leg))

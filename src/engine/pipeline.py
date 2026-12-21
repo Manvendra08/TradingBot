@@ -1625,6 +1625,18 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
                     if live_or_shadow_enabled and not strat_live_on:
                         # Live disabled for this strategy: only monitor exits on already-open live books
                         log.info("%s: %s live entries disabled (execution_mode=%s)", symbol, sid, get_strategy_execution_mode(sid, symbol))
+                        if sid in ("CORE", "NG_MOMENTUM", "NG_PARITY", "NG_EVENT", "TIMEFRAME"):
+                            from src.models.schema import get_open_live_trade
+                            if get_open_live_trade(symbol):
+                                exit_intel = dict(intel) if isinstance(intel, dict) else {}
+                                exit_intel["is_exit_poll"] = True
+                                exit_intel["trade_decision"] = {"status": "BLOCKED", "reason": "STRATEGY_EXIT_ONLY"}
+                                if sid == "TIMEFRAME":
+                                    from src.engine.live_trading import run_live_timeframe_strategy
+                                    run_live_timeframe_strategy(symbol, scan_context, scan_digest_id, exit_intel, ai_verdict=None)
+                                else:
+                                    from src.engine.live_trading import run_live_trading
+                                    run_live_trading(symbol, scan_context, scan_digest_id, exit_intel, ai_verdict=None)
                         if sid == "MULTILEG":
                             try:
                                 from src.engine.multileg_live_trading import run_multileg_live_strategy
@@ -1699,6 +1711,15 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
                                     log.info("%s: paper holding active book(s) while live has 0 books — allowing live runner to evaluate exits/entries independently", symbol)
                         if sid in ("CORE", "NG_MOMENTUM", "NG_PARITY", "NG_EVENT"):
                             live_intel = intel
+                            if sid == "NG_EVENT":
+                                from src.models.schema import get_open_live_trade
+                                if get_open_live_trade(symbol):
+                                    from src.engine.live_trading import run_live_trading
+                                    exit_intel = dict(intel) if isinstance(intel, dict) else {}
+                                    exit_intel["is_exit_poll"] = True
+                                    exit_intel["trade_decision"] = {"status": "BLOCKED", "reason": "NG_EVENT_EXIT_ONLY"}
+                                    run_live_trading(symbol, scan_context, scan_digest_id, exit_intel, ai_verdict=None)
+                                continue
                             if sid == "NG_PARITY":
                                 from src.engine.ng_parity_strategy import evaluate_ng_parity_signal
                                 parity_sig = res if (isinstance(res, dict) and res.get("action")) else evaluate_ng_parity_signal(symbol, scan_context)

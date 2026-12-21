@@ -27,15 +27,13 @@ def test_get_current_totp_invalid_config():
     with patch("src.services.zerodha_auth.get_broker_config", return_value=None):
         assert get_current_totp() == ""
 
-def test_get_current_totp_with_secret():
-    # JBSWY3DPEHPK3PXP is a valid base32 key for pyotp
+def test_get_current_totp_is_disabled_with_secret():
     dummy_secret = "JBSWY3DPEHPK3PXP"
     enc_secret = encrypt_secret(dummy_secret)
     
     with patch("src.services.zerodha_auth.get_broker_config", return_value={"totp_secret": enc_secret}):
         code = get_current_totp()
-        assert len(code) == 6
-        assert code.isdigit()
+        assert code == ""
 
 def test_runtime_config_io():
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:

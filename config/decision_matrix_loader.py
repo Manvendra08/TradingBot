@@ -83,7 +83,7 @@ DEFAULTS: dict[str, Any] = {
         },
         "blocked_structures": [],
     },
-    "delta_profile": "aggressive",
+    "delta_profile": "defensive",
     "delta_bands": {
         "aggressive": {
             "indices": {

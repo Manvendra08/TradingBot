@@ -69,6 +69,7 @@
     },
     "zero_dte": {
       "enabled": true,
+      "block_all_entries": true,
       "no_entry_after_ist": "13:00"
     },
     "monthly_dte_window": {
@@ -84,7 +85,7 @@
     },
     "blocked_structures": []
   },
-  "delta_profile": "aggressive",
+  "delta_profile": "defensive",
   "delta_bands": {
     "_doc": "Target delta bands and danger ceiling (hard reject) per structure/leg/asset class",
     "aggressive": {
@@ -342,7 +343,7 @@
   ],
   "churn_guards": {
     "_doc": "Protection against excessive trade churn",
-    "cooldown_minutes": 30,
+    "cooldown_minutes": 60,
     "max_entries_per_day": 3,
     "max_open_books_per_symbol": 2
   },

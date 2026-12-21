@@ -432,8 +432,8 @@ class TestDualModeDecisionEngineAndConfidenceDecoupling:
             # Directional spread must clamp to min(85, 45) = 45
             assert res.confidence == 45
 
-    def test_multileg_paper_trading_decouples_nondirectional_effective_confidence(self):
-        """Verify _attempt_new_entry accepts non-directional trades when LLM conf >= floor, ignoring low engine conf."""
+    def test_multileg_paper_trading_blocks_ai_promotion_of_weak_engine(self):
+        """AI confidence cannot promote a weak engine signal."""
         from types import SimpleNamespace
         from unittest.mock import patch
         from src.engine.multileg_paper_trading import _attempt_new_entry
@@ -484,9 +484,8 @@ class TestDualModeDecisionEngineAndConfidenceDecoupling:
                 open_books=[],
             )
             assert res is not None
-            # Trade must NOT be rejected by LLM_CONFIDENCE_GATE
-            assert res.get("decision_stage") != "LLM_CONFIDENCE_GATE"
-            assert res.get("confidence") == 78
+            assert res.get("decision_stage") == "LLM_CONFIDENCE_GATE"
+            assert res.get("confidence") == 10
 
 
 def _make_ng_ic_verdict():
@@ -526,7 +525,7 @@ def _make_ng_ctx(market_regime: str):
             {"strike": 325.0, "option_type": "PE", "ltp": 10.0, "oi": 3000, "volume": 2000, "bid": 9.9, "ask": 10.1, "delta": -0.20},
             {"strike": 315.0, "option_type": "PE", "ltp": 4.0, "oi": 2500, "volume": 1800, "bid": 3.9, "ask": 4.1, "delta": -0.09},
         ],
-        "engine_confidence": 55,
+        "engine_confidence": 90,
     }
 
 
@@ -537,9 +536,10 @@ def test_ng_fallback_switches_iron_condor_to_bull_put_spread_on_hedge_drag():
 
     verdict = _make_ng_ic_verdict()
     ctx = _make_ng_ctx("TRENDING_UP")
-    intel = {"verdict_label": "Low Conviction", "confidence": 55}
+    intel = {"verdict_label": "Low Conviction", "confidence": 90}
 
-    with patch("src.models.schema.get_open_books_for_symbol", return_value=[]), \
+    with patch("src.engine.strategy_registry.focused_entry_allowed", return_value=True), \
+         patch("src.models.schema.get_open_books_for_symbol", return_value=[]), \
          patch("src.services.typesafe_client.verify_thesis_claims", return_value={"is_contradicted": False}), \
          patch("src.engine.capital_allocator.calculate_trade_lots", return_value=1), \
          patch("src.engine.multileg_strategy.score_entry_quality", return_value=(75, ["Fallback"])), \
@@ -568,9 +568,10 @@ def test_ng_fallback_respects_authoritative_bearish_engine_direction():
 
     verdict = _make_ng_ic_verdict()
     ctx = _make_ng_ctx("TRENDING_UP")
-    intel = {"verdict_label": "Short Buildup", "confidence": 55}
+    intel = {"verdict_label": "Short Buildup", "confidence": 90}
 
-    with patch("src.models.schema.get_open_books_for_symbol", return_value=[]), \
+    with patch("src.engine.strategy_registry.focused_entry_allowed", return_value=True), \
+         patch("src.models.schema.get_open_books_for_symbol", return_value=[]), \
          patch("src.services.typesafe_client.verify_thesis_claims", return_value={"is_contradicted": False}), \
          patch("src.engine.capital_allocator.calculate_trade_lots", return_value=1):
         res = _attempt_new_entry(
@@ -606,11 +607,12 @@ def test_ng_fallback_switches_on_regime_conflict_even_without_hedge_drag():
             {"strike": 325.0, "option_type": "PE", "ltp": 10.0, "oi": 3000, "volume": 2000, "bid": 9.9, "ask": 10.1, "delta": -0.20},
             {"strike": 315.0, "option_type": "PE", "ltp": 3.0, "oi": 2500, "volume": 1800, "bid": 2.95, "ask": 3.05, "delta": -0.09},
         ],
-        "engine_confidence": 55,
+        "engine_confidence": 90,
     }
-    intel = {"verdict_label": "Low Conviction", "confidence": 55}
+    intel = {"verdict_label": "Low Conviction", "confidence": 90}
 
-    with patch("src.models.schema.get_open_books_for_symbol", return_value=[]), \
+    with patch("src.engine.strategy_registry.focused_entry_allowed", return_value=True), \
+         patch("src.models.schema.get_open_books_for_symbol", return_value=[]), \
          patch("src.services.typesafe_client.verify_thesis_claims", return_value={"is_contradicted": False}), \
          patch("src.engine.capital_allocator.calculate_trade_lots", return_value=1), \
          patch("src.engine.multileg_strategy.score_entry_quality", return_value=(75, ["Fallback"])), \

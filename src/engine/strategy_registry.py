@@ -24,6 +24,23 @@ DEFAULT_STRATEGIES = {
     "STOCKFUT": { "enabled": True, "execution_mode": "both", "ai_mode": "advisory", "symbols": {} },
 }
 
+_CREDIT_STRUCTURES = frozenset({"BULL_PUT_SPREAD", "BEAR_CALL_SPREAD", "IRON_CONDOR", "JADE_LIZARD"})
+
+
+def focused_entry_allowed(sid: str, symbol: str, config: dict, structure: str | None = None) -> bool:
+    """Restrict new entries to the configured core and bounded event strategy."""
+    if not config.get("focused_strategy_entries", True):
+        return True
+    sid = sid.upper()
+    symbol = symbol.upper()
+    if sid == "STOCKFUT":
+        return True
+    if sid == "NG_EVENT":
+        return symbol == "NATURALGAS"
+    if sid == "MULTILEG" and symbol in ("NIFTY", "SENSEX"):
+        return structure is None or structure.upper() in _CREDIT_STRUCTURES
+    return False
+
 def _normalize_exec_mode(raw: object) -> str:
     mode = str(raw or "both").lower().strip()
     if mode in ("broker", "shadow", "live", "broker_shadow"):
@@ -67,6 +84,8 @@ def get_strategy_execution_mode(sid: str, symbol: str | None = None) -> str:
 def is_strategy_enabled_for_paper(sid: str, symbol: str | None = None) -> bool:
     """Check if strategy is configured to run in Paper mode (globally or for a specific symbol)."""
     config = load_runtime_config()
+    if symbol and not focused_entry_allowed(sid, symbol, config):
+        return False
     strategies = config.get("strategies", DEFAULT_STRATEGIES)
     strat_conf = strategies.get(sid, {})
     if not strat_conf.get("enabled", True):
@@ -82,6 +101,8 @@ def is_strategy_enabled_for_paper(sid: str, symbol: str | None = None) -> bool:
 def is_strategy_enabled_for_live(sid: str, symbol: str | None = None) -> bool:
     """Check if strategy is configured to run in Broker/Shadow mode (globally or for a specific symbol)."""
     config = load_runtime_config()
+    if symbol and not focused_entry_allowed(sid, symbol, config):
+        return False
     strategies = config.get("strategies", DEFAULT_STRATEGIES)
     strat_conf = strategies.get(sid, {})
     if not strat_conf.get("enabled", True):

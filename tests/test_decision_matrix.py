@@ -91,6 +91,17 @@ def test_zero_dte_cutoff_after_1300_ist():
     assert "0-DTE entry closed" in reason2
 
 
+def test_scan_based_profile_blocks_zero_dte_even_before_cutoff():
+    cfg = {**DEFAULTS, "overrides": {**DEFAULTS.get("overrides", {}),
+           "zero_dte": {"enabled": True, "block_all_entries": True}}}
+    rec, allowed, reason = select_structure(
+        direction="NEUTRAL", vol="HIGH", dte=0,
+        now_ist=datetime(2026, 10, 27, 10, 0, tzinfo=_IST), cfg=cfg,
+    )
+    assert rec is None and allowed == []
+    assert "0-DTE entries disabled" in reason
+
+
 def test_event_window_filters_to_defined_risk():
     """Event window must eliminate naked strangles and force defined-risk structures only."""
     rec, allowed, _ = select_structure(

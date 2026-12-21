@@ -378,6 +378,8 @@ def calculate_trade_lots(
         else:
             log.info("%s: Pyramiding level %d — scaling lot size to %d (25%%)", base, pyramid_level, lots)
  
+    if setup_type == "NG_EVENT":
+        lots = min(lots, 1)
     return lots
 
 def calculate_multileg_lots(

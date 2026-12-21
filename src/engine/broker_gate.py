@@ -133,6 +133,15 @@ def authorize_broker_execution(
                 config_snapshot=config,
             )
 
+    if operation == "ENTRY" and scan_context and (
+        scan_context.get("strategy") == "NG_EVENT" or scan_context.get("setup_type") == "NG_EVENT"
+    ):
+        return ExecutionAuthorization(
+            is_authorized=False, is_shadow=False, symbol=symbol, operation=operation,
+            reason="NG_EVENT live entry requires a dedicated verified EIA execution plan",
+            config_snapshot=config,
+        )
+
     # ── 4. Strict fail-closed shadow invariant ─────────────────────────────
     # In shadow mode (live_shadow_mode=True), NO real broker orders (ENTRY, EXIT, or GTT)
     # are permitted. All operations run in paper/shadow simulation.

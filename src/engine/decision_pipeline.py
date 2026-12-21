@@ -268,11 +268,6 @@ def step_ai_alignment(ctx: PipelineContext) -> StepResult:
     """Shared LLM enrichment alignment step for Core and Timeframe."""
     ai_verdict = ctx.ai_verdict
 
-    # C17 FIX: Strategy-aware AI mode lookup
-    from src.engine.strategy_registry import get_ai_mode
-    from config.runtime_config import load_runtime_config
-    rconf = load_runtime_config()
-    ai_decision_mode = get_ai_mode(ctx.engine) or rconf.get("live_ai_decision_mode", "advisory")
 
     if ai_verdict:
         if not isinstance(ai_verdict, dict):
@@ -282,14 +277,6 @@ def step_ai_alignment(ctx: PipelineContext) -> StepResult:
                 ai_verdict = getattr(ai_verdict, "__dict__", {})
 
     if not ai_verdict:
-        if ai_decision_mode == "full":
-            return StepResult(
-                name="ai",
-                passed=False,
-                score=-1,
-                reason="Missing AI verdict in full decision mode — entry blocked",
-                data={"blocked": True, "demote": False}
-            )
         return StepResult(
             name="ai",
             passed=True,
@@ -326,7 +313,7 @@ def step_ai_alignment(ctx: PipelineContext) -> StepResult:
             )
 
     # A3 FIX: Derive AI Veto in full mode across schema variants
-    if ctx.engine == "CORE_OI" and ai_decision_mode == "full":
+    if ctx.engine in ("CORE_OI", "TIMEFRAME"):
         veto_flag = _extract_ai_veto_flag(ai_verdict)
         veto_reason = _extract_ai_veto_reason(ai_verdict)
         ai_action = str(ai_verdict.get("recommended_action") or ai_verdict.get("action") or "").upper()
@@ -525,14 +512,7 @@ def step_regime(ctx: PipelineContext) -> StepResult:
         side = plan.get("side", "SELL")
         regime_sc = regime_score_for_trade(regime, option_type, side=side, direction=ctx.direction)
 
-        from config.runtime_config import load_runtime_config
-        rconf = load_runtime_config()
-        ai_decision_mode = rconf.get("live_ai_decision_mode", "advisory")
-
-        if ai_decision_mode == "full":
-            passed = True
-            reason = f"Market regime: {regime} (score={regime_sc}) — LLM primary decision ownership active"
-        elif PAPER_RESEARCH_MODE and confidence >= MIN_CONFIDENCE_CORE:
+        if PAPER_RESEARCH_MODE and confidence >= MIN_CONFIDENCE_CORE:
             passed = True
             reason = f"Market regime: {regime} (score={regime_sc}) - Bypassed in research mode"
         else:
@@ -574,10 +554,6 @@ def step_trend_alignment_core(ctx: PipelineContext) -> StepResult:
     ai_step = next((s for s in ctx.steps if s.name == "ai"), None)
     ai_agrees = ai_step.data.get("ai_agrees", False) if ai_step else False
     ai_conf = ai_step.score if ai_step else 0
-
-    from config.runtime_config import load_runtime_config
-    rconf = load_runtime_config()
-    ai_decision_mode = rconf.get("live_ai_decision_mode", "advisory")
 
     regime_ok = (regime_sc >= MIN_REGIME_SCORE_CORE) or (PAPER_RESEARCH_MODE and confidence >= MIN_CONFIDENCE_CORE)
 
@@ -699,75 +675,6 @@ def step_trend_alignment_core(ctx: PipelineContext) -> StepResult:
                 f"Marginal setup — conf={confidence} eq={entry_quality} "
                 f"ta={trend_alignment} momentum={momentum_score}"
             )
-
-        # Priority 5: Full AI Primary Decision Ownership (live_ai_decision_mode == "full")
-        # Blocker #6 Fix: Require an affirmative, non-null, un-vetoed AI verdict. Fail-closed on missing/null verdict.
-        if not passed and ai_decision_mode == "full":
-            # FIX: ctx.ai_verdict is a pydantic LLMTradeVerdict object (passed straight
-            # from get_llm_verdict via make_trade_decision), NOT a dict. The previous
-            # isinstance(..., dict) gate silently rejected every valid verdict, logging
-            # "no affirmative AI verdict available (fail-closed)" even when enrichment
-            # had succeeded — the root cause of the NATURALGAS 2026-09-21 22:00 sentinel
-            # "missing AI verdict" diagnosis. Normalize pydantic/dataclass objects to
-            # dicts before the affirmative-verdict check.
-            ai_verdict_promo = ctx.ai_verdict
-            if ai_verdict_promo is not None and not isinstance(ai_verdict_promo, dict):
-                if hasattr(ai_verdict_promo, "model_dump"):
-                    try:
-                        ai_verdict_promo = ai_verdict_promo.model_dump()
-                    except Exception:
-                        ai_verdict_promo = None
-                else:
-                    try:
-                        ai_verdict_promo = asdict(ai_verdict_promo)
-                    except TypeError:
-                        ai_verdict_promo = getattr(ai_verdict_promo, "__dict__", None) or None
-            if ai_verdict_promo and isinstance(ai_verdict_promo, dict):
-                ai_action = str(ai_verdict_promo.get("action") or "").upper().strip()
-                ai_conf = int(ai_verdict_promo.get("confidence") or 0)
-                veto_flag = _extract_ai_veto_flag(ai_verdict_promo)
-                min_boost_conf = int(rconf.get("live_ai_min_confidence_boost", 80))
-                if not veto_flag and ai_action not in ("", "NO_TRADE", "HOLD") and ai_conf >= min_boost_conf:
-                    passed = True
-                    setup_type = "AI_PRIMARY_DECISION"
-                    reason = (
-                        f"AI decision mode 'full' active — LLM affirmative approval: {ai_action} "
-                        f"(ai_conf={ai_conf}%, engine_conf={confidence}%, eq={entry_quality}, ta={trend_alignment})"
-                    )
-                else:
-                    if not ctx.scan_context.get("suppress_logs"):
-                        log.info(
-                            "%s: AI 'full' mode rejected promotion (action=%s, conf=%d%% < %d%%, veto=%s)",
-                            ctx.symbol, ai_action, ai_conf, min_boost_conf, veto_flag
-                        )
-            else:
-                if not ctx.scan_context.get("suppress_logs"):
-                    log.info("%s: AI 'full' mode did not promote — no affirmative AI verdict available (fail-closed)", ctx.symbol)
-
-        # Priority 6: Empirical promotion (ADR-007 v2 fallback)
-        if not passed and ai_decision_mode == "empirical":
-            block_parts = []
-            if not is_rev:
-                block_parts.append(f"No reversal: {rev_reason}")
-            if not is_persistent:
-                block_parts.append(f"No persistence: {persist_reason}")
-            if momentum_score < MOMENTUM_SCORE_THRESHOLD:
-                block_parts.append(f"Low momentum ({momentum_score})")
-
-            precedent = get_pattern_stats(
-                symbol=ctx.symbol, verdict=ctx.verdict_label, pcr_regime=ctx.pcr_regime,
-            )
-            veto_flag = _extract_ai_veto_flag(ctx.ai_verdict)
-            if (precedent.n_trades >= rconf.get("emp_boost_min_trades", EMP_BOOST_MIN_TRADES)
-                and precedent.win_rate >= rconf.get("emp_boost_min_winrate", EMP_BOOST_MIN_WINRATE)
-                and precedent.avg_pnl > 0
-                and not veto_flag):
-                passed = True
-                setup_type = "EMPIRICAL_PROMOTED"
-                soft_conflicts.append("EMPIRICAL_PROMOTED")
-                reason = (f"Empirical boost: {precedent.win_rate:.0%} over "
-                          f"{precedent.n_trades} trades | LLM veto: none | "
-                          f"Rule blocked: {'; '.join(block_parts)}")
 
     # Cache outputs for final trade execution
     ctx.scan_context["_setup_type"] = setup_type

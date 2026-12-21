@@ -335,6 +335,8 @@ def select_structure(
 
     # 1. 0-DTE entry cutoff
     if dte == 0 and overrides.get("zero_dte", {}).get("enabled", True):
+        if overrides.get("zero_dte", {}).get("block_all_entries", False):
+            return None, [], "OVERRIDE: 0-DTE entries disabled for scan-based execution"
         cutoff_time_str = overrides.get("zero_dte", {}).get("no_entry_after_ist", "13:00")
         if now_ist is None:
             now_ist = datetime.now(_IST)
