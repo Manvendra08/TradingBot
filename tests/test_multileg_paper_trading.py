@@ -61,6 +61,45 @@ class TestMultilegEntryQuality:
 class TestMultilegPnlAndSnapshotFixes:
     """Tests for multi-leg snapshot lookups and PnL calculation fixes."""
 
+    def test_full_loss_spread_close_retains_transaction_costs(self):
+        from config.settings import LOT_SIZES
+        from src.engine.accounting import calculate_transaction_costs
+        from src.models.schema import close_book, get_conn
+
+        # A 100-point-wide call spread receives 50 points at entry and costs
+        # 100 points to close. Its 50-point gross loss still incurs trade fees.
+        book_id = "BOOK-FULL-LOSS-FEES"
+        with get_conn() as conn:
+            trade_id = conn.execute(
+                "INSERT INTO multi_leg_trades (book_id, symbol, structure, max_loss) "
+                "VALUES (?, 'NIFTY', 'BEAR_CALL_SPREAD', 50) RETURNING id",
+                (book_id,),
+            ).fetchone()["id"]
+            sale_id, hedge_id = [
+                conn.execute(
+                    "INSERT INTO multi_leg_legs (trade_id, side, lots, strike, option_type, entry_premium) "
+                    "VALUES (?, ?, 1, ?, 'CE', ?) RETURNING id",
+                    (trade_id, side, strike, entry),
+                ).fetchone()["id"]
+                for side, strike, entry in [("SELL", 24400, 75), ("BUY", 24500, 25)]
+            ]
+
+        with patch("src.engine.trade_audit._alert") as audit_alert:
+            assert close_book(
+                book_id, "2026-12-01T09:00:00+00:00", "CLOSED", "STOP_LOSS",
+                exit_underlying=24600,
+                leg_exits=[{"id": sale_id, "exit_premium": 200}, {"id": hedge_id, "exit_premium": 100}],
+            )
+        lot_size = LOT_SIZES["NIFTY"]
+        fees = sum(
+            calculate_transaction_costs("CE", side, entry, 0, exit_, 0, lot_size, 1, "NIFTY")
+            for side, entry, exit_ in [("SELL", 75, 200), ("BUY", 25, 100)]
+        )
+        with get_conn(read_only=True) as conn:
+            saved = conn.execute("SELECT total_pnl FROM multi_leg_trades WHERE id=?", (trade_id,)).fetchone()
+        assert saved["total_pnl"] == round(-50 * lot_size - fees, 2)
+        audit_alert.assert_not_called()
+
     def test_get_latest_option_snapshot_exists(self):
         from src.models.schema import get_latest_option_snapshot
         assert callable(get_latest_option_snapshot)

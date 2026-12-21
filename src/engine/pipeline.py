@@ -1570,10 +1570,9 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
                     _edge_ok = True
                     _edge_reason = ""
                     try:
-                        from pathlib import Path as _Path
                         from src.engine.replay_backtester import verify_positive_expectancy
                         _res = verify_positive_expectancy(symbol)
-                        if not _res.get("passed"):
+                        if _res.get("passed") is not True:
                             _edge_ok = False
                             _edge_reason = _res.get("reason") or "Positive expectancy not verified"
                     except Exception as _exc:

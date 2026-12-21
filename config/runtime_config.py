@@ -57,7 +57,6 @@ def get_fail_closed_defaults(default_freq: int = 15) -> dict:
         "total_capital": 125000.0,
         "capital_cap_pct": 0.03,
         "live_capital_per_trade_inr": 20000,
-        "live_max_capital_utilisation_pct": 80,
         "live_max_concurrent_positions": 2,
         "live_max_daily_loss_rupees": 200000,
         "live_symbol_lots": default_symbol_lots(1),
@@ -153,7 +152,6 @@ def load_runtime_config() -> dict:
         "total_capital": 125000.0,
         "capital_cap_pct": 0.03,
         "live_capital_per_trade_inr": 20000,
-        "live_max_capital_utilisation_pct": 80,
         "live_max_concurrent_positions": 2,
         "live_max_daily_loss_rupees": 200000,
         "live_symbol_lots": default_symbol_lots(1),
@@ -219,8 +217,9 @@ def load_runtime_config() -> dict:
         if not isinstance(data, dict):
             raise TypeError("Runtime config file must contain a JSON object")
         validate_config_dict(data)
-        for k, v in data.items():
-            defaults[k] = v
+        # Older files may still contain the retired, unenforced utilization setting.
+        data.pop("live_max_capital_utilisation_pct", None)
+        defaults.update(data)
         # Merge nested symbol-lot maps so new symbols (e.g. SENSEX) get defaults.
         for lots_key in ("live_symbol_lots", "paper_symbol_lots"):
             saved_lots = data.get(lots_key)
@@ -249,7 +248,6 @@ _CONFIG_LOCK = threading.Lock()
 
 def save_runtime_config(config: dict) -> None:
     global _CACHED_CONFIG, _CACHED_MTIME, _CACHED_PATH
-
     validate_config_dict(config)
 
     with _CONFIG_LOCK:
@@ -263,7 +261,9 @@ def save_runtime_config(config: dict) -> None:
         RUNTIME_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
 
         # Atomic file write using thread/PID unique temporary file replacement
-        content = json.dumps(config, indent=2)
+        persisted = dict(config)
+        persisted.pop("live_max_capital_utilisation_pct", None)
+        content = json.dumps(persisted, indent=2)
         tmp_path = RUNTIME_CONFIG_PATH.with_suffix(f".{os.getpid()}_{threading.get_ident()}.tmp")
         tmp_path.write_text(content, encoding="utf-8")
         os.replace(tmp_path, RUNTIME_CONFIG_PATH)
@@ -282,6 +282,7 @@ def update_runtime_config(updates: dict) -> dict:
         raise TypeError("Updates must be a dict")
     config = load_runtime_config()
     config.update(updates)
+    config.pop("live_max_capital_utilisation_pct", None)
     save_runtime_config(config)
     return config
 

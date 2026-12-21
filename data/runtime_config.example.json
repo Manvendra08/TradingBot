@@ -4,7 +4,6 @@
   "scan_frequency_mcx": 60,
   "live_shadow_mode": true,
   "live_capital_per_trade_inr": 1000000,
-  "live_max_capital_utilisation_pct": 95,
   "live_max_concurrent_positions": 10,
   "live_max_daily_loss_rupees": 200000,
   "live_symbol_lots": {

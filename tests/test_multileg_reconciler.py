@@ -77,11 +77,15 @@ def test_post_fill_net_premium_recomputed_avoids_rollback():
 def test_preflight_kite_margin_blocks_before_leg1():
     """Verify pre-flight Kite basket margin check aborts BEFORE placing Leg 1 BUY hedge."""
     from types import SimpleNamespace
+    from config.settings import LOT_SIZES
     from src.engine.multileg_live_trading import _attempt_new_live_entry
 
     mock_kite = MagicMock()
     mock_kite.margins.return_value = {"net": 9243818.29}
-    mock_kite.basket_order_margins.return_value = {"initial": {"total": 9348114.38}}
+    mock_kite.basket_order_margins.return_value = {
+        "initial": {"total": 9_200_000.0},
+        "final": {"total": 9_348_114.38},
+    }
 
     verdict = SimpleNamespace(
         strategy_type="IRON_CONDOR",
@@ -90,7 +94,7 @@ def test_preflight_kite_margin_blocks_before_leg1():
             {"strike": 63000.0, "option_type": "PE", "side": "SELL", "premium": 399.2, "lots": 5, "delta": -0.22},
             {"strike": 62000.0, "option_type": "PE", "side": "BUY", "premium": 232.45, "lots": 5, "delta": -0.10},
             {"strike": 66500.0, "option_type": "CE", "side": "SELL", "premium": 405.9, "lots": 5, "delta": 0.22},
-            {"strike": 67500.0, "option_type": "CE", "side": "BUY", "premium": 211.75, "lots": 5, "delta": 0.10},
+            {"strike": 67500.0, "option_type": "CE", "side": "BUY", "premium": 211.75, "lots": 10, "delta": 0.10},
         ],
         confidence=82,
         entry_rationale="IC test",
@@ -125,6 +129,7 @@ def test_preflight_kite_margin_blocks_before_leg1():
          patch("src.engine.data_validator.validate_trade_leg_data", return_value=(True, [])), \
          patch("src.engine.multileg_strategy.score_entry_quality", return_value=(78, ["OK"])), \
          patch("src.engine.multileg_strategy.check_book_conflicts", return_value=(False, "")), \
+         patch("src.engine.multileg_strategy.calculate_combined_margin", return_value=50_000.0), \
          patch("src.engine.live_trading.get_kite_client", return_value=mock_kite), \
          patch("src.engine.symbol_resolver.resolve_instrument", return_value={"tradingsymbol": "BANKNIFTY26DEC62000PE", "tick_size": 0.05}), \
          patch("src.engine.live_trading.place_kite_order") as mock_place:
@@ -132,4 +137,9 @@ def test_preflight_kite_margin_blocks_before_leg1():
 
     assert res is not None
     assert res["action"] == "BLOCKED_MARGIN"
+    basket = mock_kite.basket_order_margins.call_args.args[0]
+    assert len(basket) == len(verdict.legs)
+    assert [order["quantity"] for order in basket] == [
+        lots * LOT_SIZES["BANKNIFTY"] for lots in (5, 10, 5, 5)
+    ]
     mock_place.assert_not_called()

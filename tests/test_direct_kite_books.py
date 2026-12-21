@@ -306,6 +306,7 @@ def test_adoption_can_track_new_lifecycle_after_closed_book(manual_book, monkeyp
     monkeypatch.setattr(live_trading, "get_kite_client", lambda: kite)
     monkeypatch.setattr(live_trading, "reconcile_and_cancel_orphan_gtts", lambda *_: 0)
     monkeypatch.setattr(live_trading, "resolve_instrument", symbol_resolver.resolve_instrument)
+    monkeypatch.setattr(live_trading, "get_expiry_for_tradingsymbol", symbol_resolver.get_expiry_for_tradingsymbol)
     monkeypatch.setattr(symbol_resolver, "parse_tradingsymbol", lambda ts: {
         "symbol": "NIFTY", "option_type": "CE", "strike": kite.net[ts]["strike"],
     })

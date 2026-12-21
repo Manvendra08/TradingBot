@@ -151,7 +151,15 @@ def test_kill_switch_still_allows_existing_fut_target_exit():
     assert row["exit_mode"] == "GTT"
 
 
-def test_live_entry_reserves_signal_before_broker_order_and_blocks_duplicate_order():
+@pytest.fixture
+def qualified_expectancy(monkeypatch):
+    monkeypatch.setattr(
+        "src.engine.replay_backtester.verify_positive_expectancy",
+        lambda symbol: {"passed": True, "trades": 30},
+    )
+
+
+def test_live_entry_reserves_signal_before_broker_order_and_blocks_duplicate_order(qualified_expectancy):
     _reset_live_tables()
     fake_kite = MagicMock()
     plan = {
@@ -236,7 +244,7 @@ def test_live_entry_reserves_signal_before_broker_order_and_blocks_duplicate_ord
     mock_order.assert_called_once()
 
 
-def test_live_entry_order_failure_is_recorded_not_untracked():
+def test_live_entry_order_failure_is_recorded_not_untracked(qualified_expectancy):
     _reset_live_tables()
     fake_kite = MagicMock()
     plan = {

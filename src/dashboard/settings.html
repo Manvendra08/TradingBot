@@ -1848,24 +1848,6 @@
                             </div>
                         </div>
 
-                        <div class="form-group" style="margin-bottom: 24px">
-                            <label style="
-                                        display: inline-flex;
-                                        align-items: center;
-                                    ">
-                                Max Capital Utilisation
-                            </label>
-                            <div class="slider-integrated-container">
-                                <input type="range" id="sett-max-util-slider" min="10" max="100" step="5"
-                                    class="integrated-slider" />
-                                <div class="integrated-badge">
-                                    <input type="number" id="sett-max-util" min="10" max="100" required
-                                        class="integrated-input" />
-                                    <span class="suffix-percent">%</span>
-                                </div>
-                            </div>
-                        </div>
-
                         <div class="form-group">
                             <label style="
                                         display: inline-flex;
@@ -1901,7 +1883,7 @@
                         <div class="card-title">
                             <span>📊 Broker/Shadow Symbol Lot Controls</span>
                             <span class="info-icon"
-                                data-tooltip="Enable/disable broker routing and set default lots per symbol for Shadow and Live execution.">i</span>
+                                data-tooltip="Enable or disable broker routing and set per-symbol lot ceilings for Shadow and Live execution. Risk sizing can permit fewer lots.">i</span>
                         </div>
                         <p style="
                                     font-size: 12px;
@@ -2661,7 +2643,6 @@
                     slider: "sett-price-spike-slider",
                     num: "sett-price-spike",
                 },
-                { slider: "sett-max-util-slider", num: "sett-max-util" },
                 { slider: "sett-ai-boost-slider", num: "sett-ai-boost" },
                 { slider: "sett-ai-veto-slider", num: "sett-ai-veto" },
                 { slider: "sett-emp-trades-slider", num: "sett-emp-trades" },
@@ -3358,8 +3339,6 @@
                 (runtimeConfig.dashboard_auth_enabled || false) ||
                 parseInt(document.getElementById("sett-capital").value) !==
                 runtimeConfig.live_capital_per_trade_inr ||
-                parseInt(document.getElementById("sett-max-util").value) !==
-                runtimeConfig.live_max_capital_utilisation_pct ||
                 parseInt(document.getElementById("sett-max-pos").value) !==
                 runtimeConfig.live_max_concurrent_positions ||
                 parseInt(
@@ -3775,15 +3754,6 @@
                     if (capInput)
                         capInput.value = data.live_capital_per_trade_inr ?? 20000;
 
-                    const utilInput =
-                        document.getElementById("sett-max-util");
-                    if (utilInput) {
-                        utilInput.value =
-                            data.live_max_capital_utilisation_pct ?? 80;
-                        const slider = document.getElementById("sett-max-util-slider");
-                        if (slider) slider.value = data.live_max_capital_utilisation_pct ?? 80;
-                    }
-
                     const posInput =
                         document.getElementById("sett-max-pos");
                     if (posInput)
@@ -4081,9 +4051,6 @@
                 ),
                 live_capital_per_trade_inr: parseInt(
                     document.getElementById("sett-capital").value,
-                ),
-                live_max_capital_utilisation_pct: parseInt(
-                    document.getElementById("sett-max-util").value,
                 ),
                 live_max_concurrent_positions: parseInt(
                     document.getElementById("sett-max-pos").value,

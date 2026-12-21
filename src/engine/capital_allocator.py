@@ -17,6 +17,7 @@ def estimate_short_option_margin(
 
 import concurrent.futures
 import logging
+import math
 from config.settings import LOT_SIZES
 from config.runtime_config import load_runtime_config
 
@@ -143,25 +144,23 @@ def _calculate_live_lots(
     sl_premium: float | None = None,
     sl_distance: float | None = None,
 ) -> int:
-    """Live/broker lot sizing: per-symbol Setting Cockpit override, else risk-based auto-calc."""
+    """Apply the per-symbol ceiling to the margin- and stop-risk-based lot count."""
     base = _base_symbol(symbol)
 
-    symbol_lots = config.get("live_symbol_lots") or {}
-    if base in symbol_lots and symbol_lots[base] is not None:
-        lots = max(0, int(symbol_lots[base]))
-        log.info("%s: using configured live_symbol_lots = %d lots", base, lots)
-        return lots
+    configured_lots = (config.get("live_symbol_lots") or {}).get(base)
+    max_auto_lots = int(config.get("live_max_auto_lots") or _DEFAULT_MAX_AUTO_LOTS)
+    lot_ceiling = min(max_auto_lots, int(configured_lots)) if configured_lots is not None else max_auto_lots
+    if lot_ceiling <= 0:
+        return 0
 
     if not config.get("live_capital_per_trade_inr"):
         log.warning("%s: live_capital_per_trade_inr not set in runtime config, defaulting to ₹50,000", base)
     capital_per_trade = float(config.get("live_capital_per_trade_inr") or 50000.0)
     instrument_lot_size = LOT_SIZES.get(base, 1)
 
-    if entry_premium <= 0:
-        log.warning("%s: entry_premium <= 0, defaulting to 1 lot", base)
-        return 1
-
-    max_auto_lots = int(config.get("live_max_auto_lots") or _DEFAULT_MAX_AUTO_LOTS)
+    if not math.isfinite(entry_premium) or entry_premium <= 0:
+        log.warning("%s: missing or invalid entry premium, allowing no lots", base)
+        return 0
 
     if side.upper() == "SELL":
         # Try broker margin API first for actual SPAN+exposure margin only if broker trading is active.
@@ -235,20 +234,13 @@ def _calculate_live_lots(
         log.warning("%s: calculated lots is 0 — capital or risk allowance exhausted", base)
         return 0
 
-    lots = min(calculated, max_auto_lots)
-
-    if calculated > max_auto_lots:
-        log.warning(
-            "%s: auto-calc lots=%d exceeds cap=%d — clamped. "
-            "Set live_max_auto_lots in runtime config to raise the ceiling intentionally.",
-            base, calculated, max_auto_lots,
-        )
+    lots = min(calculated, lot_ceiling)
 
     log.info(
         "%s: auto-calculated %d lots (capital: %g, premium: %g, lot_size: %d, "
         "side: %s, effective_cost/lot: %g, cap: %d)",
         base, lots, capital_per_trade, entry_premium, instrument_lot_size,
-        side, effective_cost_per_lot, max_auto_lots,
+        side, effective_cost_per_lot, lot_ceiling,
     )
     return lots
 
@@ -274,7 +266,7 @@ def calculate_trade_lots(
       - Broker mode OFF: paper_symbol_lots per symbol, else global paper_lots (default 10).
 
     Live trades:
-      - live_symbol_lots override, else risk-based auto-calc capped by capital.
+      - Risk-based sizing with capital and live_symbol_lots ceilings.
       
     Pyramiding (pyramid_level > 1):
       - Scale down lots for subsequent entries (50% for level 2, 25% for level 3+).
@@ -285,9 +277,9 @@ def calculate_trade_lots(
     config = load_runtime_config()
     base = _base_symbol(symbol)
 
+    mirror_live = is_paper and _broker_mode_enabled(config)
     if is_paper:
-        broker_mode = _broker_mode_enabled(config)
-        if broker_mode:
+        if mirror_live:
             # Broker mode ON: mirror live settings for paper trading
             lots = _calculate_live_lots(base, entry_premium, side, config, option_type, strike, sl_premium=sl_premium, sl_distance=sl_distance)
             log.debug("%s: paper trade (broker mode ON) — mirroring live lots=%d", base, lots)
@@ -316,12 +308,11 @@ def calculate_trade_lots(
             if not ENABLE_TFSS_TRANCHE_SCALING:
                 log.info("%s: TFSS tranche scaling disabled — using 100%% base lot size %d", base, lots)
             else:
-                # Settings Cockpit lot controls are authoritative for TFSS.  Preserve
-                # risk-based sizing only when no configured quantity exists (legacy
-                # or incomplete configs), then apply the configured tranche sequence.
+                # Calculate the configured tranche, then cap it at current live
+                # allowance. Legacy configs can anchor to the first tranche.
                 configured_lots = None
                 if is_paper:
-                    if _broker_mode_enabled(config):
+                    if mirror_live:
                         configured_lots = (config.get("live_symbol_lots") or {}).get(base)
                     else:
                         configured_lots = (config.get("paper_symbol_lots") or {}).get(base)
@@ -365,6 +356,8 @@ def calculate_trade_lots(
                 idx = min(max(0, tranche_index), len(TRANCHE_SEQUENCE) - 1)
                 scale = TRANCHE_SEQUENCE[idx]
                 lots = 0 if base_lots <= 0 else max(1, int(base_lots * scale + 0.5))
+                if not is_paper or mirror_live:
+                    lots = min(lots, original_lots)
 
                 if lots == original_lots:
                     log.warning("%s: TFSS tranche index %d scale-down (%.0f%%) had no effect because lot count is %d", base, tranche_index, scale * 100, lots)

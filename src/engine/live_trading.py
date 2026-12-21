@@ -1860,6 +1860,8 @@ def run_live_trading(
         strike=plan.get("strike"),
         sl_premium=plan.get("sl_premium"),
     )
+    if lots <= 0:
+        return {"action": "BLOCKED_LOT_SIZE", "reason": "Risk sizing permits no lots"}
     today_date = datetime.now(IST).strftime("%Y%m%d")
     signal_key = f"{symbol}:{plan.get('option_type', '')}:{int(plan.get('strike') or 0)}:{today_date}:live"
     exit_mode = "POLL" if plan["option_type"] == "FUT" else "GTT"
@@ -2527,6 +2529,8 @@ def run_live_timeframe_strategy(
         strike=strike,
         sl_premium=sl_premium,
     )
+    if lots <= 0:
+        return {"action": "BLOCKED_LOT_SIZE", "reason": "Risk sizing permits no lots"}
     exchange = _get_exchange(symbol)
     resolved = resolve_instrument(symbol, expiry, strike, opt_type)
     reject_reason = _reject_fallback_instrument(symbol, resolved, shadow_mode)

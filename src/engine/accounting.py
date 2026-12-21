@@ -8,12 +8,14 @@ Provides a single source of truth for:
 
 from __future__ import annotations
 
-import logging
+from datetime import date
+from math import isfinite
 from typing import Any, Mapping
 
-log = logging.getLogger(__name__)
-
-INDEX_SYMBOLS = frozenset({"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"})
+BSE_INDEX_SYMBOLS = frozenset({"SENSEX", "BANKEX", "SENSEX50"})
+INDEX_SYMBOLS = BSE_INDEX_SYMBOLS | {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50"}
+_STT_APR_2026 = date(2026, 4, 1)
+_STT_OCT_2024 = date(2024, 10, 1)
 
 MCX_COMMODITY_SYMBOLS = frozenset({
     "NATURALGAS", "NATGAS", "CRUDEOIL", "GOLD", "SILVER",
@@ -39,7 +41,7 @@ def calculate_leg_pnl(
     size = int(lot_size or 0)
     s = str(side or "SELL").upper().strip()
 
-    if s == "SELL":
+    if s in ("SELL", "SHORT"):
         return round((entry - current) * num_lots * size, 2)
     return round((current - entry) * num_lots * size, 2)
 
@@ -54,6 +56,8 @@ def calculate_single_trade_pnl(
     lots: int,
     lot_size: int,
     symbol: str = "",
+    *,
+    settlement_intrinsic: float | None = None,
 ) -> tuple[float, float, float, float]:
     """Calculate single-leg trade gross points, gross rupees, net rupees, and transaction costs.
 
@@ -62,6 +66,7 @@ def calculate_single_trade_pnl(
     - Futures (FUT): Points = (entry - exit) for SELL, (exit - entry) for BUY.
     - Gross P&L (₹) = pnl_points * lot_size * lots.
     - Net P&L (₹) = gross_pnl_rupees - tx_cost.
+    - For confirmed cash-settled index options use the settlement intrinsic value.
 
     Returns:
         tuple: (pnl_points, gross_pnl_rupees, net_pnl_rupees, tx_cost)
@@ -73,12 +78,12 @@ def calculate_single_trade_pnl(
 
     if opt_type in ("CE", "PE"):
         ep = float(entry_premium or 0.0)
-        xp = float(exit_premium or 0.0)
-        pnl_points = (ep - xp) if s == "SELL" else (xp - ep)
+        xp = settlement_intrinsic if settlement_intrinsic is not None else float(exit_premium or 0.0)
+        pnl_points = (ep - xp) if s in ("SELL", "SHORT") else (xp - ep)
     else:
         eu = float(entry_underlying or 0.0)
         xu = float(exit_underlying or 0.0)
-        pnl_points = (eu - xu) if s == "SELL" else (xu - eu)
+        pnl_points = (eu - xu) if s in ("SELL", "SHORT") else (xu - eu)
 
     gross_pnl_rupees = round(pnl_points * size * num_lots, 2)
     tx_cost = calculate_transaction_costs(
@@ -91,6 +96,7 @@ def calculate_single_trade_pnl(
         lot_size=size,
         lots=num_lots,
         symbol=symbol,
+        settlement_intrinsic=settlement_intrinsic,
     )
     net_pnl_rupees = round(gross_pnl_rupees - tx_cost, 2)
     return round(pnl_points, 4), gross_pnl_rupees, net_pnl_rupees, tx_cost
@@ -106,77 +112,66 @@ def calculate_transaction_costs(
     lot_size: int,
     lots: int,
     symbol: str = "",
+    *,
+    entry_date: date | None = None,
+    exit_date: date | None = None,
+    settlement_intrinsic: float | None = None,
 ) -> float:
-    """Calculate realistic Indian derivative transaction costs.
+    """Estimate Zerodha F&O fees, assuming one order per traded side.
 
-    Includes:
-    - Brokerage: ₹20 entry + ₹20 exit = ₹40 flat per leg.
-    - STT / CTT:
-        - Options (NSE Index): 0.0625% on sell-side premium turnover
-        - Options (Stock): 0.0625% on sell-side premium turnover
-        - Options (MCX): 0.05% CTT on sell-side premium turnover
-        - Futures (MCX): 0.01% CTT on sell-side notional turnover
-        - Futures (NSE Index): 0.0125% STT on sell-side notional turnover
-        - Futures (Stock): 0.02% STT on sell-side notional turnover
-    - Exchange Transaction Charges:
-        - Options: 0.05% on round-trip premium turnover
-        - Futures: 0.0019% on round-trip notional turnover
-    - SEBI Turnover Charges: ₹10 per crore (0.000001) on total turnover
-    - Stamp Duty:
-        - Options: 0.003% on buy premium turnover
-        - Futures: 0.002% on buy notional turnover
-    - GST: 18% on (Brokerage + Exchange Charges + SEBI Charges)
+    Uses published exchange charges and date-sensitive equity STT. Missing
+    dates use the April 2026 STT rates. Estimates retain fractional tax before
+    adding charges, whereas the broker reconciles and rounds the contract note.
+
+    Pass settlement_intrinsic (per unit, zero when worthless) only for a
+    confirmed cash-settled index expiry. The settlement replaces the exit
+    order. Physical delivery and account-specific charges are outside this model.
     """
-    brokerage = 40.0
     base_symbol = symbol.upper().split()[0] if symbol else ""
-    is_index = base_symbol in INDEX_SYMBOLS
     is_mcx = base_symbol in MCX_COMMODITY_SYMBOLS
-
-    opt_type_upper = str(option_type or "").upper().strip()
-    is_option = opt_type_upper in ("CE", "PE")
-    s = str(side or "SELL").upper().strip()
-    num_lots = int(lots or 1)
-    size = int(lot_size or 1)
+    is_bse = base_symbol in BSE_INDEX_SYMBOLS
+    is_option = str(option_type or "").upper().strip() in ("CE", "PE")
+    is_buy = str(side or "SELL").upper().strip() in ("BUY", "LONG")
+    quantity = int(lots or 1) * int(lot_size or 1)
+    is_settlement = settlement_intrinsic is not None
+    if settlement_intrinsic is not None and (
+        not is_option or base_symbol not in INDEX_SYMBOLS
+        or not isfinite(settlement_intrinsic) or settlement_intrinsic < 0
+    ):
+        raise ValueError("Settlement requires nonnegative intrinsic value for a cash-settled index option")
 
     if is_option:
-        entry_turnover = float(entry_premium or 0.0) * size * num_lots
-        exit_turnover = float(exit_premium or 0.0) * size * num_lots
-        total_turnover = entry_turnover + exit_turnover
-        buy_turnover = entry_turnover if s == "BUY" else exit_turnover
-        sell_turnover = exit_turnover if s == "BUY" else entry_turnover
-
-        if is_mcx:
-            stt = sell_turnover * 0.0005
-        elif is_index:
-            stt = sell_turnover * 0.000625
-        else:
-            stt = sell_turnover * 0.000625
-
-        exchange_charges = total_turnover * 0.0005
-        stamp_duty = buy_turnover * 0.00003
-        sebi_charges = total_turnover * 0.000001
+        entry_turnover = float(entry_premium or 0.0) * quantity
+        exit_turnover = 0.0 if is_settlement else float(exit_premium or 0.0) * quantity
+        brokerage = 20.0 if settlement_intrinsic == 0 else 40.0
+        exchange_rate = 0.000418 if is_mcx else 0.000325 if is_bse else 0.0003553
+        stamp_rate = 0.00003
     else:
-        # Futures
-        entry_turnover = float(entry_underlying or 0.0) * size * num_lots
-        exit_turnover = float(exit_underlying or 0.0) * size * num_lots
-        total_turnover = entry_turnover + exit_turnover
-        buy_turnover = entry_turnover if s == "BUY" else exit_turnover
-        sell_turnover = exit_turnover if s == "BUY" else entry_turnover
+        entry_turnover = float(entry_underlying or 0.0) * quantity
+        exit_turnover = float(exit_underlying or 0.0) * quantity
+        brokerage = min(20.0, entry_turnover * 0.0003) + min(20.0, exit_turnover * 0.0003)
+        exchange_rate = 0.000021 if is_mcx else 0.0 if is_bse else 0.0000183
+        stamp_rate = 0.00002
 
-        if is_mcx:
-            stt = sell_turnover * 0.0001
-        elif is_index:
-            stt = sell_turnover * 0.000125
-        else:
-            stt = sell_turnover * 0.0002
+    sell_turnover = exit_turnover if is_buy else entry_turnover
+    buy_turnover = entry_turnover if is_buy else exit_turnover
+    sell_date = (exit_date if is_buy else entry_date) or _STT_APR_2026
+    if is_mcx:
+        tax_rate = 0.0005 if is_option else 0.0001
+    elif sell_date >= _STT_APR_2026:
+        tax_rate = 0.0015 if is_option else 0.0005
+    elif sell_date >= _STT_OCT_2024:
+        tax_rate = 0.001 if is_option else 0.0002
+    else:
+        tax_rate = 0.000625 if is_option else 0.000125
+    tax = sell_turnover * tax_rate
+    if is_buy and settlement_intrinsic:
+        exercise_rate = 0.0015 if (exit_date or _STT_APR_2026) >= _STT_APR_2026 else 0.00125
+        tax += settlement_intrinsic * quantity * exercise_rate
 
-        exchange_charges = total_turnover * 0.000019
-        stamp_duty = buy_turnover * 0.00002
-        sebi_charges = total_turnover * 0.000001
-
-    gst = (brokerage + exchange_charges + sebi_charges) * 0.18
-    total_costs = brokerage + stt + exchange_charges + sebi_charges + stamp_duty + gst
-    return round(total_costs, 2)
+    turnover = entry_turnover + exit_turnover
+    gst_base = brokerage + turnover * (exchange_rate + 0.000001)
+    return round(gst_base * 1.18 + tax + buy_turnover * stamp_rate, 2)
 
 
 def calculate_book_pnl(

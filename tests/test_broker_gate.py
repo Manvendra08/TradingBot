@@ -126,7 +126,19 @@ def test_authorize_broker_execution_blocked_when_market_closed(monkeypatch):
     assert auth.is_authorized is False
     assert "market closed" in auth.reason.lower()
 
-def test_authorize_broker_execution_success(monkeypatch):
+@pytest.mark.parametrize(
+    ('passed', 'trades', 'operation', 'stockfut', 'authorized'),
+    [
+        (True, 30, 'ENTRY', False, True),
+        (False, 29, 'ENTRY', False, False),
+        (False, 0, 'ENTRY', False, False),
+        (False, 0, 'EXIT', False, True),
+        (False, 0, 'ENTRY', True, True),
+    ],
+)
+def test_authorize_broker_execution_expectancy(
+    monkeypatch, passed, trades, operation, stockfut, authorized,
+):
     config = {
         "live_shadow_mode": False,
         "live_broker_disabled": False,
@@ -139,7 +151,21 @@ def test_authorize_broker_execution_success(monkeypatch):
         lambda sym, expiry_str=None, operation="ENTRY": True,
     )
 
-    auth = authorize_broker_execution("NIFTY", operation="ENTRY")
-    assert auth.is_authorized is True
+    monkeypatch.setattr('config.runtime_config.is_stockfut_live_enabled', lambda: True)
+    monkeypatch.setattr('src.intelligence.edge_monitor.get_monitor', lambda: type(
+        'HealthyMonitor', (), {'check_edge_health': lambda self, **kwargs: []},
+    )())
+    calls = []
+
+    def expectancy(symbol):
+        calls.append(symbol)
+        return {'passed': passed, 'trades': trades, 'reason': 'replay evidence'}
+
+    monkeypatch.setattr('src.engine.replay_backtester.verify_positive_expectancy', expectancy)
+    symbol = 'RELIANCE' if stockfut else 'NIFTY'
+    context = {'strategy': 'STOCKFUT'} if stockfut else None
+    auth = authorize_broker_execution(symbol, operation=operation, scan_context=context)
+    assert auth.is_authorized is authorized
     assert auth.is_shadow is False
-    assert auth.reason == "AUTHORIZED"
+    assert calls == ([symbol] if operation == 'ENTRY' and not stockfut else [])
+    assert auth.reason == 'AUTHORIZED' if authorized else 'expectancy' in auth.reason.lower()

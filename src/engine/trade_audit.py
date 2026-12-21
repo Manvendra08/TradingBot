@@ -450,8 +450,8 @@ def audit_multileg_close(trade_id: int) -> None:
     is_defined_risk = any(s in struct for s in ("IRON_CONDOR", "SPREAD", "BULL_PUT_SPREAD", "BEAR_CALL_SPREAD"))
     max_loss_pts = _number(book["max_loss"]) or 0.0
     if is_defined_risk and max_loss_pts > 0 and legs:
-        max_lots = max((int(l["lots"] or 1) for l in legs), default=1)
-        physical_max_rupees = max_loss_pts * lot_size * max_lots
+        base_lots = min(int(l["lots"] or 1) for l in legs)
+        physical_max_rupees = max_loss_pts * lot_size * base_lots
         if computed_pnl < -physical_max_rupees:
             computed_pnl = -physical_max_rupees
 

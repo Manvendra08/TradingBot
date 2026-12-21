@@ -11,22 +11,29 @@ Replays historical market conditions over stored `scan_summaries` and
 
 Includes realistic retail market friction:
   - Round-trip brokerage, STT/CTT, exchange turnover charges, stamp duty, SEBI, 18% GST
-  - Bid/ask marks and 0.5% premium slippage on execution
+  - Entry LTP when available and 0.5% slippage on a modeled exit premium
 """
 from __future__ import annotations
 
 import argparse
 import itertools
 import logging
+import math
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Sequence
 
-from config.settings import LOT_SIZES
+from config.settings import IST, LOT_SIZES
+from src.engine.accounting import calculate_transaction_costs
 from src.engine.verdict_sets import is_bearish as is_bearish_verdict, is_bullish as is_bullish_verdict
-from src.models.schema import _calc_transaction_costs, get_conn
+from src.models.schema import get_conn
 
 log = logging.getLogger("nsebot.replay_backtester")
+
+MIN_OOS_TRADES = 30
+MIN_OOS_PROFIT_FACTOR = 1.2
+PROXY_EVIDENCE_MODEL = "SYNTHETIC_OPTION_PROXY"
+STRATEGY_EVIDENCE_MODEL = "STRATEGY_MATCHED_OOS"
 
 
 @dataclass(frozen=True)
@@ -101,7 +108,7 @@ def _estimate_atr(rows: Sequence[dict[str, Any]], current_idx: int, period: int 
 def _resolve_option_premium_for_scan(
     symbol: str, fetched_at: str, underlying: float, option_type: str
 ) -> float:
-    """Attempt to resolve real market LTP from option_chain_snapshots, fallback to ATM delta estimate."""
+    """Look up the historical entry LTP, using a spot-based estimate if missing."""
     try:
         with get_conn(read_only=True) as conn:
             row = conn.execute(
@@ -233,7 +240,7 @@ def simulate_strategy(
         final_exit_prem = max(0.05, raw_exit_prem - slippage)
 
         gross_pnl = (final_exit_prem - entry_prem) * lot_size
-        tx_costs = _calc_transaction_costs(
+        tx_costs = calculate_transaction_costs(
             option_type=opt_type,
             side="BUY",
             entry_premium=entry_prem,
@@ -243,6 +250,8 @@ def simulate_strategy(
             lot_size=lot_size,
             lots=1,
             symbol=symbol,
+            entry_date=_trading_date(entry_time),
+            exit_date=_trading_date(exit_time),
         )
         net_pnl = gross_pnl - tx_costs
 
@@ -288,6 +297,13 @@ def _calc_metrics(trades: list[SimulatedTrade]) -> tuple[float, float, float]:
     gross_loss = abs(sum(t.net_pnl for t in losses))
     pf = (gross_win / gross_loss) if gross_loss > 0 else (99.0 if gross_win > 0 else 0.0)
     return wr, net_pnl, pf
+
+
+def _trading_date(timestamp: str) -> date:
+    instant = datetime.fromisoformat(timestamp)
+    if instant.tzinfo is None:
+        instant = instant.replace(tzinfo=timezone.utc)
+    return instant.astimezone(IST).date()
 
 
 def run_walk_forward_backtest(
@@ -429,6 +445,7 @@ def run_walk_forward_backtest(
 
     return {
         "status": "COMPLETED",
+        "evidence_model": PROXY_EVIDENCE_MODEL,
         "symbol": symbol,
         "analyzed_scans": len(scans),
         "total_days": round(total_duration, 1),
@@ -469,58 +486,54 @@ def run_walk_forward_backtest(
     }
 
 
-def verify_positive_expectancy(symbol: str, min_pf: float = 1.0) -> dict:
-    """Verify whether a symbol exhibits verified positive expectancy in walk-forward backtesting.
-    Acts as a gating check before live trading authorization."""
-    base_sym = symbol.upper().split()[0] if symbol else symbol.upper()
-    if base_sym == "BANKNIFTY":
-        return {
-            "passed": True,
-            "symbol": base_sym,
-            "profit_factor": 1.0,
-            "net_pnl": 0.0,
-            "trades": 0,
-            "win_rate": 0.0,
-            "reason": "Positive expectancy gate bypassed for BANKNIFTY",
-        }
-    try:
-        res = run_walk_forward_backtest(symbol=base_sym, days=45, train_days=14, test_days=7)
-        if res.get("status") == "COMPLETED":
-            oos = res.get("walk_forward_out_of_sample", {})
-            pf = float(oos.get("profit_factor") or 0.0)
-            net_pnl = float(oos.get("net_pnl_rupees") or 0.0)
-            trades = int(oos.get("total_trades") or 0)
-            passed = bool(pf >= min_pf and net_pnl > 0 and trades >= 3)
-            return {
-                "passed": passed,
-                "symbol": base_sym,
-                "profit_factor": pf,
-                "net_pnl": net_pnl,
-                "trades": trades,
-                "win_rate": oos.get("win_rate", 0.0),
-                "reason": "Positive expectancy verified" if passed else f"PF {pf:.2f} < {min_pf} or net PnL <= 0",
-            }
-        else:
-            return {
-                "passed": False,
-                "symbol": base_sym,
-                "profit_factor": 0.0,
-                "net_pnl": 0.0,
-                "trades": 0,
-                "win_rate": 0.0,
-                "reason": f"Insufficient historical scan data to verify expectancy: {res.get('message')}",
-            }
-    except Exception as e:
-        log.warning("verify_positive_expectancy failed for %s: %s", symbol, e)
-        return {
-            "passed": False,
-            "symbol": base_sym,
-            "profit_factor": 0.0,
-            "net_pnl": 0.0,
-            "trades": 0,
-            "win_rate": 0.0,
-            "reason": f"Expectancy verification error: {e}",
-        }
+def verify_positive_expectancy(
+    symbol: str, *, replay_result: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Apply one entry policy to the live gate and readiness reports.
+
+    The live path has no strategy-matched OOS evidence provider yet. Running
+    the synthetic replay in the order path cannot qualify a strategy and
+    would add database work while processing a signal.
+    """
+    report = replay_result or {}
+    oos = report.get("walk_forward_out_of_sample", {})
+    pf = float(oos.get("profit_factor") or 0.0)
+    net_pnl = float(oos.get("net_pnl_rupees") or 0.0)
+    trades = int(oos.get("total_trades") or 0)
+
+    if replay_result is None:
+        status = "UNVERIFIED_EVIDENCE"
+        reason = "No strategy-matched out-of-sample execution evidence is available"
+    elif report.get("status") != "COMPLETED" or trades < MIN_OOS_TRADES:
+        status = "INSUFFICIENT_DATA"
+        detail = report.get("message")
+        reason = detail or f"Only {trades} OOS trades (minimum {MIN_OOS_TRADES})"
+    elif report.get("evidence_model") != STRATEGY_EVIDENCE_MODEL:
+        status = "UNVERIFIED_EVIDENCE"
+        reason = "Synthetic option replay cannot qualify a live strategy"
+    elif not (
+        math.isfinite(pf) and math.isfinite(net_pnl)
+        and pf >= MIN_OOS_PROFIT_FACTOR and net_pnl > 0
+    ):
+        status = "FAILED"
+        reason = (
+            f"OOS PF {pf:.3f}, net P&L ₹{net_pnl:,.2f}. "
+            f"Required PF ≥ {MIN_OOS_PROFIT_FACTOR} and positive net P&L"
+        )
+    else:
+        status = "VERIFIED"
+        reason = "Positive out-of-sample expectancy verified"
+
+    return {
+        "passed": status == "VERIFIED",
+        "status": status,
+        "symbol": symbol.strip().upper().partition(" ")[0],
+        "profit_factor": pf,
+        "net_pnl": net_pnl,
+        "trades": trades,
+        "win_rate": float(oos.get("win_rate") or 0.0),
+        "reason": reason,
+    }
 
 
 def generate_readiness_backtest_report(symbols: list[str] | None = None) -> dict:
@@ -541,18 +554,15 @@ def generate_readiness_backtest_report(symbols: list[str] | None = None) -> dict
     for sym in symbols_to_run:
         res = run_walk_forward_backtest(sym, days=45, train_days=14, test_days=7)
         report_data["symbols"][sym] = res
-        oos = res.get("walk_forward_out_of_sample", {})
-        pf = float(oos.get("profit_factor") or 0.0)
-        pnl = float(oos.get("net_pnl_rupees") or 0.0)
-        trades = int(oos.get("total_trades") or 0)
-        wr = float(oos.get("win_rate") or 0.0)
+        evidence = verify_positive_expectancy(sym, replay_result=res)
         report_data["overall_expectancy_summary"][sym] = {
-            "status": res.get("status"),
-            "profit_factor": pf,
-            "net_pnl": pnl,
-            "win_rate": wr,
-            "trades": trades,
-            "positive_expectancy": bool(res.get("status") == "COMPLETED" and pf >= 1.0 and pnl > 0 and trades >= 3),
+            "status": evidence["status"],
+            "profit_factor": evidence["profit_factor"],
+            "net_pnl": evidence["net_pnl"],
+            "win_rate": evidence["win_rate"],
+            "trades": evidence["trades"],
+            "positive_expectancy": evidence["passed"],
+            "reason": evidence["reason"],
         }
 
     report_dir = Path("docs/reports")
@@ -578,14 +588,14 @@ def generate_readiness_backtest_report(symbols: list[str] | None = None) -> dict
         pf = sum_data.get("profit_factor", 0.0)
         pnl = sum_data.get("net_pnl", 0.0)
         status = sum_data.get("status", "UNKNOWN")
-        verified = "✅ PASS" if sum_data.get("positive_expectancy") else "⚠️ INSUFFICIENT DATA / NEGATIVE"
+        verified = "✅ PASS" if sum_data.get("positive_expectancy") else "BLOCKED"
         lines.append(
             f"| {sym} | {status} | {scans} | {trades} | {wr:.1%} | {pf:.2f} | ₹{pnl:,.2f} | {verified} |"
         )
     lines.append("")
     lines.append("## Methodology")
     lines.append("- Realistic retail transaction costs included (STT/CTT, turnover charges, GST, SEBI fee, stamp duty).")
-    lines.append("- Slippage modeled at 0.5% premium friction.")
+    lines.append("- Synthetic option exits model 0.5% slippage. Proxy results cannot qualify a live strategy.")
     lines.append("- Rolling 14-day in-sample training window with 7-day out-of-sample forward test step.")
     lines.append("")
 
@@ -626,6 +636,8 @@ def main():
     base = res["baseline_default_constants"]
     print(f"  Walk-Forward OOS Trades  : {oos['total_trades']:<4} | Win Rate: {oos['win_rate']:.1%} | Net P&L: INR {oos['net_pnl_rupees']:>10,.2f} | PF: {oos['profit_factor']:.2f}")
     print(f"  Baseline (Fixed 1.5/2.0) : {base['total_trades']:<4} | Win Rate: {base['win_rate']:.1%} | Net P&L: INR {base['net_pnl_rupees']:>10,.2f} | PF: {base['profit_factor']:.2f}")
+    evidence = verify_positive_expectancy(args.symbol, replay_result=res)
+    print(f"  Entry Evidence           : {evidence['status']} ({evidence['reason']})")
     print("=" * 78)
 
     print("\n  Window Breakdown:")

@@ -289,12 +289,14 @@ def authorize_broker_execution(
                 config_snapshot=config,
             )
 
+    # The option-premium replay cannot qualify StockFut trades. StockFut uses its
+    # own strategy, contract, and portfolio preflights as well as the gates above.
+    if operation == "ENTRY" and not is_stockfut:
         # ── Walk-Forward Positive Expectancy Gate ─────────────────────────
         try:
             from src.engine.replay_backtester import verify_positive_expectancy
             exp_check = verify_positive_expectancy(symbol)
-            # If backtested with sufficient trades and fails positive expectancy, block live entry
-            if exp_check.get("trades", 0) >= 3 and not exp_check.get("passed"):
+            if exp_check.get("passed") is not True:
                 return ExecutionAuthorization(
                     is_authorized=False,
                     is_shadow=False,

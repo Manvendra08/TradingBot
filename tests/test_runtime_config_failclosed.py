@@ -35,3 +35,21 @@ def test_load_runtime_config_missing_file_returns_fail_closed_defaults(tmp_path,
     assert cfg["live_enabled_broker_symbols"] == []
     assert cfg["paper_enabled_symbols"] == []
 
+
+def test_retired_utilization_setting_is_ignored_without_changing_broker_flags(tmp_path, monkeypatch):
+    config_file = tmp_path / "runtime_config.json"
+    config_file.write_text(json.dumps({
+        "live_max_capital_utilisation_pct": 80,
+        "live_broker_disabled": False,
+        "live_shadow_mode": False,
+        "trading_paused": False,
+    }), encoding="utf-8")
+    monkeypatch.setattr("config.runtime_config.RUNTIME_CONFIG_PATH", config_file)
+
+    config = load_runtime_config()
+    assert "live_max_capital_utilisation_pct" not in config
+    save_runtime_config(config)
+    saved = json.loads(config_file.read_text(encoding="utf-8"))
+    assert "live_max_capital_utilisation_pct" not in saved
+    assert saved["live_broker_disabled"] is saved["live_shadow_mode"] is saved["trading_paused"] is False
+

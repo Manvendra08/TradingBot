@@ -29,7 +29,7 @@ import json
 import logging
 import sqlite3
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -1816,28 +1816,11 @@ def _calc_transaction_costs(
     lot_size: int,
     lots: int,
     symbol: str = "",
+    *,
+    entry_date: date | None = None,
+    exit_date: date | None = None,
 ) -> float:
-    """
-    Return total round-trip transaction costs in ₹ for one closed trade.
-
-    Realistic Indian retail cost model (Zerodha/NSE/MCX standard):
-      - Brokerage: ₹20 per executed order (round-trip = ₹40 flat)
-      - STT / CTT:
-          - Index options: 0.0625% on both legs (or 0.1% on sell-side premium turnover)
-          - Stock options: 0.0625% on sell-side premium turnover
-          - MCX commodity options: 0.05% CTT on sell-side premium turnover
-          - MCX commodity futures: 0.01% CTT on sell-side notional turnover
-          - NSE index futures: 0.0125% STT on sell-side notional turnover
-          - Stock futures: 0.02% STT on sell-side notional turnover
-      - Exchange Transaction Charges:
-          - Options: 0.05% (0.0005) on round-trip premium turnover
-          - Futures: 0.0019% (0.000019) on round-trip notional turnover
-      - SEBI Turnover Charges: ₹10 per crore (0.000001) on total turnover
-      - Stamp Duty:
-          - Options (buy leg only): 0.003% (0.00003) on buy premium turnover
-          - Futures (buy leg only): 0.002% (0.00002) on buy notional turnover
-      - GST: 18% on (Brokerage + Exchange Charges + SEBI Charges)
-    """
+    """Delegate transaction cost estimates to the centralized accounting engine."""
     from src.engine.accounting import calculate_transaction_costs
 
     return calculate_transaction_costs(
@@ -1850,6 +1833,8 @@ def _calc_transaction_costs(
         lot_size=lot_size,
         lots=lots,
         symbol=symbol,
+        entry_date=entry_date,
+        exit_date=exit_date,
     )
 
 
@@ -3160,6 +3145,18 @@ def close_book(
         # fall back to caller-supplied total_pnl otherwise.
         book_pnl = computed_pnl if computed_pnl is not None else (total_pnl if total_pnl is not None else 0.0)
 
+        # The defined-risk payoff bound applies to gross P&L. Fees still apply
+        # when a book closes at its maximum loss.
+        if is_defined_risk and max_loss_pts > 0 and legs_by_id:
+            base_lots = min(int(l.get("lots") or 1) for l in legs_by_id.values())
+            physical_max_rupees = max_loss_pts * lot_size * base_lots
+            if book_pnl < -physical_max_rupees:
+                log.warning(
+                    "close_book: book %s gross loss %.2f exceeds physical max loss %.2f (structure=%s, max_loss=%.2f pts) — clamping",
+                    book_id, book_pnl, physical_max_rupees, struct, max_loss_pts,
+                )
+                book_pnl = -physical_max_rupees
+
         # Deduct transaction costs so multileg P&L is net of brokerage, STT, and exchange fees
         entry_und_val = float(trade["entry_underlying"] or exit_underlying or 0.0)
         exit_und_val = float(exit_underlying or entry_und_val or 0.0)
@@ -3191,17 +3188,6 @@ def close_book(
                     symbol=symbol,
                 )
             book_pnl = float(book_pnl) - total_tx_costs
-
-        # Post-fee clamp for defined-risk multi-leg strategies to prevent impossible net losses
-        if is_defined_risk and max_loss_pts > 0 and legs_by_id:
-            base_lots = min((int(l.get("lots") or 1) for l in legs_by_id.values()), default=1)
-            physical_max_rupees = max_loss_pts * lot_size * base_lots
-            if float(book_pnl) < -physical_max_rupees:
-                log.warning(
-                    "close_book: book %s net loss %.2f exceeds physical max loss %.2f (structure=%s, max_loss=%.2f pts) — clamping",
-                    book_id, float(book_pnl), physical_max_rupees, struct, max_loss_pts,
-                )
-                book_pnl = -physical_max_rupees
 
         trade_sql = (
             "UPDATE multi_leg_trades SET closed_at=?, status=?, reason=?, exit_reason=?, "

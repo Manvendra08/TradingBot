@@ -1,9 +1,12 @@
+from datetime import date
+
 import sys
 import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from src.engine.accounting import (
     calculate_leg_pnl,
+    calculate_single_trade_pnl,
     calculate_transaction_costs,
     calculate_book_pnl,
 )
@@ -63,19 +66,7 @@ def test_calculate_transaction_costs_options():
         lots=2,
         symbol='NIFTY',
     )
-    entry_to = 200.0 * 25 * 2   # 10,000
-    exit_to = 210.0 * 25 * 2    # 10,500
-    tot_to = entry_to + exit_to # 20,500
-    sell_to = entry_to
-    buy_to = exit_to
-    stt = tot_to * 0.000625     # 12.8125
-    exch = tot_to * 0.0005      # 10.25
-    brokerage = 40.0
-    sebi = tot_to * 0.000001    # 0.0205
-    stamp = buy_to * 0.00003    # 0.315
-    gst = (brokerage + exch + sebi) * 0.18 # 9.04869
-    expected_nifty = round(brokerage + stt + exch + sebi + stamp + gst, 2)
-    assert cost_nifty_sell == expected_nifty
+    assert cost_nifty_sell == 71.13
 
     # 2. Stock Option (RELIANCE) BUY side
     cost_rel_buy = calculate_transaction_costs(
@@ -89,19 +80,7 @@ def test_calculate_transaction_costs_options():
         lots=1,
         symbol='RELIANCE',
     )
-    entry_to = 1000.0 * 50 * 1  # 50,000
-    exit_to = 950.0 * 50 * 1   # 47,500
-    tot_to = entry_to + exit_to # 97,500
-    sell_to = exit_to
-    buy_to = entry_to
-    stt = sell_to * 0.000625    # 29.6875
-    exch = tot_to * 0.0005      # 48.75
-    brokerage = 40.0
-    sebi = tot_to * 0.000001    # 0.0975
-    stamp = buy_to * 0.00003    # 1.5
-    gst = (brokerage + exch + sebi) * 0.18 # 15.99255
-    expected_rel = round(brokerage + stt + exch + sebi + stamp + gst, 2)
-    assert cost_rel_buy == expected_rel
+    assert cost_rel_buy == 160.94
 
 
 def test_calculate_transaction_costs_futures_and_mcx():
@@ -118,19 +97,7 @@ def test_calculate_transaction_costs_futures_and_mcx():
         lots=2,
         symbol='NIFTY',
     )
-    entry_to = 22000.0 * 25 * 2 # 1,100,000
-    exit_to = 22100.0 * 25 * 2  # 1,105,000
-    tot_to = entry_to + exit_to # 2,205,000
-    sell_to = entry_to
-    buy_to = exit_to
-    stt = sell_to * 0.000125    # 137.5
-    exch = tot_to * 0.000019   # 41.895
-    brokerage = 40.0
-    sebi = tot_to * 0.000001    # 2.205
-    stamp = buy_to * 0.00002    # 22.1
-    gst = (brokerage + exch + sebi) * 0.18 # 15.138
-    expected_fut = round(brokerage + stt + exch + sebi + stamp + gst, 2)
-    assert cost_fut_sell == expected_fut
+    assert cost_fut_sell == 669.52
 
     # 2. MCX Commodity Option (NATURALGAS)
     cost_mcx_opt = calculate_transaction_costs(
@@ -144,19 +111,7 @@ def test_calculate_transaction_costs_futures_and_mcx():
         lots=1,
         symbol='NATURALGAS',
     )
-    entry_to = 500.0 * 250 * 1  # 125,000
-    exit_to = 520.0 * 250 * 1   # 130,000
-    tot_to = entry_to + exit_to # 255,000
-    sell_to = entry_to          # 125,000
-    buy_to = exit_to           # 130,000
-    stt = sell_to * 0.0005      # 62.5
-    exch = tot_to * 0.0005      # 127.5
-    brokerage = 40.0
-    sebi = tot_to * 0.000001    # 0.255
-    stamp = buy_to * 0.00003    # 3.9
-    gst = (brokerage + exch + sebi) * 0.18 # 30.1959
-    expected_mcx_opt = round(brokerage + stt + exch + sebi + stamp + gst, 2)
-    assert cost_mcx_opt == expected_mcx_opt
+    assert cost_mcx_opt == 239.68
 
     # 3. MCX Commodity Futures (CRUDEOIL) SELL side
     cost_mcx_fut = calculate_transaction_costs(
@@ -170,19 +125,47 @@ def test_calculate_transaction_costs_futures_and_mcx():
         lots=1,
         symbol='CRUDEOIL',
     )
-    entry_to = 6000.0 * 100 * 1 # 600,000
-    exit_to = 5900.0 * 100 * 1  # 590,000
-    tot_to = entry_to + exit_to # 1,190,000
-    sell_to = entry_to          # 600,000
-    buy_to = exit_to           # 590,000
-    stt = sell_to * 0.0001      # 60.0 (CTT)
-    exch = tot_to * 0.000019   # 22.61
-    brokerage = 40.0
-    sebi = tot_to * 0.000001    # 1.19
-    stamp = buy_to * 0.00002    # 11.8
-    gst = (brokerage + exch + sebi) * 0.18 # 11.484
-    expected_mcx_fut = round(brokerage + stt + exch + sebi + stamp + gst, 2)
-    assert cost_mcx_fut == expected_mcx_fut
+    assert cost_mcx_fut == 149.89
+
+
+def test_zerodha_published_nse_option_charge_example():
+    # Uses the rates published at https://zerodha.com/charges/.
+    # Per-trade estimates retain fractional STT instead of contract-note rounding.
+    assert calculate_transaction_costs(
+        "CE", "BUY", 150, 0, 165, 0, 65, 10, "NIFTY"
+    ) == 297.08
+
+
+def test_zerodha_brokerage_calculator_mcx_futures_example():
+    # Default MCX futures example at https://zerodha.com/brokerage-calculator/.
+    assert calculate_transaction_costs(
+        "FUT", "BUY", 0, 250, 0, 252, 1000, 1, "NATURALGAS"
+    ) == 90.43
+
+
+def test_stock_futures_side_aliases_use_date_of_sell_and_per_order_brokerage():
+    dates = {"entry_date": date(2026, 3, 31), "exit_date": date(2026, 4, 1)}
+    for side in ("LONG", "BUY"):
+        assert calculate_transaction_costs("FUT", side, 0, 100, 0, 200, 10, 1, "TCS", **dates) == 2.15
+    for side in ("SHORT", "SELL"):
+        assert calculate_transaction_costs("FUT", side, 0, 100, 0, 200, 10, 1, "TCS", **dates) == 1.37
+
+
+def test_index_settlement_charges_intrinsic_stt_only_for_exercise():
+    # No second market trade. ITM longs pay STT on intrinsic value, ITM shorts
+    # already paid on the sale premium, and OTM expires with entry fees only.
+    assert calculate_transaction_costs(
+        "CE", "BUY", 100, 0, 999, 0, 50, 1, "NIFTY", settlement_intrinsic=300,
+    ) == 71.95
+    assert calculate_transaction_costs(
+        "CE", "SELL", 100, 0, 999, 0, 50, 1, "NIFTY", settlement_intrinsic=300,
+    ) == 56.80
+    assert calculate_transaction_costs(
+        "CE", "BUY", 100, 0, 999, 0, 50, 1, "NIFTY", settlement_intrinsic=0,
+    ) == 25.85
+    assert calculate_single_trade_pnl(
+        "CE", "BUY", 0, 0, 100, 999, 1, 50, "NIFTY", settlement_intrinsic=300,
+    ) == (200.0, 10_000.0, 9_928.05, 71.95)
 
 
 def test_calculate_book_pnl_single_and_multi_leg():
@@ -312,12 +295,12 @@ def test_calculate_book_pnl_immutability():
 
 def test_calculate_book_pnl_premium_fallbacks_and_costs():
     """Verify current_premium and entry_premium fallback paths for OPEN/CLOSED legs and transaction deduction."""
-    # Stock futures costs (stock STT rate 0.02%)
+    # Stock futures costs (sell-side STT rate 0.05%)
     c_stock_fut = calculate_transaction_costs(
         option_type='FUT', side='SELL', entry_premium=0, entry_underlying=1000,
         exit_premium=0, exit_underlying=1050, lot_size=100, lots=1, symbol='TCS'
     )
-    assert c_stock_fut == 74.14
+    assert c_stock_fut == 103.97
 
     # Closed leg with current_premium fallback
     legs_cl_cp = [{'side': 'SELL', 'entry_premium': 100, 'current_premium': 80, 'status': 'CLOSED'}]
@@ -342,7 +325,7 @@ def test_calculate_book_pnl_premium_fallbacks_and_costs():
     # Deduct transaction costs
     legs_tx = [{'side': 'BUY', 'option_type': 'CE', 'entry_premium': 100, 'cmp': 110, 'status': 'OPEN'}]
     net_pnl, _ = calculate_book_pnl(legs_tx, lot_size=25, symbol='NIFTY', deduct_transaction_costs=True)
-    assert net_pnl == 196.34
+    assert net_pnl == 196.39
 
 
 if __name__ == '__main__':

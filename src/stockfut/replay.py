@@ -269,6 +269,8 @@ class ReplayEngine:
             lot_size=size,
             lots=pos_lots,
             symbol=sym,
+            entry_date=date.fromisoformat(pos["entry_date"]),
+            exit_date=date.fromisoformat(exit_date),
         )
         net_pnl = gross_pnl - tx
         initial_risk = pos["sl_distance"] * size * pos_lots
