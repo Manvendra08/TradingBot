@@ -1583,7 +1583,7 @@ def _attempt_new_live_entry(
     auth = authorize_broker_execution(symbol, operation="ENTRY", scan_context=scan_context)
     is_shadow = getattr(auth, "is_shadow", False)
     if not auth.is_authorized and not is_shadow:
-        log.debug("[multileg-live] %s: broker authorization gate failed for new entry — %s", symbol, auth.reason)
+        log.info("[multileg-live] %s: broker authorization gate failed for new entry — %s", symbol, auth.reason)
         return {
             "action": "SKIPPED_BROKER_DISABLED",
             "reason": auth.reason,

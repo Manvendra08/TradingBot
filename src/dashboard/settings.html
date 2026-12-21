@@ -1951,6 +1951,16 @@
                     <p style="font-size:12px; color:var(--text-dim); margin-bottom:16px; line-height:1.4;">
                         Configure which strategies run on each symbol and where orders route (e.g., <strong>BANKNIFTY</strong> → Multi-Leg + TFSS on <em>Broker Only</em>; <strong>NIFTY</strong> → Multi-Leg only on <em>Paper Only</em>).
                     </p>
+                    <div class="switch-group" style="margin-bottom:16px; padding:12px 14px; border:1px solid var(--border); border-radius:8px; background:var(--surface-2, transparent);">
+                        <div class="switch-label">
+                            <span>Focused Strategy Entries Only</span>
+                            <span class="switch-sub">When ON, overrides this table to allow new entries only for <strong>STOCKFUT</strong>, <strong>NATURALGAS / NG_EVENT</strong>, and credit spreads / Iron Condor / Jade Lizard on <strong>NIFTY</strong> &amp; <strong>SENSEX</strong>. Keep OFF to follow this table exactly.</span>
+                        </div>
+                        <label class="switch">
+                            <input type="checkbox" id="sett-focused-strategy-entries" />
+                            <span class="slider"></span>
+                        </label>
+                    </div>
                     <div style="overflow-x:auto;">
                         <table style="width:100%; border-collapse:collapse; font-size:12px;">
                             <thead>
@@ -3368,6 +3378,9 @@
                 document.getElementById("sett-enable-ng-parity")
                     .checked !==
                 (runtimeConfig.enable_ng_parity_trades !== false) ||
+                document.getElementById("sett-focused-strategy-entries")
+                    .checked !==
+                (runtimeConfig.focused_strategy_entries === true) ||
                 document.getElementById("sett-gemini-spark-enabled")
                     .checked !==
                 (runtimeConfig.gemini_spark_feed_enabled !== false) ||
@@ -3892,6 +3905,13 @@
                         enableNgParityCheckbox.checked =
                             data.enable_ng_parity_trades !== false;
 
+                    const focusedEntriesCheckbox = document.getElementById(
+                        "sett-focused-strategy-entries",
+                    );
+                    if (focusedEntriesCheckbox)
+                        focusedEntriesCheckbox.checked =
+                            data.focused_strategy_entries === true;
+
                     const enableGeminiSparkCheckbox = document.getElementById(
                         "sett-gemini-spark-enabled",
                     );
@@ -4116,6 +4136,9 @@
                 ).checked,
                 enable_ng_parity_trades: document.getElementById(
                     "sett-enable-ng-parity",
+                ).checked,
+                focused_strategy_entries: document.getElementById(
+                    "sett-focused-strategy-entries",
                 ).checked,
                 gemini_spark_feed_enabled: document.getElementById(
                     "sett-gemini-spark-enabled",
