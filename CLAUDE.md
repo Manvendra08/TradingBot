@@ -39,23 +39,23 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - **Ops Agent Daemon:** `python ops_agent.py`
 
 ### Production Server (Oracle Cloud Infrastructure — OCI)
-- **Host:** `137.23.58.212` | **User:** `ubuntu` | **Key:** `~/.ssh/id_ed25519`
-- **App Directory:** `/home/ubuntu/nsebot` | **Virtualenv:** `/home/ubuntu/nsebot/.venv`
+- **Host:** `<OCI_HOST>` | **User:** `<SSH_USER>` | **Key:** `<SSH_KEY>` (keep real values in local `~/.ssh/config`, never in git)
+- **App Directory:** `<APP_DIR>` | **Virtualenv:** `<APP_DIR>/.venv`
 - **Deploy & Restart Services from Local:**
   ```bash
-  ssh -i ~/.ssh/id_ed25519 ubuntu@137.23.58.212 "cd /home/ubuntu/nsebot && git pull origin dev && sudo systemctl restart nsebot.service nsebot-dashboard.service"
+  ssh nsebot-oci "cd <APP_DIR> && git pull origin dev && sudo systemctl restart nsebot.service nsebot-dashboard.service"
   ```
 - **Service Status & Health:**
   ```bash
-  ssh -i ~/.ssh/id_ed25519 ubuntu@137.23.58.212 "sudo systemctl status nsebot.service nsebot-dashboard.service --no-pager"
+  ssh nsebot-oci "sudo systemctl status nsebot.service nsebot-dashboard.service --no-pager"
   ```
 - **Tail Engine Logs:**
   ```bash
-  ssh -i ~/.ssh/id_ed25519 ubuntu@137.23.58.212 "sudo journalctl -u nsebot.service -f"
+  ssh nsebot-oci "sudo journalctl -u nsebot.service -f"
   ```
 - **Tail Dashboard Logs:**
   ```bash
-  ssh -i ~/.ssh/id_ed25519 ubuntu@137.23.58.212 "sudo journalctl -u nsebot-dashboard.service -f"
+  ssh nsebot-oci "sudo journalctl -u nsebot-dashboard.service -f"
   ```
 
 ### Testing Commands

@@ -135,29 +135,29 @@ Open in your browser:
 The bot runs 24/7 in production on an **Oracle Cloud Infrastructure (OCI)** Ubuntu instance managed via `systemd`.
 
 ### Server Specifications & Access
-- **Host IP:** `137.23.58.212` (Hostname: `nsebot`)
-- **User:** `ubuntu`
-- **SSH Key:** `~/.ssh/id_ed25519`
-- **Application Directory:** `/home/ubuntu/nsebot`
-- **Python Environment:** `/home/ubuntu/nsebot/.venv`
+- **Host IP:** `<OCI_HOST>` (keep real IP/user/key in local `~/.ssh/config`)
+- **User:** `<SSH_USER>`
+- **SSH Key:** `<SSH_KEY>`
+- **Application Directory:** `<APP_DIR>`
+- **Python Environment:** `<APP_DIR>/.venv`
 
 ### Systemd Services
 
 | Service Name | Description | Command |
 |---|---|---|
-| `nsebot.service` | Trading scheduler, option-chain fetcher & execution engine | `/home/ubuntu/nsebot/.venv/bin/python3 main.py` |
-| `nsebot-dashboard.service` | FastAPI Web Dashboard server (Port 8080) | `/home/ubuntu/nsebot/.venv/bin/python3 dashboard_server.py` |
+| `nsebot.service` | Trading scheduler, option-chain fetcher & execution engine | `<APP_DIR>/.venv/bin/python3 main.py` |
+| `nsebot-dashboard.service` | FastAPI Web Dashboard server (Port 8080) | `<APP_DIR>/.venv/bin/python3 dashboard_server.py` |
 
 ### Production Management Commands
 
 **Connect via SSH:**
 ```bash
-ssh -i ~/.ssh/id_ed25519 ubuntu@137.23.58.212
+ssh <SSH_USER>@<OCI_HOST>
 ```
 
 **Deploy Latest Changes (from local or GitHub):**
 ```bash
-ssh -i ~/.ssh/id_ed25519 ubuntu@137.23.58.212 "cd /home/ubuntu/nsebot && git pull origin dev && sudo systemctl restart nsebot.service nsebot-dashboard.service"
+ssh <SSH_USER>@<OCI_HOST> "cd <APP_DIR> && git pull origin dev && sudo systemctl restart nsebot.service nsebot-dashboard.service"
 ```
 
 **Check Service Status:**

@@ -179,8 +179,14 @@ def authenticate(credentials: HTTPBasicCredentials = Depends(security)):
 
     from config.settings import DASHBOARD_PASSWORD, DASHBOARD_USERNAME
 
-    correct_username = secrets.compare_digest(credentials.username or "", DASHBOARD_USERNAME or "")
-    correct_password = secrets.compare_digest(credentials.password or "", DASHBOARD_PASSWORD or "")
+    if not DASHBOARD_USERNAME or not DASHBOARD_PASSWORD:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Dashboard credentials are not configured",
+        )
+
+    correct_username = secrets.compare_digest(credentials.username or "", DASHBOARD_USERNAME)
+    correct_password = secrets.compare_digest(credentials.password or "", DASHBOARD_PASSWORD)
     if not (correct_username and correct_password):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -236,14 +242,17 @@ class GracefulDisconnectMiddleware:
 
 app.add_middleware(GracefulDisconnectMiddleware)
 
-from starlette.middleware.cors import CORSMiddleware
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Same-origin dashboard needs no wildcard CORS; allow explicit origins only via env if needed
+_cors_origins = [o.strip() for o in os.environ.get("DASHBOARD_CORS_ORIGINS", "").split(",") if o.strip()]
+if _cors_origins:
+    from starlette.middleware.cors import CORSMiddleware
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
 
 try:
@@ -4886,11 +4895,14 @@ async def trigger_auto_login(data: dict = {}):
 
 
 @app.post("/internal/reauth")
-async def internal_reauth():
+async def internal_reauth(request: Request):
     """
     Internal endpoint for ops_agent.py to trigger Shoonya re-authentication.
-    No authentication required (internal network only).
+    Enforces loopback-only client address.
     """
+    client_host = request.client.host if request.client else ""
+    if client_host not in ("127.0.0.1", "::1"):
+        raise HTTPException(status_code=403, detail="Loopback only")
     try:
         from src.fetchers.shoonya_fetcher import get_shoonya_fetcher
         from src.fetchers.shoonya_ip_guard import reset_shoonya_ip_skip
@@ -6942,10 +6954,12 @@ def _supervise_ops_agent():
 @app.get("/v1/models")
 async def list_v1_models(request: Request):
     """Return available Antigravity models in standard OpenAI format."""
+    import secrets
+
     auth_header = request.headers.get("authorization", "")
     token = auth_header.replace("Bearer ", "").strip() if auth_header.startswith("Bearer ") else ""
-    expected_key = os.environ.get("ANTIGRAVITY_GATEWAY_KEY", "sk-antigravity-gateway-manav-2026")
-    if token != expected_key:
+    expected_key = os.environ.get("ANTIGRAVITY_GATEWAY_KEY", "")
+    if not expected_key or not secrets.compare_digest(token, expected_key):
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
     return {
@@ -6965,10 +6979,12 @@ async def chat_completions(request: Request):
     OpenAI-compatible /v1/chat/completions proxy to Antigravity Cloud Code.
     Does NOT affect NSEBOT internal execution, shares thread-safe AntigravityClient.
     """
+    import secrets
+
     auth_header = request.headers.get("authorization", "")
     token = auth_header.replace("Bearer ", "").strip() if auth_header.startswith("Bearer ") else ""
-    expected_key = os.environ.get("ANTIGRAVITY_GATEWAY_KEY", "sk-antigravity-gateway-manav-2026")
-    if token != expected_key:
+    expected_key = os.environ.get("ANTIGRAVITY_GATEWAY_KEY", "")
+    if not expected_key or not secrets.compare_digest(token, expected_key):
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
     try:

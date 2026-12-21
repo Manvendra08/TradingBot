@@ -144,6 +144,6 @@ Every 15m  ──► Position Reconciliation & Exit Evaluation (`job_stockfut_re
   - `/futpositions`: Displays current active stock futures positions, P&L, and trailing stop levels.
   - `/futwatchlist`: Shows armed setups waiting for tomorrow's open.
 - **Web Cockpit:**
-  - URL: `http://localhost:8080/futures` (OCI: `http://137.23.58.212:8080/futures`).
+  - URL: `http://localhost:8080/futures` (OCI: `http://<OCI_HOST>:8080/futures` via SSH tunnel).
   - `⚡ Run Scan` button: Triggers immediate scan via `POST /api/futures/scan`.
   - Settings: Toggle Stock Futures module paper or broker trade execution via `/settings`.

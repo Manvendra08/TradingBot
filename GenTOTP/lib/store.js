@@ -20,7 +20,8 @@ const AccountStore = (() => {
   // ---------------------------------------------------------------------------
   // Folder-level persistent JSON sync (Zero-Config cross-browser loading)
   // ---------------------------------------------------------------------------
-  async function seedFromLocalFolder(masterPw = "12345678") {
+  async function seedFromLocalFolder(masterPw = "") {
+    if (!masterPw) return false;
     try {
       const url = chrome.runtime.getURL("vault_data.json");
       const resp = await fetch(url);

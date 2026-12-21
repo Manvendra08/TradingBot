@@ -26,6 +26,7 @@ data/.fernet_key
 .fernet_key
 config/antigravity_token.json
 *antigravity_token*.json
+GenTOTP/vault_data.json
 
 # SQLite database (local data — don't commit)
 data/*.db

@@ -49,7 +49,7 @@
   - Trade duration tracking (human-readable format)
   - Responsive design (desktop/tablet/mobile)
 - Production Cloud Host (OCI):
-  - Oracle Cloud Infrastructure Ubuntu instance `137.23.58.212` (user `ubuntu`, hostname `nsebot`)
+  - Oracle Cloud Infrastructure Ubuntu instance (`<OCI_HOST>`, configured locally via SSH config / env — never commit host IPs)
   - Continuous execution managed via systemd: `nsebot.service` (scheduler & engine) and `nsebot-dashboard.service` (dashboard on port 8080)
   - Fast-forward remote deployment via `git pull origin dev` + `sudo systemctl restart nsebot.service nsebot-dashboard.service`
   - Automated weekend guards: Token expiry alerts and 23:56 PM IST database backups automatically silenced on Saturdays & Sundays. Paper and shadow trades decoupled from live broker alert counts.
@@ -177,7 +177,7 @@ Follow below instructions before starting work:
   5. *Friday Exits:* Mandatory square-off is executed between 15:35–15:40 IST (NSE F&O close; 23:25–23:30 MCX) to avoid weekend gap risks.
   6. *Daily Loss Cap:* Natural Gas blocks new entries for the day after 5 SL hits.
 - **Top Heavyweights Net Impact & Contributors Parity:** [heavyweight_digest.py](file:///c:/Users/manve/VibeProjects/NSEBOT/src/alerts/heavyweight_digest.py) generates a single consolidated 3-index Telegram alert per scan during market hours (09:15–15:40 IST). Parity maintained with the Contributors page on the FastAPI dashboard.
-- **OCI Production Cloud Architecture:** Running 24/7 on Ubuntu instance `137.23.58.212` (`nsebot`) via dual systemd units: `nsebot.service` (trading scheduler/engine) and `nsebot-dashboard.service` (dashboard server). Remote updates are deployed via `git pull origin dev` followed by service restarts.
+- **OCI Production Cloud Architecture:** Running 24/7 on a private Ubuntu OCI instance (`<OCI_HOST>`) via dual systemd units: `nsebot.service` (trading scheduler/engine) and `nsebot-dashboard.service` (dashboard server). Remote updates are deployed via `git pull origin dev` followed by service restarts.
 - **ML Predictor Quality Gate & Retraining Loop:** Configured with `ml_predictor_mode = shadow` in `data/runtime_config.json`. The sample qualification threshold is set to `MIN_SAMPLES_FOR_LIVE = 250` (samples > 200, CV AUC > 0.68). Multi-leg trade closures (`close_book()` in [schema.py](file:///c:/Users/manve/VibeProjects/NSEBOT/src/models/schema.py)) automatically trigger model retraining events.
 - **Natural Gas EIA Macro Stance Dynamic Override:** While weekly EIA storage stance (`BULLISH_TIGHTENING` / `BEARISH_LOOSENING`) provides macro direction in [ng_momentum_strategy.py](file:///c:/Users/manve/VibeProjects/NSEBOT/src/engine/ng_momentum_strategy.py), intraday price trend (NYMEX 1H breakdown) and OI conviction (`Call Writing`, `Short Buildup`) override stale EIA bias to permit short momentum entries.
 - **Shadow Mode Pipeline Decoupling:** [pipeline.py](file:///c:/Users/manve/VibeProjects/NSEBOT/src/engine/pipeline.py) invokes live shadow trading when `live_shadow_mode=True`, completely decoupled from whether live broker order execution (`is_broker_trade_enabled()`) is enabled.
