@@ -128,7 +128,16 @@ def _ensure_kite_health() -> None:
         kite_health_cache.put("session_ok", True, KITE_HEALTH_TTL_S)
     except Exception:
         kite_health_cache.invalidate("session_ok")
-        log.warning("Kite session unavailable. Check Kite status in the Broker Console.")
+        try:
+            from src.services.zerodha_auto_login import auto_login_kite
+            result = auto_login_kite(force=False)
+            if result.get("success"):
+                kite_health_cache.put("session_ok", True, KITE_HEALTH_TTL_S)
+            else:
+                log.warning("Kite auto-login failed: %s", result.get("message", ""))
+        except Exception:
+            kite_health_cache.invalidate("session_ok")
+            log.exception("Kite connectivity check failed")
 
 
 def _ensure_shoonya_session() -> None:

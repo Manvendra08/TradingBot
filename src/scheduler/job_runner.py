@@ -77,6 +77,22 @@ def _run_kite_premarket_tasks(run_date: str, scheduled_time: str) -> None:
         report("API key missing. Open Broker Console → Change Credentials.", "Waiting for Kite setup")
         return
 
+    # 1. Trigger headless Kite TOTP auto-login when user_id is configured
+    kite_login_msg = None
+    if broker_config.get("user_id"):
+        log.info("[scheduler] Pre-market: triggering headless Kite auto-login (%s IST)", scheduled_time)
+        try:
+            from src.services.zerodha_auto_login import auto_login_kite
+
+            result = auto_login_kite(force=True)
+            if result.get("success"):
+                kite_login_msg = result.get("message", "OK")
+                log.info("[scheduler] Kite auto-login: %s", kite_login_msg)
+            else:
+                log.warning("[scheduler] Kite auto-login failed: %s", result.get("message", "unknown error"))
+        except Exception as exc:
+            log.error("[scheduler] Kite auto-login exception: %s", exc)
+
     reminded = False
     while True:
         try:
@@ -85,7 +101,8 @@ def _run_kite_premarket_tasks(run_date: str, scheduled_time: str) -> None:
                 counts = {segment: len(data_client.get_instruments(segment, force_refresh=True))
                           for segment in ("MCX", "NFO", "BFO")}
                 catalog_status = ", ".join(f"{segment} {count}" for segment, count in counts.items())
-                report("Session verified", f"Instruments available (live or cached): {catalog_status}")
+                status_label = f"OK ({kite_login_msg})" if kite_login_msg else "Session verified"
+                report(status_label, f"Instruments available (live or cached): {catalog_status}")
                 return
         except Exception:
             log.exception("[scheduler] Pre-market Kite readiness check failed")
@@ -192,11 +209,19 @@ def run_with_timeout(func, timeout: int = 600, *args, **kwargs) -> bool:
         # back to a daemon thread in that case to avoid child-process spawn
         # errors and resource-handle leaks during tests.
         use_process = True
-        try:
-            import pickle
-            pickle.dumps(func)
-        except Exception:
+        # Avoid fork() deadlocks in multithreaded Linux processes (inherited
+        # urllib3/logging/sqlite locks cause 20s TimeoutErrors in child fetchers).
+        if (
+            threading.active_count() > 1
+            and multiprocessing.get_start_method(allow_none=True) in (None, "fork")
+        ):
             use_process = False
+        if use_process:
+            try:
+                import pickle
+                pickle.dumps(func)
+            except Exception:
+                use_process = False
 
         if use_process:
             p = multiprocessing.Process(
@@ -1876,7 +1901,13 @@ def start_scheduler(immediate: bool = False):
                 if get_kite_client():
                     log.info("[scheduler] Kite session OK")
                 else:
-                    log.info("[scheduler] Kite session unavailable. Check the Broker Console.")
+                    log.info("[scheduler] Kite session not active — triggering headless auto-login...")
+                    from src.services.zerodha_auto_login import auto_login_kite
+                    result = auto_login_kite(force=False)
+                    if result.get("success"):
+                        log.info("[scheduler] Kite auto-login: %s", result.get("message", "OK"))
+                    else:
+                        log.warning("[scheduler] Kite auto-login skipped/failed: %s", result.get("message", ""))
         except Exception as e:
             log.warning("[scheduler] Kite auth error: %s", e)
 
