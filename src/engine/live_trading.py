@@ -217,6 +217,7 @@ def get_kite_client() -> KiteConnect | None:
 
         try:
             from kiteconnect import KiteConnect
+            from kiteconnect.exceptions import TokenException
 
             kite = KiteConnect(api_key=config["api_key"])
             kite.set_access_token(config["access_token"])
@@ -233,8 +234,9 @@ def get_kite_client() -> KiteConnect | None:
             try:
                 kite.profile()
             except Exception as e:
-                log.warning("Kite access_token verification failed: %s — invalidating token", e)
-                invalidate_token()
+                log.warning("Kite session verification failed (%s)", type(e).__name__)
+                if isinstance(e, TokenException) and (get_broker_config() or {}).get("access_token") == db_token:
+                    invalidate_token()
                 _cached_kite_client = None
                 _cached_access_token = None
                 return None

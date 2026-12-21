@@ -43,6 +43,64 @@ SCRAPE_RUNNER = ROOT / "tools" / "scrape_dhan_naturalgas.py"
 
 IST = pytz.timezone("Asia/Kolkata")
 
+
+def _run_kite_premarket_tasks(run_date: str, scheduled_time: str) -> None:
+    from src.alerts.telegram_dispatcher import send_text
+    from src.engine.live_trading import get_kite_client
+    from src.fetchers.kite_fetcher import get_kite_data_client
+    from src.models.schema import get_broker_config
+    from src.services.zerodha_auth import is_token_valid
+    from src.stockfut.jobs import get_last_morning_refresh_status
+
+    def report(kite_status: str, catalog_status: str) -> None:
+        stockfut = get_last_morning_refresh_status()
+        stockfut_status = "Pending or not configured"
+        if stockfut.get("date") == run_date:
+            stockfut_status = (
+                f"{stockfut.get('banned', 0)} banned, {stockfut.get('mwpl', 0)} MWPL, "
+                f"{stockfut.get('events', 0)} events"
+                if stockfut.get("ok") else "Refresh failed. See scheduler logs."
+            )
+        log.info("[scheduler] Pre-market Kite: %s Catalogs: %s", kite_status, catalog_status)
+        try:
+            send_text(
+                f"🌅 *Pre-Market Status* | {run_date} {scheduled_time} IST\n\n"
+                f"• *Zerodha Kite Login* — {kite_status}\n"
+                f"• *Kite Instrument Catalogs* — {catalog_status}\n"
+                f"• *StockFut Refresh (08:45)* — {stockfut_status}"
+            )
+        except Exception:
+            log.exception("[scheduler] Failed to queue pre-market status")
+
+    broker_config = get_broker_config()
+    if not broker_config or not broker_config.get("api_key"):
+        report("API key missing. Open Broker Console → Change Credentials.", "Waiting for Kite setup")
+        return
+
+    reminded = False
+    while True:
+        try:
+            if is_token_valid() and get_kite_client():
+                data_client = get_kite_data_client()
+                counts = {segment: len(data_client.get_instruments(segment, force_refresh=True))
+                          for segment in ("MCX", "NFO", "BFO")}
+                catalog_status = ", ".join(f"{segment} {count}" for segment, count in counts.items())
+                report("Session verified", f"Instruments available (live or cached): {catalog_status}")
+                return
+        except Exception:
+            log.exception("[scheduler] Pre-market Kite readiness check failed")
+
+        if not reminded:
+            status = ("Session could not be verified. Check the Broker Console."
+                      if is_token_valid() else "Login required. Open Broker Console → Login Kite.")
+            report(status, "Waiting for a verified Kite session")
+            reminded = True
+
+        now = datetime.now(IST)
+        if now.date().isoformat() != run_date or now.time() >= dt_time(9, 15):
+            return
+        time.sleep(60)
+
 # ── Expiry-Day Auto-Exit tuning ────────────────────────────────────────────
 # The sweep fires at (class close − _EXPIRY_EXIT_TRIGGER_LEAD_MIN) and stays
 # eligible for catch-up attempts up to _EXPIRY_EXIT_GRACE_MIN minutes after
@@ -1792,7 +1850,7 @@ def start_scheduler(immediate: bool = False):
     _last_auth_date = None
 
     def _pre_pipeline_auth():
-        """Run Shoonya & Kite login once per day (or on auth failure)."""
+        """Check the stored broker sessions once per day."""
         nonlocal _last_auth_date
         today = datetime.now(IST).date()
         if _last_auth_date == today:
@@ -1810,27 +1868,15 @@ def start_scheduler(immediate: bool = False):
             log.warning("[scheduler] Shoonya auth error: %s", e)
 
         try:
-            # Kite: ensure valid session or trigger auto-login
             from src.engine.live_trading import get_kite_client
-            from src.services.zerodha_auto_login import auto_login_kite
             from src.models.schema import get_broker_config
 
             broker_cfg = get_broker_config()
             if broker_cfg and broker_cfg.get("api_key") and broker_cfg.get("user_id"):
-                kite = get_kite_client()
-                if kite:
+                if get_kite_client():
                     log.info("[scheduler] Kite session OK")
                 else:
-                    # Trigger auto-login if Kite client not available
-                    log.info("[scheduler] Kite client not available — attempting auto-login...")
-                    result = auto_login_kite(force=False)
-                    if result.get("success"):
-                        log.info("[scheduler] Kite auto-login: %s", result.get("message", "OK"))
-                    else:
-                        log.info(
-                            "[scheduler] Kite auto-login pending: %s",
-                            result.get("message", "credentials not configured"),
-                        )
+                    log.info("[scheduler] Kite session unavailable. Check the Broker Console.")
         except Exception as e:
             log.warning("[scheduler] Kite auth error: %s", e)
 
@@ -2025,7 +2071,7 @@ def start_scheduler(immediate: bool = False):
                     log.info("[scheduler] Restored persisted market-close completion for %s (%s)", ck, today_date_str)
     except Exception as exc_prog:
         log.warning("[scheduler] Could not restore scan progress from DB: %s", exc_prog)
-    _last_auto_login_date = None
+    _last_kite_premarket_date = None
     _last_fii_fetch_date = None
     try:
         from src.engine.index_weights import get_last_weights_refresh_date
@@ -2296,7 +2342,7 @@ def start_scheduler(immediate: bool = False):
                     k for k in _friday_exit_alerted if k[1] == str(current_date)
                 }
 
-                # Daily re-auth: refresh Shoonya token & Kite login if needed
+                # Check the stored Shoonya session at the day change.
                 def _daily_reauth():
                     try:
                         from src.fetchers.shoonya_fetcher import get_shoonya_fetcher
@@ -2307,20 +2353,6 @@ def start_scheduler(immediate: bool = False):
                             log.warning("[scheduler] Daily Shoonya re-auth failed")
                     except Exception as e:
                         log.debug("[scheduler] Shoonya re-auth skipped: %s", e)
-                    try:
-                        from src.services.zerodha_auto_login import auto_login_kite
-                        from src.models.schema import get_broker_config
-
-                        broker_cfg = get_broker_config()
-                        if broker_cfg and broker_cfg.get("api_key") and broker_cfg.get("user_id"):
-                            result = auto_login_kite(force=False)
-                            if result.get("success"):
-                                log.info("[scheduler] Daily Kite auto-login: %s", result.get("message", "OK"))
-                            else:
-                                log.debug("[scheduler] Kite auto-login: %s", result.get("message", ""))
-                    except Exception as e:
-                        log.debug("[scheduler] Kite re-auth skipped: %s", e)
-
                 threading.Thread(target=_daily_reauth, daemon=True, name="daily-reauth").start()
 
             # ── Daily Holiday Calendar Sync ──
@@ -2408,84 +2440,16 @@ def start_scheduler(immediate: bool = False):
                     except Exception as exc:
                         log.error("[scheduler] Index weights refresh trigger exception: %s", exc)
 
-            # ── Pre-market: headless Kite auto-login at ~08:45 IST Mon-Fri ──
-            # Runs once per day for NSE indices (NSE opens at 09:15) and MCX (09:00).
-            # Pre-warms Kite instrument catalogs and dispatches pre-market Telegram status.
-            if now_ist.weekday() < 5:  # Monday=0 … Friday=4
+            # Check the manually authorized Kite session before MCX and NSE open.
+            if now_ist.weekday() < 5:
                 now_time_str = now_ist.strftime("%H:%M")
-                if "08:45" <= now_time_str <= "09:05" and _last_auto_login_date != current_date:
-                    _last_auto_login_date = current_date
-
-                    def _run_premarket_tasks(run_date: str, ts_hm: str) -> None:
-                        from src.models.schema import get_broker_config
-                        broker_cfg = get_broker_config()
-                        kite_status_line = "⏭️ Skipped (credentials not configured)"
-                        catalog_status_line = "⏭️ Skipped"
-                        if broker_cfg and broker_cfg.get("api_key") and broker_cfg.get("user_id"):
-                            log.info(
-                                "[scheduler] Pre-market: triggering headless Kite auto-login (08:45 IST)"
-                            )
-                            try:
-                                from src.services.zerodha_auto_login import auto_login_kite
-
-                                result = auto_login_kite(force=True)
-                                if result.get("success"):
-                                    log.info(
-                                        "[scheduler] Kite auto-login: %s",
-                                        result.get("message", "OK"),
-                                    )
-                                    kite_status_line = f"✅ OK ({result.get('message', 'OK')})"
-                                    # Pre-warm Kite segment catalogs before 09:00 MCX / 09:15 NSE opens
-                                    try:
-                                        from src.fetchers.kite_fetcher import get_kite_data_client
-                                        k_data = get_kite_data_client()
-                                        seg_counts = []
-                                        for seg in ("MCX", "NFO", "BFO"):
-                                            insts = k_data.get_instruments(seg, force_refresh=True)
-                                            seg_counts.append(f"{seg}:{len(insts)}")
-                                        catalog_status_line = f"✅ Pre-warmed ({', '.join(seg_counts)})"
-                                    except Exception as cat_exc:
-                                        log.warning("[scheduler] Pre-market catalog warm-up failed: %s", cat_exc)
-                                        catalog_status_line = f"⚠️ Partial ({cat_exc})"
-                                else:
-                                    err_msg = result.get("message", "unknown error")
-                                    log.warning("[scheduler] Kite auto-login failed: %s", err_msg)
-                                    kite_status_line = f"❌ FAILED ({err_msg})"
-                            except Exception as exc:
-                                log.error("[scheduler] Kite auto-login exception: %s", exc)
-                                kite_status_line = f"❌ EXCEPTION ({exc})"
-                        else:
-                            log.debug("[scheduler] Kite credentials not configured — skipping pre-market auto-login.")
-
-                        # Gather 08:45 StockFut morning refresh telemetry if run today
-                        sf_line = "⏳ Pending / Not configured"
-                        try:
-                            from src.stockfut.jobs import get_last_morning_refresh_status
-                            sf_stat = get_last_morning_refresh_status()
-                            if sf_stat.get("date") == run_date:
-                                if sf_stat.get("ok"):
-                                    sf_line = f"✅ {sf_stat.get('banned', 0)} banned, {sf_stat.get('mwpl', 0)} MWPL, {sf_stat.get('events', 0)} events"
-                                else:
-                                    sf_line = f"❌ FAILED ({sf_stat.get('error', 'unknown')})"
-                        except Exception:
-                            pass
-
-                        try:
-                            from src.alerts.telegram_dispatcher import send_text
-                            send_text(
-                                f"🌅 **Pre-Market Status** | {run_date} {ts_hm} IST\n\n"
-                                f"• **Zerodha Kite Login:** {kite_status_line}\n"
-                                f"• **Kite Instrument Catalogs:** {catalog_status_line}\n"
-                                f"• **StockFut Refresh (08:45):** {sf_line}"
-                            )
-                        except Exception as tg_exc:
-                            log.warning("[scheduler] Failed to send pre-market Telegram status: %s", tg_exc)
-
+                if "08:45" <= now_time_str < "09:15" and _last_kite_premarket_date != current_date:
+                    _last_kite_premarket_date = current_date
                     threading.Thread(
-                        target=_run_premarket_tasks,
-                        args=(current_date, now_time_str),
+                        target=_run_kite_premarket_tasks,
+                        args=(current_date.isoformat(), now_time_str),
                         daemon=True,
-                        name="premarket-autologin",
+                        name="kite-premarket-readiness",
                     ).start()
 
             # ── Post-market: FII/DII Data Fetch at 19:15 IST (Mon-Fri) ──
