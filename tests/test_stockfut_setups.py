@@ -8,10 +8,46 @@ from src.stockfut.setups import (
     calculate_setup_score,
     is_daily_reversal,
     open_check,
+    prepare_entry_quote,
     midday_recheck,
     is_retryable_skip,
     WatchRow,
 )
+
+
+def test_cumulative_depth_uses_the_worst_eligible_level_and_keeps_an_exit_check():
+    from dataclasses import replace
+
+    row = WatchRow(
+        scan_date="2026-12-18", scan_time="19:30:00", symbol="RELIANCE",
+        tradingsymbol="RELIANCE26DECFUT", expiry="2026-12-29", side="LONG", bias="BULL",
+        score=90, planned_entry=1000.0, sl=980.0, t1=1040.0, t2=1060.0,
+        lots=2, lot_size=250, r_multiple=2.0,
+    )
+    limits = dict(max_spread_pct=0.10, hard_max_spread_pct=0.20, max_spread_sl_ratio=0.10)
+    quote = {
+        "price": 1000.0, "bid": 999.8, "ask": 1000.2, "bid_qty": 250, "ask_qty": 250,
+        "depth": {
+            "buy": [{"price": 999.8, "quantity": 250}, {"price": 999.2, "quantity": 250}],
+            "sell": [{"price": 1000.2, "quantity": 250}, {"price": 1000.8, "quantity": 250}],
+        },
+    }
+    result, reason = prepare_entry_quote(row, quote, **limits)
+    assert reason == "OK"
+    assert result["entry_limit_price"] == 1000.8
+    result, reason = prepare_entry_quote(replace(row, side="SHORT", sl=1020.0), quote, **limits)
+    assert reason == "OK"
+    assert result["entry_limit_price"] == 999.2
+    assert "entry_limit_price" not in quote
+
+    quote["depth"]["sell"][1]["price"] = 1003.0
+    result, reason = prepare_entry_quote(row, quote, **limits)
+    assert not result and reason == "INSUFFICIENT_ENTRY_DEPTH" and is_retryable_skip(reason)
+    result, reason = prepare_entry_quote(replace(row, side="SHORT", sl=1020.0), quote, **limits)
+    assert not result and reason == "INSUFFICIENT_EXIT_DEPTH" and is_retryable_skip(reason)
+    quote["depth"] = {}
+    result, reason = prepare_entry_quote(row, quote, **limits)
+    assert not result and reason == "MISSING_OR_INVALID_DEPTH" and is_retryable_skip(reason)
 
 
 def test_matrix_permission_cells():

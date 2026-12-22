@@ -47,6 +47,19 @@ def count_trading_sessions(start_date: date, end_date: date) -> int:
     return sessions
 
 
+def next_trading_session(ref_date: date) -> date:
+    """Return the first NSE trading session strictly after ref_date."""
+    from config.holidays import get_nse_holidays
+
+    holidays = get_nse_holidays()
+    cur = ref_date + timedelta(days=1)
+    for _ in range(15):
+        if cur.weekday() < 5 and cur not in holidays:
+            return cur
+        cur += timedelta(days=1)
+    return ref_date + timedelta(days=1)
+
+
 def parse_date(d: str | date | datetime) -> date:
     """Parse string or date-like into a pure date object."""
     if isinstance(d, datetime):
@@ -87,7 +100,7 @@ class UniverseBuilder:
         budget_fraction = get_stockfut_risk_budget_fraction(self.cfg)
         max_risk_mult = float(self.cfg.get("max_risk_multiplier", 1.25))
         hard_risk_cap = cap * budget_fraction * max_risk_mult
-        min_sessions_near = int(self.cfg.get("min_sessions_to_expiry_near", 5))
+        min_sessions_near = int(self.cfg.get("min_sessions_to_expiry_near", 1))
         min_lots = int(self.cfg.get("min_lots", 2))
         mwpl_max = float(self.cfg.get("mwpl_max_pct", 80.0))
         events_blackout = int(self.cfg.get("events_blackout_sessions", 7))
@@ -169,24 +182,35 @@ class UniverseBuilder:
 
             active_contracts.sort(key=lambda x: x[0])
 
-            # Contract selection: Near (current) month if >= min_sessions_near (default: 1 session left, i.e. before expiry day)
-            # On Expiry Day (asof == near_expiry_date or near_sessions < min_sessions_near), trade Next Month contract.
+            # Contract selection: Near (current) month only if at next-session entry it still
+            # has >= min_sessions_near left; otherwise roll directly to Next Month contract.
+            entry_date = next_trading_session(asof)
             chosen_contract: Optional[Dict[str, Any]] = None
             chosen_sessions = 0
 
-            near_expiry_date, near_contract = active_contracts[0]
-            near_sessions = count_trading_sessions(asof, near_expiry_date)
-
-            if near_sessions >= min_sessions_near and near_expiry_date > asof:
-                chosen_contract = near_contract
-                chosen_sessions = near_sessions
+            eligible = next(
+                (
+                    (exp_d, c)
+                    for exp_d, c in active_contracts
+                    if (
+                        exp_d >= entry_date
+                        if min_sessions_near <= 0
+                        else (exp_d > entry_date and count_trading_sessions(entry_date, exp_d) >= min_sessions_near)
+                    )
+                ),
+                None,
+            )
+            if eligible is not None:
+                chosen_exp, chosen_contract = eligible
+                chosen_sessions = count_trading_sessions(asof, chosen_exp)
             elif len(active_contracts) > 1:
                 next_expiry_date, next_contract = active_contracts[1]
                 chosen_contract = next_contract
                 chosen_sessions = count_trading_sessions(asof, next_expiry_date)
             else:
+                near_expiry_date, near_contract = active_contracts[0]
                 chosen_contract = near_contract
-                chosen_sessions = near_sessions
+                chosen_sessions = count_trading_sessions(asof, near_expiry_date)
 
             if not chosen_contract:
                 log.debug("[%s] Excluded: NO_ELIGIBLE_EXPIRY", sym_upper)

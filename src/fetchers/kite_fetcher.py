@@ -372,7 +372,7 @@ class KiteDataClient:
 
     def get_futures_quotes(self, contracts: List[str]) -> Dict[str, Dict[str, Any]]:
         """
-        Fetch quotes with OI and top-of-book depth for futures contracts.
+        Fetch quotes with OI and full available market depth for futures contracts.
         Returns empty dict for any contract that fails or is missing (never zeros).
         """
         k = self.kite
@@ -420,6 +420,7 @@ class KiteDataClient:
                     "ask": round(best_ask, 2),
                     "bid_qty": bid_qty,
                     "ask_qty": ask_qty,
+                    "depth": {"buy": buys, "sell": sells},
                     "ohlc": q.get("ohlc") or {},
                     "timestamp": q.get("timestamp"),
                 }

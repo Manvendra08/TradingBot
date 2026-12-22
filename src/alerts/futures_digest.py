@@ -89,15 +89,17 @@ def build_morning_execution_digest(
             px = f.get("entry_price", 0.0)
             sl = f.get("sl_price", 0.0)
             t1 = f.get("t1_price", 0.0)
+            mode = str(f.get("mode") or "").upper()
+            mode_tag = f" [{mode}]" if mode else ""
             lines.append(
-                f"  {icon} *{sym}* {side} {lots} lots @ ₹{px:.2f} (SL: ₹{sl:.2f}, T1: ₹{t1:.2f})"
+                f"  {icon} *{sym}*{mode_tag} {side} {lots} lots @ ₹{px:.2f} (SL: ₹{sl:.2f}, T1: ₹{t1:.2f})"
             )
     else:
         lines.append("_No new entries filled this morning._")
 
     if rejections:
         lines.append("\n*SKIPPED / REJECTED:*")
-        for r in rejections[:5]:
+        for r in rejections:
             sym = r.get("symbol", "")
             reason = r.get("reason", "UNKNOWN")
             lines.append(f"  ⚠️ *{sym}*: `{reason}`")

@@ -546,15 +546,20 @@ class ReplayEngine:
             ]
             if not active:
                 continue
-            selected = active[0]
+            selected = next(
+                (
+                    f for f in active
+                    if (
+                        f.expiry >= today
+                        if min_sessions <= 0
+                        else (f.expiry > today and max(0, _historical_sessions(today, f.expiry) - 1) >= min_sessions)
+                    )
+                ),
+                None,
+            )
+            if selected is None:
+                continue
             sessions = _historical_sessions(today, selected.expiry)
-            if sessions < min_sessions or selected.expiry == today:
-                if len(active) < 2:
-                    continue
-                selected = active[1]
-                sessions = _historical_sessions(today, selected.expiry)
-                if sessions < min_sessions or selected.expiry == today:
-                    continue
             futures_close = next((bar for bar in reversed(selected.daily) if bar["date"] == day), None)
             if not futures_close:
                 continue

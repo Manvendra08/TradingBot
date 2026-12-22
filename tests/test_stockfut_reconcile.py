@@ -46,7 +46,9 @@ def test_kite_token_alert():
     assert kite_token_alert(open_positions_count=3, is_authenticated=True) is False
 
 
-def test_reconcile_db_open_broker_flat():
+def test_flat_position_without_verified_fills_stays_open() -> None:
+    from src.stockfut.jobs import _load_execution_contexts
+
     init_db()
     # Insert open LIVE trade
     trade_id = insert_stockfut_trade({
@@ -81,10 +83,15 @@ def test_reconcile_db_open_broker_flat():
 
     assert report.is_clean is False
     assert len(report.db_open_broker_flat) == 1
-    # Check that trade was auto-closed in DB
-    trade_after = get_stockfut_trade_by_id(trade_id)
-    assert trade_after["status"] == "CLOSED"
-    assert trade_after["exit_reason"] == "RECONCILE_BROKER_FLAT"
+    try:
+        trade_after = get_stockfut_trade_by_id(trade_id)
+        assert trade_after["status"] == "OPEN"
+        assert trade_after["remaining_qty"] == 500
+        assert trade_after["pnl"] == 0
+        context = _load_execution_contexts(mock_client, live_on=True, rt_cfg={"live_shadow_mode": False})
+        assert not context["broker_sync_ok"]
+    finally:
+        _cleanup_stockfut_rows(trade_id)
 
 
 def _cleanup_stockfut_rows(trade_id: int, snapshot_id: str | None = None) -> None:
@@ -298,8 +305,8 @@ def test_reconcile_adverse_partial_fill_does_not_mark_partial_or_tighten_sl():
         assert trade_after["sl"] == 3950.0
         assert trade_after["remaining_qty"] == 175
         assert trade_after["pnl"] < 0
-        # SL already breached at 3948 -> gtt_ids cleared cleanly instead of keeping dead GTTs
-        assert trade_after["gtt_ids"] == '["GTT_1", "GTT_2"]'
+        # Keep the runner trigger reference when a replacement cannot be placed.
+        assert trade_after["gtt_ids"] == '["GTT_2"]'
         assert len(report.gtt_mismatches) == 1
     finally:
         _cleanup_stockfut_rows(trade_id)
@@ -363,6 +370,106 @@ def test_reconcile_flat_computes_weighted_exit_across_t1_and_t2_gtts():
         assert trade_after["exit_price"] == 1770.0
     finally:
         _cleanup_stockfut_rows(trade_id)
+
+
+@pytest.mark.parametrize("legacy_partial", [False, True])
+def test_hal_reconciles_only_unbooked_exit_fills(legacy_partial: bool) -> None:
+    from src.engine.accounting import calculate_transaction_costs
+
+    init_db()
+    tsym = "HAL26DECFUT"
+    prices = {"ORD_T1": 5792.50, "ORD_T2": 5811.00}
+    fees = {
+        oid: calculate_transaction_costs("FUT", "LONG", 0, 5462, 0, price, 150, 1, "HAL")
+        for oid, price in prices.items()
+    }
+    # Use two distinct prices with the runner trigger listed first.
+    trade_id = insert_stockfut_trade({
+        "symbol": "HAL", "tradingsymbol": tsym, "expiry": "2026-12-29", "side": "LONG",
+        "lots": 2, "lot_size": 150, "entry_price": 5462.0, "entry_time": "2026-12-18T09:30:00+05:30",
+        "sl": 5350.0, "t1": 5790.0, "t2": 5810.0, "t1_lots": 1, "t2_lots": 1,
+        "remaining_qty": 150 if legacy_partial else 300, "gtt_ids": ["GTT_T2", "GTT_T1"],
+        "status": "PARTIAL" if legacy_partial else "OPEN", "mode": "LIVE",
+        "gross_pnl": 49575.0 if legacy_partial else 0.0,
+        "tx_costs": fees["ORD_T1"] if legacy_partial else 0.0,
+        "pnl": 49575.0 - fees["ORD_T1"] if legacy_partial else 0.0,
+    })
+    positions = {"net": [{
+        "tradingsymbol": tsym, "exchange": "NFO", "product": "NRML",
+        "quantity": 0 if legacy_partial else 150, "last_price": 5792.50,
+    }]}
+    first = {"id": "GTT_T1", "status": "triggered", "orders": [
+        {"result": {"order_result": {"order_id": "ORD_T1"}}},
+    ]}
+    runner = {"id": "GTT_T2", "status": "active", "orders": [
+        {"result": {"order_result": {"order_id": "ORD_T2"}}},
+    ]}
+    kite = MagicMock()
+    kite.positions.return_value = positions
+    kite.get_gtts.return_value = [runner, first]
+    kite.order_history.side_effect = lambda oid: [{
+        "status": "COMPLETE", "average_price": prices[oid], "filled_quantity": 150,
+        "exchange_update_timestamp": (
+            "2026-12-21 09:15:02" if oid == "ORD_T1" else "2026-12-21 09:17:16"
+        ),
+    }]
+    reconciler = StockfutReconciler(kite_client=SimpleNamespace(kite=kite))
+    try:
+        if legacy_partial:
+            with get_conn() as conn:
+                conn.execute(
+                    "UPDATE stockfut_trades SET updated_at = ? WHERE id = ?",
+                    ("2026-12-21T09:16:04+05:30", trade_id),
+                )
+        # Even when protection cannot be rearmed, the first fill is accounted once.
+        with patch.object(reconciler, "_rearm_trade_gtts", return_value=(["GTT_T2"], "GTT_CANCEL_UNCONFIRMED")):
+            reconciler.reconcile(exits_only=True)
+        partial = get_stockfut_trade_by_id(trade_id)
+        assert partial["remaining_qty"] == 150
+        assert partial["gross_pnl"] == 49575.0
+        if not legacy_partial:
+            assert partial["gtt_ids"] == '["GTT_T2"]'
+
+        positions["net"][0]["quantity"] = 0
+        runner["status"] = "triggered"
+        reconciler.reconcile(exits_only=True)
+        closed = get_stockfut_trade_by_id(trade_id)
+        assert closed["status"] == "CLOSED"
+        assert closed["exit_price"] == 5801.75
+        assert closed["exit_time"] == "2026-12-21T09:17:16+05:30"
+        assert closed["gross_pnl"] == 101925.0
+        assert closed["pnl"] == pytest.approx(round(101925.0 - sum(fees.values()), 2))
+        reconciler.reconcile(exits_only=True)
+        assert get_stockfut_trade_by_id(trade_id)["pnl"] == closed["pnl"]
+    finally:
+        _cleanup_stockfut_rows(trade_id)
+
+
+def test_morning_syncs_confirmed_exits_before_loading_entry_context(monkeypatch) -> None:
+    from src.stockfut import jobs
+
+    client = SimpleNamespace(kite=MagicMock())
+    reconciler = MagicMock()
+    monkeypatch.setattr(jobs, "get_kite_data_client", lambda: client)
+    monkeypatch.setattr(jobs, "get_open_stockfut_trades", lambda: [])
+    monkeypatch.setattr(jobs, "load_runtime_config", lambda: {"live_shadow_mode": False})
+    monkeypatch.setattr(jobs, "is_stockfut_paper_enabled", lambda: False)
+    monkeypatch.setattr(jobs, "is_stockfut_live_enabled", lambda: True)
+    monkeypatch.setattr(jobs, "StockfutReconciler", lambda **kwargs: reconciler)
+    monkeypatch.setattr(jobs, "get_latest_stockfut_watchlist", lambda **kwargs: [])
+    monkeypatch.setattr(jobs, "load_stockfut_sectors", lambda: {})
+    monkeypatch.setattr(jobs, "resolve_stockfut_equity", lambda *args: 100000.0)
+    monkeypatch.setattr(jobs, "prev_trading_date", lambda today: today)
+    monkeypatch.setattr(jobs.time, "sleep", lambda seconds: None)
+
+    def require_reconciliation(**kwargs) -> dict:
+        reconciler.reconcile.assert_called_once_with(exits_only=True)
+        return {"broker_sync_ok": True}
+
+    context = MagicMock(side_effect=require_reconciliation)
+    monkeypatch.setattr(jobs, "_load_execution_contexts", context)
+    jobs._run_morning_execution_locked()
+    context.assert_called_once()
 
 
 def test_shadow_mode_never_mutates_real_broker_gtts(monkeypatch):

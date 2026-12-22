@@ -149,3 +149,43 @@ def test_spread_gate_skipped_after_hours_and_drop_reasons_recorded():
     assert len(res_eod) == 1
     assert res_eod[0].symbol == "INFY"
     assert "INFY" not in drops_eod
+
+
+def test_expiry_day_watchlist_rolls_to_next_month_instead_of_rejecting():
+    from src.stockfut.jobs import _apply_rollover_to_row, _resolve_rollover_contracts
+    from src.stockfut.setups import WatchRow, open_check
+
+    today = date(2026, 12, 29)  # Expiry day for Dec (sessions left = 0 < 1)
+    mock_client = MagicMock()
+    mock_client.list_stock_futures.return_value = [
+        {"symbol": "SRF", "tradingsymbol": "SRF26DECFUT", "expiry": "2026-12-29", "lot_size": 200},
+        {"symbol": "SRF", "tradingsymbol": "SRF27JANFUT", "expiry": "2027-01-28", "lot_size": 200},
+    ]
+    r_dict = {
+        "id": 1, "scan_date": "2026-12-28", "scan_time": "19:30:00",
+        "symbol": "SRF", "tradingsymbol": "SRF26DECFUT", "expiry": "2026-12-29",
+        "side": "LONG", "bias": "BULL", "score": 92,
+        "planned_entry": 2625.0, "sl": 2575.0, "t1": 2725.0, "t2": 2775.0,
+        "lots": 2, "lot_size": 200, "r_multiple": 2.0, "status": "ARMED",
+    }
+    row = WatchRow(
+        scan_date="2026-12-28", scan_time="19:30:00", symbol="SRF",
+        tradingsymbol="SRF26DECFUT", expiry="2026-12-29", side="LONG", bias="BULL",
+        score=92, planned_entry=2625.0, sl=2575.0, t1=2725.0, t2=2775.0,
+        lots=2, lot_size=200, r_multiple=2.0,
+    )
+    rollover_map = _resolve_rollover_contracts([r_dict], today, 1, mock_client)
+    quotes = {
+        "SRF26DECFUT": {"price": 2625.0, "bid": 2624.5, "ask": 2625.5, "bid_qty": 1000, "ask_qty": 1000},
+        "SRF27JANFUT": {"price": 2640.0, "bid": 2639.5, "ask": 2640.5, "bid_qty": 1000, "ask_qty": 1000},
+    }
+    rolled, skip = _apply_rollover_to_row(row, rollover_map, quotes, {}, 10000000.0)
+    assert skip is None
+    assert rolled.tradingsymbol == "SRF27JANFUT"
+    assert rolled.expiry == "2027-01-28"
+    assert rolled.planned_entry == 2640.0
+    assert rolled.sl == 2590.0
+    assert rolled.t1 == 2740.0
+
+    ok, reason = open_check(rolled, quotes["SRF27JANFUT"], atr=50.0, asof=today, min_sessions_near=1)
+    assert ok is True, reason

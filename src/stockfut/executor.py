@@ -66,7 +66,7 @@ class PaperExecutor:
         order_tag: Optional[str] = None,
     ) -> Optional[int]:
         """
-        Execute paper entry at 09:30 quote +/- (half spread + 1 tick).
+        Simulate the validated entry limit or use the legacy quote friction model.
         """
         now_dt = asof or datetime.now(IST)
         now_iso = now_dt.isoformat()
@@ -84,7 +84,10 @@ class PaperExecutor:
         half_spread = max(0.0, (ask - bid) / 2.0) if ask >= bid else 0.05
         slippage = half_spread + tick
 
-        if row.side == "LONG":
+        entry_limit = quote.get("entry_limit_price")
+        if entry_limit is not None:
+            fill_price = float(entry_limit)
+        elif row.side == "LONG":
             fill_price = round(ltp + slippage, 2)
         else:
             fill_price = round(ltp - slippage, 2)
@@ -486,44 +489,6 @@ class LiveExecutor:
         tightened = max(current_sl, float(candidate_sl)) if is_long else min(current_sl, float(candidate_sl))
         return round(tightened, 2)
 
-    @staticmethod
-    def _resolve_triggered_gtt_price(
-        kite: Any,
-        gtt_ids: List[str],
-        fallback: float,
-        gtt_cache: Optional[Dict[str, Dict[str, Any]]] = None,
-    ) -> float:
-        """Inspect GTTs for triggered & filled order average_price (qty-weighted if >1); else fallback."""
-        if not kite or not gtt_ids or (not gtt_cache and not hasattr(kite, "get_gtt")):
-            return round(fallback, 2)
-        total_val = 0.0
-        total_wt = 0.0
-        for gid in gtt_ids:
-            try:
-                g = gtt_cache.get(str(gid)) if gtt_cache else None
-                if g is None and hasattr(kite, "get_gtt"):
-                    g = kite.get_gtt(int(gid) if str(gid).isdigit() else gid)
-                if not isinstance(g, dict):
-                    continue
-                if str(g.get("status", "")).lower() != "triggered":
-                    continue
-                for o in g.get("orders") or []:
-                    oid = (((o or {}).get("result") or {}).get("order_result") or {}).get("order_id")
-                    if oid and hasattr(kite, "order_history"):
-                        hist = kite.order_history(oid) or []
-                        if hist and isinstance(hist[-1], dict):
-                            avg = hist[-1].get("average_price")
-                            if isinstance(avg, (int, float)) and float(avg) > 0:
-                                raw_qty = hist[-1].get("filled_quantity") or (o or {}).get("quantity") or 1
-                                wt = float(raw_qty) if isinstance(raw_qty, (int, float)) and float(raw_qty) > 0 else 1.0
-                                total_val += float(avg) * wt
-                                total_wt += wt
-            except Exception:
-                continue
-        if total_wt > 0:
-            return round(total_val / total_wt, 2)
-        return round(fallback, 2)
-
     def _cancel_gtts(
         self, kite: Any, gtt_ids: List[str], shadow_mode: bool, symbol: str = "",
         *, cancel_working: bool = False,
@@ -694,12 +659,15 @@ class LiveExecutor:
             timestamp = timestamp.replace(tzinfo=IST)
         return {"order_id": oid, "qty": qty, "price": price, "intent_id": tag, "time": timestamp, "status": status}
 
-    def recover_orders(self, kite: Any, asof: datetime) -> Set[str]:
+    def recover_orders(self, kite: Any, asof: datetime, *, exits_only: bool = False) -> Set[str]:
         """Apply terminal fills before position reconciliation. Quarantine uncertain contracts."""
         blocked: Set[str] = set()
         for order in get_pending_stockfut_orders():
             tsym = str(order["tradingsymbol"])
             try:
+                if exits_only and json.loads(order["recovery_json"])["kind"] != "EXIT":
+                    blocked.add(tsym)
+                    continue
                 fill = self._read_terminal_order(kite, order)
                 if fill is None:
                     blocked.add(tsym)
@@ -778,7 +746,10 @@ class LiveExecutor:
             self.entry_preflight_rejection = "ENTRY_MODE_CHANGED"
             return None
         kite = self._get_kite()
-        price = float(quote.get("ask" if row.side == "LONG" else "bid") or quote.get("price") or 0)
+        price = float(
+            quote.get("entry_limit_price") or quote.get("ask" if row.side == "LONG" else "bid")
+            or quote.get("price") or 0
+        )
         if not math.isfinite(price) or price <= 0 or (not kite and not shadow_mode):
             return None
         if not shadow_mode:
@@ -794,6 +765,9 @@ class LiveExecutor:
             auth = authorize_broker_execution(row.symbol, operation="ENTRY", scan_context=context)
             if halted or not auth.is_authorized or auth.is_shadow:
                 self.entry_preflight_rejection = reason if halted else (auth.reason or "ENTRY_MODE_CHANGED")
+                return None
+            if "entry_limit_price" in quote and not is_current_futures_quote(quote):
+                self.entry_preflight_rejection = "STALE_OR_UNKNOWN_QUOTE_TIME"
                 return None
         now = asof or datetime.now(IST)
         fill = self._submit(

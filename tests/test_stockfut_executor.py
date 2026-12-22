@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -233,7 +234,7 @@ def test_exit_waits_for_gtt_cancel_and_accounts_for_late_fill_once(monkeypatch):
     assert final["gross_pnl"] == (1099.0 - 1125.0) * 1100
 
 
-def test_live_executor_places_nrml_order_and_two_gtts():
+def test_live_executor_places_nrml_order_at_depth_limit_and_two_gtts() -> None:
     init_db()
     row = _sample_row()
     mock_kite = MagicMock()
@@ -249,12 +250,17 @@ def test_live_executor_places_nrml_order_and_two_gtts():
         patch("src.engine.live_trading.place_kite_gtt", side_effect=["GTT1", "GTT2"]) as mock_gtt,
     ):
         ex = LiveExecutor(kite_client=mock_client)
-        tid = ex.enter(row, quote={"price": 1125.0, "bid": 1124.8, "ask": 1125.2})
+        quote = {"price": 1125.0, "bid": 1124.8, "ask": 1125.2, "entry_limit_price": 1125.4}
+        assert ex.enter(row, quote=quote) is None
+        assert ex.entry_preflight_rejection == "STALE_OR_UNKNOWN_QUOTE_TIME"
+        mock_order.assert_not_called()
+        tid = ex.enter(row, quote={**quote, "timestamp": datetime.now(timezone.utc)})
 
     assert tid is not None
     mock_order.assert_called_once()
     assert mock_order.call_args.kwargs["exchange"] == "NFO"
     assert mock_order.call_args.kwargs["quantity"] == 1100
+    assert mock_order.call_args.kwargs["stockfut_entry_limit"] == 1125.4
     assert mock_gtt.call_count == 2
     trade = get_stockfut_trade_by_id(tid)
     assert trade["mode"] == "LIVE"

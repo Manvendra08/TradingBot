@@ -14,7 +14,10 @@ def test_quote_includes_oi_and_depth():
             "volume": 250000,
             "depth": {
                 "buy": [{"price": 1305.4, "quantity": 500, "orders": 2}],
-                "sell": [{"price": 1305.6, "quantity": 750, "orders": 3}],
+                "sell": [
+                    {"price": 1305.6, "quantity": 750, "orders": 3},
+                    {"price": 1305.7, "quantity": 500, "orders": 1},
+                ],
             },
             "ohlc": {"open": 1300.0, "high": 1310.0, "low": 1295.0, "close": 1298.0},
         }
@@ -30,6 +33,7 @@ def test_quote_includes_oi_and_depth():
     assert q["ask"] == 1305.6
     assert q["bid_qty"] == 500
     assert q["ask_qty"] == 750
+    assert q["depth"]["sell"][1] == {"price": 1305.7, "quantity": 500, "orders": 1}
 
 
 def test_missing_quote_is_absent_not_zero():

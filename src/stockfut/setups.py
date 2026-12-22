@@ -15,7 +15,7 @@ import logging
 import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from config.stockfut_loader import (
     DEFAULT_STOCKFUT_SCORING_WEIGHTS,
@@ -61,6 +61,10 @@ _RETRYABLE_SKIP_PREFIXES = (
     "PRICE_DRIFT_EXCEEDED",
     "WIDE_SPREAD",
     "INVALID_DEPTH",
+    "MISSING_OR_INVALID_DEPTH",
+    "INSUFFICIENT_ENTRY_DEPTH",
+    "INSUFFICIENT_EXIT_DEPTH",
+    "STALE_OR_UNKNOWN_QUOTE_TIME",
     "MISSING_QUOTE",
     "MAX_POSITIONS_REACHED",
     "SECTOR_LIMIT_REACHED",
@@ -380,6 +384,103 @@ def _check_spread_ok(
     return False, f"WIDE_SPREAD ({spread_pct:.3f}% > {max_spread_pct:.3f}%, {spread_r_pct:.1f}% of SL)"
 
 
+def _depth_fill(
+    levels: Any,
+    quantity: int,
+    *,
+    best: float,
+    opposite: float,
+    buying: bool,
+    spread_ok: Callable[[float, float], Tuple[bool, str]],
+) -> Tuple[int, Optional[float]]:
+    """Return the usable quantity and worst price needed to fill it."""
+    filled = 0
+    worst = None
+    if not isinstance(levels, list):
+        return filled, worst
+    for level in levels:
+        if not isinstance(level, dict):
+            break
+        size = level.get("quantity")
+        price = level.get("price")
+        if (
+            type(size) is not int or size <= 0
+            or type(price) not in (float, int) or not math.isfinite(price)
+            or (worst is None and not math.isclose(price, best, rel_tol=0.0, abs_tol=1e-8))
+            or (worst is not None and (price <= worst if buying else price >= worst))
+        ):
+            break
+        bid, ask = (opposite, price) if buying else (price, opposite)
+        if not spread_ok(bid, ask)[0]:
+            break
+        filled += size
+        worst = float(price)
+        if filled >= quantity:
+            break
+    return filled, worst
+
+
+def prepare_entry_quote(
+    row: WatchRow,
+    quote: Dict[str, Any],
+    *,
+    max_spread_pct: float,
+    hard_max_spread_pct: float,
+    max_spread_sl_ratio: float,
+) -> Tuple[Dict[str, Any], str]:
+    """Qualify both sides of the book and price the order at its worst acceptable level."""
+    if not quote:
+        return {}, "MISSING_QUOTE"
+    bid = float(quote.get("bid") or 0.0)
+    ask = float(quote.get("ask") or 0.0)
+    ltp = float(quote.get("price") or 0.0)
+    quantity = row.lot_size * row.lots
+    is_long = row.side.upper() in ("LONG", "BUY")
+
+    def spread_ok(check_bid: float, check_ask: float) -> Tuple[bool, str]:
+        # Walking either side consumes the same spread budget as an entry at the touch.
+        return _check_spread_ok(
+            check_bid, check_ask, ltp, row.sl,
+            max_spread_pct, hard_max_spread_pct, max_spread_sl_ratio,
+        )
+
+    passed, reason = spread_ok(bid, ask)
+    buy_qty = sell_qty = 0
+    entry_limit = None
+    if passed:
+        depth = quote.get("depth")
+        if not isinstance(depth, dict):
+            reason = "MISSING_OR_INVALID_DEPTH"
+        else:
+            buy_qty, buy_limit = _depth_fill(
+                depth.get("sell"), quantity, best=ask, opposite=bid, buying=True, spread_ok=spread_ok,
+            )
+            sell_qty, sell_limit = _depth_fill(
+                depth.get("buy"), quantity, best=bid, opposite=ask, buying=False, spread_ok=spread_ok,
+            )
+            entry_qty, exit_qty = (buy_qty, sell_qty) if is_long else (sell_qty, buy_qty)
+            if entry_qty == 0 or exit_qty == 0:
+                reason = "MISSING_OR_INVALID_DEPTH"
+            elif entry_qty < quantity:
+                reason = "INSUFFICIENT_ENTRY_DEPTH"
+            elif exit_qty < quantity:
+                reason = "INSUFFICIENT_EXIT_DEPTH"
+            else:
+                entry_limit = buy_limit if is_long else sell_limit
+
+    log.info(
+        "[STOCKFUT DEPTH] %s %s timestamp=%s result=%s required_qty=%d "
+        "bid=%s bid_qty=%s ask=%s ask_qty=%s eligible_sell_qty=%d eligible_buy_qty=%d entry_limit=%s "
+        "spread_pct=%s hard_spread_pct=%s spread_sl_ratio=%s",
+        row.tradingsymbol, row.side, quote.get("timestamp"), reason, quantity,
+        bid, quote.get("bid_qty"), ask, quote.get("ask_qty"), sell_qty, buy_qty, entry_limit,
+        max_spread_pct, hard_max_spread_pct, max_spread_sl_ratio,
+    )
+    if entry_limit is None:
+        return {}, reason
+    return {**quote, "entry_limit_price": entry_limit}, "OK"
+
+
 def _check_hygiene_and_regime(
     row: WatchRow,
     ban_list: Optional[Set[str]] = None,
@@ -486,8 +587,13 @@ def open_check(
 
     if ltp <= 0:
         return False, "INVALID_LTP"
-    if require_depth and min(int(quote.get("bid_qty") or 0), int(quote.get("ask_qty") or 0)) < row.lot_size * row.lots:
-        return False, "MISSING_OR_INVALID_DEPTH"
+    if require_depth:
+        quote, reason = prepare_entry_quote(
+            row, quote, max_spread_pct=max_spread_pct,
+            hard_max_spread_pct=hard_max_spread_pct, max_spread_sl_ratio=max_spread_sl_ratio,
+        )
+        if not quote:
+            return False, reason
 
     hygiene_err = _check_hygiene_and_regime(
         row,
@@ -510,13 +616,16 @@ def open_check(
         return False, f"SL_BREACHED_AT_OPEN ({ltp:.2f} >= {row.sl:.2f})"
 
     # 2. Price drift check
+    executable = float(quote.get("entry_limit_price") or (ask if row.side.upper() in ("LONG", "BUY") else bid) or ltp)
     drift = abs(ltp - row.planned_entry)
+    if "entry_limit_price" in quote:
+        drift = max(drift, abs(executable - row.planned_entry))
     if drift > max_drift_atr * atr:
         return False, f"PRICE_DRIFT_EXCEEDED ({drift:.2f} > {max_drift_atr * atr:.2f})"
 
     # 3. Live Reward-to-Risk check
     rr_err = _check_live_rr(
-        row, ltp=(ask if row.side.upper() in ("LONG", "BUY") else bid) or ltp,
+        row, ltp=executable,
         min_r_multiple=min_r_multiple,
     )
     if rr_err:
@@ -567,8 +676,13 @@ def midday_recheck(
     ltp = float(quote.get("price") or 0.0)
     if ltp <= 0:
         return False, "INVALID_LTP"
-    if require_depth and min(int(quote.get("bid_qty") or 0), int(quote.get("ask_qty") or 0)) < row.lot_size * row.lots:
-        return False, "MISSING_OR_INVALID_DEPTH"
+    if require_depth:
+        quote, reason = prepare_entry_quote(
+            row, quote, max_spread_pct=max_spread_pct,
+            hard_max_spread_pct=hard_max_spread_pct, max_spread_sl_ratio=max_spread_sl_ratio,
+        )
+        if not quote:
+            return False, reason
 
     hygiene_err = _check_hygiene_and_regime(
         row,
@@ -605,7 +719,7 @@ def midday_recheck(
         return False, f"TOO_CLOSE_TO_SL ({sl_dist:.2f} < {min_sl_atr * atr:.2f})"
 
     # 3. Live Reward-to-Risk check against original SL and T1
-    executable = float(quote.get("ask" if is_long else "bid") or ltp)
+    executable = float(quote.get("entry_limit_price") or quote.get("ask" if is_long else "bid") or ltp)
     rr_err = _check_live_rr(row, ltp=executable, min_r_multiple=min_r_multiple)
     if rr_err:
         return False, rr_err

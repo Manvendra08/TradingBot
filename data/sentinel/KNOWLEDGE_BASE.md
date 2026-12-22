@@ -16,6 +16,8 @@ Use the **Scan Sentinel Diagnostics** panel on `/ops` to find the affected symbo
 - The snapshot ID originates in `src/models/scan_snapshot.py`. Match it to the single-leg or multi-leg record where available. Failures before snapshot creation may have no ID. Symbol and time alone do not establish a trade match.
 - The report counts option rows. Calls and puts at one strike can occupy two rows. Missing quotes count toward zero LTP or OI. Missing lots, Greeks, margin, confidence and IV timestamps are unknown. Never substitute zero for these fields.
 - For stock futures, compare the active and shadow `SCAN_COUNTS` events by side and rejection reason. Shadow scan counts reflect a separate threshold policy. An eligible candidate still requires fresh entry data, portfolio clearance and projected NRML margin headroom. A drawdown halt persists by execution mode and blocks entries while protective exits remain eligible.
+- StockFut depth failures at 09:30 IST can retry at 12:20 IST. Check the `STOCKFUT DEPTH` log for quote time, required quantity, top-of-book size, usable size within the spread limits and entry limit price. For `BROKER_SYNC_FAILED`, check the same run for the mismatched contract, database quantity, broker quantity and product before attributing the failure to the candidate.
+- The 09:30 StockFut routine reconciles confirmed broker exits before checking live entry positions. `Unconfirmed exit fills` means the broker position changed but its linked terminal orders do not prove the exact reduction. The discrepancy remains visible and blocks live entries while the position check disagrees. `RECONCILE_AUTO_CLOSE` lists the fills newly booked at close.
 
 ## Rule reference
 

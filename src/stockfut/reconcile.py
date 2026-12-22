@@ -10,6 +10,7 @@ Implements Section 6.3 & Task 14:
 from __future__ import annotations
 
 import logging
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
@@ -62,6 +63,32 @@ class ReconcileReport:
     summary: str = "CLEAN"
 
 
+@dataclass(frozen=True)
+class _ExitFill:
+    gtt_id: str
+    order_id: str
+    quantity: int
+    price: float
+    timestamp: Optional[datetime]
+
+
+def _exit_totals(trade: Dict[str, Any], fills: List[_ExitFill]) -> Tuple[float, float]:
+    entry = float(trade["entry_price"])
+    side = str(trade["side"]).upper()
+    direction = 1 if side in ("LONG", "BUY") else -1
+    lot_size = int(trade["lot_size"])
+    gross = float(trade.get("gross_pnl") or 0.0)
+    fees = float(trade.get("tx_costs") or 0.0)
+    for fill in fills:
+        gross += direction * (fill.price - entry) * fill.quantity
+        fees += calculate_transaction_costs(
+            option_type="FUT", side=side, entry_premium=0.0, exit_premium=0.0,
+            entry_underlying=entry, exit_underlying=fill.price,
+            lot_size=lot_size, lots=fill.quantity // lot_size, symbol=trade["symbol"],
+        )
+    return gross, fees
+
+
 def heartbeat_gap_alert(open_positions_count: int, minutes_down: int) -> bool:
     """Alert if bot has been offline for > 30 minutes while holding open positions."""
     if open_positions_count > 0 and minutes_down > 30:
@@ -90,7 +117,7 @@ class StockfutReconciler:
     def __init__(self, kite_client: Optional[KiteDataClient] = None):
         self.kite_client = kite_client or get_kite_data_client()
 
-    def reconcile(self, auto_fix_db: bool = True) -> ReconcileReport:
+    def reconcile(self, auto_fix_db: bool = True, *, exits_only: bool = False) -> ReconcileReport:
         """
         Compare database open positions against Kite net positions.
         """
@@ -104,7 +131,7 @@ class StockfutReconciler:
 
         try:
             pending_contracts = (
-                LiveExecutor(kite_client=self.kite_client).recover_orders(k, datetime.now(IST))
+                LiveExecutor(kite_client=self.kite_client).recover_orders(k, datetime.now(IST), exits_only=exits_only)
                 if auto_fix_db else set()
             )
             positions_data = k.positions()
@@ -172,61 +199,45 @@ class StockfutReconciler:
                     if lex_flat._get_live_broker_position_qty(k, tsym) != 0:
                         continue
                     gids = LiveExecutor._parse_gtt_ids(trade.get("gtt_ids"))
-                    if not lex_flat._cancel_gtts(k, gids, shadow_mode=False, symbol=str(trade["symbol"])):
-                        continue
-                    entry_px = float(trade.get("entry_price") or 0.0)
-                    fallback_px = entry_px
-                    try:
-                        quotes = self.kite_client.get_futures_quotes([tsym]) or {}
-                        q_px = quotes.get(tsym, {}).get("price") if isinstance(quotes, dict) else None
-                        if isinstance(q_px, (int, float)) and float(q_px) > 0:
-                            fallback_px = float(q_px)
-                    except Exception:
-                        pass
-                    exit_px = LiveExecutor._resolve_triggered_gtt_price(
-                        k, gids, fallback_px, gtt_cache=gtt_by_id
+                    fills, consumed = self._match_exit_fills(
+                        k, trade, gids, gtt_by_id, int(trade["remaining_qty"]),
                     )
-                    side = str(trade.get("side", "LONG")).upper()
-                    lot_size = int(trade.get("lot_size") or 1)
-                    rem_qty = int(trade.get("remaining_qty") or 0)
-                    close_lots = max(1, rem_qty // max(1, lot_size)) if rem_qty > 0 else 0
-                    initial_sl = float(trade.get("initial_sl") or trade.get("sl") or entry_px)
-                    initial_risk_per_share = abs(entry_px - initial_sl)
-                    if rem_qty > 0 and exit_px > 0 and entry_px > 0 and exit_px != entry_px:
-                        tx_costs = calculate_transaction_costs(
-                            option_type="FUT",
-                            side=side,
-                            entry_premium=0.0,
-                            entry_underlying=entry_px,
-                            exit_premium=0.0,
-                            exit_underlying=exit_px,
-                            lot_size=lot_size,
-                            lots=close_lots,
-                            symbol=trade["symbol"],
-                        )
-                        gross = (exit_px - entry_px) * rem_qty if side == "LONG" else (entry_px - exit_px) * rem_qty
-                    else:
-                        tx_costs = 0.0
-                        gross = 0.0
-                    total_gross = float(trade.get("gross_pnl", 0.0)) + gross
-                    total_tx = float(trade.get("tx_costs", 0.0)) + tx_costs
+                    if not fills:
+                        continue
+                    remaining_gids = [gid for gid in gids if gid not in consumed]
+                    if not lex_flat._cancel_gtts(k, remaining_gids, shadow_mode=False, symbol=str(trade["symbol"])):
+                        continue
+                    if lex_flat._get_live_broker_position_qty(k, tsym) != 0:
+                        continue
+                    total_gross, total_tx = _exit_totals(trade, fills)
                     total_net = total_gross - total_tx
-                    total_initial_risk = initial_risk_per_share * int(trade.get("lots") or 1) * lot_size
-                    pnl_r = round(total_net / total_initial_risk, 2) if total_initial_risk > 0 else 0.0
+                    entry_px = float(trade["entry_price"])
+                    quantity = int(trade["lots"]) * int(trade["lot_size"])
+                    direction = 1 if str(trade["side"]).upper() in ("LONG", "BUY") else -1
+                    exit_px = round(entry_px + direction * total_gross / quantity, 2)
+                    total_initial_risk = abs(entry_px - float(trade["initial_sl"])) * quantity
+                    exit_time = max((fill.timestamp for fill in fills if fill.timestamp), default=datetime.now(IST))
                     close_stockfut_trade(
                         trade_id=trade["id"],
                         exit_price=exit_px,
-                        exit_time=datetime.now(IST).isoformat(),
+                        exit_time=exit_time.isoformat(),
                         exit_reason="RECONCILE_BROKER_FLAT",
                         pnl=round(total_net, 2),
-                        pnl_r=pnl_r,
+                        pnl_r=round(total_net / total_initial_risk, 2) if total_initial_risk > 0 else 0.0,
                         gross_pnl=round(total_gross, 2),
                         tx_costs=round(total_tx, 2),
                     )
                     log_stockfut_decision(
                         kind="RECONCILE_AUTO_CLOSE",
                         symbol=trade["symbol"],
-                        payload={"trade_id": trade["id"], "reason": "Broker position flat", "exit_price": exit_px, "pnl": round(total_net, 2)},
+                        payload={
+                            "trade_id": trade["id"], "reason": "Broker position flat",
+                            "exit_price": exit_px, "pnl": round(total_net, 2),
+                            "fills": [
+                                {"order_id": f.order_id, "quantity": f.quantity, "price": f.price}
+                                for f in fills
+                            ],
+                        },
                     )
 
         # Case 2: Broker says OPEN, but DB is FLAT
@@ -250,6 +261,8 @@ class StockfutReconciler:
 
             db_qty = int(trade.get("remaining_qty", 0))
             b_qty = abs(int(b_pos.get("quantity", 0)))
+            if exits_only and b_qty >= db_qty:
+                continue
             lot_size = int(trade.get("lot_size") or 1)
             total_qty = int(trade.get("lots") or 1) * lot_size
             side = str(trade.get("side", "LONG")).upper()
@@ -290,33 +303,16 @@ class StockfutReconciler:
 
                     if b_qty < db_qty:
                         booked_qty = db_qty - b_qty
-                        booked_lots = max(1, booked_qty // max(1, lot_size))
-                        fallback_fill = float(
-                            b_pos.get("last_price")
-                            or (trade.get("t1") if cur_status == "OPEN" else trade.get("t2"))
-                            or entry_px
+                        fills, consumed = self._match_exit_fills(k, trade, gids, gtt_by_id, booked_qty)
+                        if not fills:
+                            continue
+                        fill_px = sum(f.price * f.quantity for f in fills) / booked_qty
+                        tot_g, tot_t = _exit_totals(trade, fills)
+                        gids = [gid for gid in gids if gid not in consumed]
+                        updates.update(
+                            gross_pnl=round(tot_g, 2), tx_costs=round(tot_t, 2),
+                            pnl=round(tot_g - tot_t, 2), gtt_ids=gids,
                         )
-                        fill_px = LiveExecutor._resolve_triggered_gtt_price(
-                            k, gids, fallback_fill, gtt_cache=gtt_by_id
-                        )
-                        if booked_qty > 0 and fill_px > 0 and entry_px > 0:
-                            p_tx = calculate_transaction_costs(
-                                option_type="FUT",
-                                side=side,
-                                entry_premium=0.0,
-                                entry_underlying=entry_px,
-                                exit_premium=0.0,
-                                exit_underlying=fill_px,
-                                lot_size=lot_size,
-                                lots=booked_lots,
-                                symbol=trade["symbol"],
-                            )
-                            p_gross = (fill_px - entry_px) * booked_qty if is_long else (entry_px - fill_px) * booked_qty
-                            tot_g = float(trade.get("gross_pnl", 0.0)) + p_gross
-                            tot_t = float(trade.get("tx_costs", 0.0)) + p_tx
-                            updates["gross_pnl"] = round(tot_g, 2)
-                            updates["tx_costs"] = round(tot_t, 2)
-                            updates["pnl"] = round(tot_g - tot_t, 2)
 
                         if b_qty < total_qty and cur_status == "OPEN":
                             t1_target = float(trade.get("t1") or 0.0)
@@ -346,6 +342,13 @@ class StockfutReconciler:
                         needs_gtt_resync = True
 
                     if needs_gtt_resync:
+                        # Book the reduction and remove its completed triggers before rearming.
+                        fill_time = max((f.timestamp for f in fills if f.timestamp), default=datetime.now(IST))
+                        update_stockfut_trade(trade["id"], updates, asof=fill_time.isoformat())
+                        log.info(
+                            "[RECONCILE] Booked exit fills for #%d (%s): %s",
+                            trade["id"], tsym, [(f.order_id, f.quantity, f.price) for f in fills],
+                        )
                         last_px = float(b_pos.get("last_price") or fill_px or entry_px)
                         new_gtts, gtt_err = self._rearm_trade_gtts(
                             lex=lex,
@@ -359,7 +362,6 @@ class StockfutReconciler:
                             eff_qty=eff_qty,
                             last_px=last_px,
                         )
-                        updates["gtt_ids"] = new_gtts
                         eff_gids = new_gtts
                         if gtt_err:
                             report.gtt_mismatches.append({
@@ -371,7 +373,8 @@ class StockfutReconciler:
                                 "db_qty": eff_qty,
                                 "gtt_ids": eff_gids,
                             })
-                    update_stockfut_trade(trade["id"], updates)
+                    else:
+                        update_stockfut_trade(trade["id"], updates)
 
             # Verify GTT protection & tightened SL alignment even when DB & broker quantities match
             if not needs_gtt_resync:
@@ -433,6 +436,106 @@ class StockfutReconciler:
                 report.summary += f", {len(report.gtt_mismatches)} gtt mismatches"
 
         return report
+
+    @classmethod
+    def _match_exit_fills(
+        cls, kite: Any, trade: Dict[str, Any], gids: List[str], cache: Dict[str, Dict[str, Any]], quantity: int,
+    ) -> Tuple[List[_ExitFill], set[str]]:
+        """Match terminal broker order fills to the exact reduction in the position."""
+        fills: Dict[str, _ExitFill] = {}
+        lot_size = int(trade["lot_size"])
+        tsym = str(trade["tradingsymbol"])
+        is_long = str(trade["side"]).upper() in ("LONG", "BUY")
+        exit_side = "SELL" if is_long else "BUY"
+        unverified_trigger = False
+        if quantity <= 0 or lot_size <= 0:
+            return [], set()
+        for gid in gids:
+            gtt = cls._fetch_gtt_record(kite, gid, cache) or {}
+            if str(gtt.get("status") or "").lower() != "triggered":
+                continue
+            if (gtt.get("condition") or {}).get("tradingsymbol", tsym) != tsym:
+                continue
+            for order in gtt.get("orders") or []:
+                if not isinstance(order, dict):
+                    unverified_trigger = True
+                    continue
+                oid = ((order.get("result") or {}).get("order_result") or {}).get("order_id")
+                if not oid or str(oid) in fills:
+                    continue
+                try:
+                    history = kite.order_history(oid) or []
+                    last = history[-1] if history else {}
+                    if last.get("status") not in ("COMPLETE", "CANCELLED", "REJECTED"):
+                        unverified_trigger = True
+                        continue
+                    if (
+                        last.get("tradingsymbol", tsym) != tsym or last.get("exchange", "NFO") != "NFO"
+                        or last.get("product", "NRML") != "NRML"
+                        or last.get("transaction_type", exit_side) != exit_side
+                    ):
+                        unverified_trigger = True
+                        continue
+                    size = last.get("filled_quantity")
+                    if size == 0 and last["status"] != "COMPLETE":
+                        continue
+                    price = float(last.get("average_price") or 0.0)
+                    if type(size) is not int or size <= 0 or size % lot_size or not math.isfinite(price) or price <= 0:
+                        unverified_trigger = True
+                        continue
+                    stamp = last.get("exchange_update_timestamp") or last.get("exchange_timestamp")
+                    timestamp = datetime.fromisoformat(str(stamp)) if stamp else None
+                    if timestamp and timestamp.tzinfo is None:
+                        timestamp = timestamp.replace(tzinfo=IST)
+                    fills[str(oid)] = _ExitFill(gid, str(oid), size, price, timestamp)
+                except Exception as exc:
+                    unverified_trigger = True
+                    log.warning("[RECONCILE] Could not verify GTT exit order %s for %s: %s", oid, tsym, exc)
+
+        candidates = list(fills.values())
+        observed = sum(f.quantity for f in candidates)
+        already_booked = int(trade["lots"]) * lot_size - int(trade["remaining_qty"])
+        entry = float(trade["entry_price"])
+        direction = 1 if is_long else -1
+        prior_gross = float(trade.get("gross_pnl") or 0.0)
+        candidate_gross = sum(direction * (f.price - entry) * f.quantity for f in candidates)
+        could_be_old = already_booked == observed and math.isclose(
+            candidate_gross, prior_gross, rel_tol=0.0, abs_tol=0.01,
+        )
+        if could_be_old and trade.get("updated_at"):
+            try:
+                updated_at = datetime.fromisoformat(str(trade["updated_at"]))
+                if updated_at.tzinfo is None:
+                    updated_at = updated_at.replace(tzinfo=timezone.utc)
+                could_be_old = not all(f.timestamp and f.timestamp > updated_at for f in candidates)
+            except ValueError:
+                pass
+        if not unverified_trigger and observed == quantity and not could_be_old:
+            return candidates, {f.gtt_id for f in candidates}
+
+        # Older partial rows can still reference the already-booked GTT.
+        # Discard an earlier prefix only when its quantity and gross match the ledger.
+        if (
+            not unverified_trigger and already_booked > 0 and observed == already_booked + quantity
+            and all(f.timestamp for f in candidates)
+        ):
+            ordered = sorted(candidates, key=lambda f: f.timestamp or datetime.min.replace(tzinfo=IST))
+            booked_qty = 0
+            booked_gross = 0.0
+            for index, fill in enumerate(ordered[:-1]):
+                booked_qty += fill.quantity
+                booked_gross += direction * (fill.price - entry) * fill.quantity
+                if (
+                    booked_qty == already_booked and fill.timestamp != ordered[index + 1].timestamp
+                    and math.isclose(booked_gross, prior_gross, rel_tol=0.0, abs_tol=0.01)
+                ):
+                    return ordered[index + 1:], {f.gtt_id for f in candidates}
+
+        log.warning(
+            "[RECONCILE] Unconfirmed exit fills for #%d (%s): required_qty=%d observed_qty=%d",
+            trade["id"], tsym, quantity, observed,
+        )
+        return [], set()
 
     @staticmethod
     def _fetch_gtt_record(
@@ -584,9 +687,9 @@ class StockfutReconciler:
             k, to_cancel, shadow_mode=is_shadow, symbol=str(trade.get("symbol") or "")
         ):
             return gids, "GTT_CANCEL_UNCONFIRMED"
-        update_stockfut_trade(trade["id"], {"gtt_ids": []})
         if not is_shadow and lex._get_live_broker_position_qty(k, tsym) != (eff_qty if is_long else -eff_qty):
-            return [], "POSITION_CHANGED_AFTER_GTT_CANCEL"
+            return gids, "POSITION_CHANGED_AFTER_GTT_CANCEL"
+        update_stockfut_trade(trade["id"], {"gtt_ids": []})
         saved_ids: List[str] = []
 
         def save_ids(ids: List[str]) -> None:
