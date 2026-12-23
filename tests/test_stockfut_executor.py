@@ -511,3 +511,80 @@ def test_execute_candidate_entry_blocks_when_executable_risk_exceeds_cap():
     assert "EXECUTABLE_RISK_EXCEEDED" in p_rsn and "EXECUTABLE_RISK_EXCEEDED" in l_rsn
     paper_exec.enter.assert_not_called()
     live_exec.enter.assert_not_called()
+
+
+def test_exit_retry_forwards_refreshed_tick_aligned_limit_to_kite_place_order(monkeypatch):
+    from datetime import timedelta
+    from src.engine.live_trading import place_kite_order
+    from src.models.schema import insert_stockfut_trade
+    from src.stockfut.executor import IST
+
+    row = _sample_row()
+    kite = MagicMock()
+    kite.VARIETY_REGULAR = "regular"
+    kite.PRODUCT_NRML = "NRML"
+    kite.ORDER_TYPE_LIMIT = "LIMIT"
+    kite.quote.return_value = {f"NFO:{row.tradingsymbol}": {"last_price": 100.0}}
+    _broker_position(kite, quantity=1100)
+    kite.order_history.side_effect = [
+        [{"status": "CANCELLED", "filled_quantity": 0, "average_price": 0}],
+        [{"status": "COMPLETE", "filled_quantity": 1100, "average_price": 99.0}],
+    ]
+    kite.place_order.side_effect = ["ORD_EXIT_1", "ORD_EXIT_2"]
+    client = SimpleNamespace(kite=kite, get_futures_quotes=lambda _: {
+        row.tradingsymbol: {"timestamp": datetime.now(IST).isoformat(), "bid": 99.03},
+    })
+    executor = LiveExecutor(kite_client=client)
+    monkeypatch.setattr("src.stockfut.executor.authorize_broker_execution", lambda *a, **k:
+                        SimpleNamespace(is_authorized=True, is_shadow=False, reason="OK"))
+    monkeypatch.setattr("src.engine.live_trading.confirm_order_fill", MagicMock(side_effect=[("CANCELLED", ""), ("COMPLETE", "")]))
+    monkeypatch.setattr("src.engine.live_trading.place_kite_order", place_kite_order)
+    trade_id = insert_stockfut_trade({
+        "symbol": row.symbol, "tradingsymbol": row.tradingsymbol, "expiry": row.expiry,
+        "side": "LONG", "lots": 2, "lot_size": 550, "remaining_qty": 1100,
+        "entry_price": 105.0, "entry_time": (datetime.now(IST) - timedelta(days=1)).isoformat(),
+        "sl": 100.0, "initial_sl": 100.0, "t1": 115.0, "t2": 120.0,
+        "t1_lots": 1, "t2_lots": 1, "status": "OPEN", "mode": "LIVE",
+    })
+    assert executor.apply_exit(trade_id, ExitDecision("HARD_STOP", "EXIT_ALL", 2), {"bid": 100.0}) is True
+    assert kite.place_order.call_count == 2
+    assert kite.place_order.call_args_list[0].kwargs["price"] == 100.0
+    # Refreshed SELL bid 99.03 floors to tick 99.0 (NOT LTP-based 99.80!)
+    assert kite.place_order.call_args_list[1].kwargs["price"] == 99.0
+
+
+def test_gtt_cancel_race_preserves_gtt_ids_when_position_changed(monkeypatch):
+    from src.models.schema import insert_stockfut_trade
+    from src.stockfut.executor import IST
+
+    row = _sample_row()
+    kite = MagicMock()
+    kite.positions.side_effect = [
+        {"net": [{"exchange": "NFO", "product": "NRML", "tradingsymbol": row.tradingsymbol, "quantity": 1100}]},
+        {"net": [{"exchange": "NFO", "product": "NRML", "tradingsymbol": row.tradingsymbol, "quantity": 0}]},
+    ]
+    kite.get_gtt.return_value = {
+        "status": "triggered",
+        "orders": [{"result": {"order_result": {"order_id": "GTT_ORD_1"}}}],
+    }
+    kite.order_history.return_value = [{"status": "COMPLETE", "filled_quantity": 1100, "average_price": 1100.0}]
+    executor = LiveExecutor(kite_client=SimpleNamespace(kite=kite))
+    monkeypatch.setattr("src.stockfut.executor.authorize_broker_execution", lambda *a, **k:
+                        SimpleNamespace(is_authorized=True, is_shadow=False, reason="OK"))
+    trade_id = insert_stockfut_trade({
+        "symbol": row.symbol, "tradingsymbol": row.tradingsymbol, "expiry": row.expiry,
+        "side": "LONG", "lots": 2, "lot_size": 550, "remaining_qty": 1100,
+        "entry_price": 1125.0, "entry_time": datetime.now(IST).isoformat(),
+        "sl": 1100.0, "initial_sl": 1100.0, "t1": 1180.0, "t2": 1200.0,
+        "t1_lots": 1, "t2_lots": 1, "gtt_ids": ["GTT_RACE_1"], "status": "OPEN", "mode": "LIVE",
+    })
+    ok = executor.apply_exit(trade_id, ExitDecision("HARD_STOP", "EXIT_ALL", 2), {"bid": 1099.0})
+    assert ok is False
+    assert executor._parse_gtt_ids(get_stockfut_trade_by_id(trade_id)["gtt_ids"]) == ["GTT_RACE_1"]
+
+
+def test_projected_margin_headroom_breach_is_retryable():
+    from src.stockfut.setups import is_retryable_skip
+
+    assert is_retryable_skip("PROJECTED_MARGIN_HEADROOM_BREACH (12.0% < 20.0%)") is True
+    assert is_retryable_skip("ROLLOVER_SPREAD_UNAVAILABLE") is True

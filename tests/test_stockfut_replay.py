@@ -11,6 +11,18 @@ from src.stockfut.replay import (
 from src.stockfut.setups import WatchRow
 
 
+def test_replay_split_hal_exit_charges_entry_once():
+    position = {
+        "symbol": "HAL", "side": "LONG", "entry_date": "2026-12-18", "entry_price": 5462.0,
+        "remaining_lots": 1, "lot_size": 150, "sl": 5350.0, "sl_distance": 112.0,
+        "t1": 5792.50, "t2": 5811.00, "entry_idx": 0, "status": "OPEN",
+    }
+    first = ReplayEngine._close_pos_record(position, 5792.50, "2026-12-21", 1, "T1_HIT")
+    runner = ReplayEngine._close_pos_record({**position, "status": "PARTIAL"}, 5811.00, "2026-12-21", 1, "T2_HIT")
+    assert (first.tx_costs, runner.tx_costs) == (536.47, 514.32)
+    assert round(first.net_pnl + runner.net_pnl, 2) == 100874.21
+
+
 def test_replay_initialization():
     engine = ReplayEngine(capital=10000000.0)
     report = engine.run_replay(symbol_daily_data={}, lot_sizes={})

@@ -198,9 +198,8 @@ def run_with_timeout(func, timeout: int = 600, *args, **kwargs) -> bool:
         existing_p = _ACTIVE_TASKS.get(func_name)
         if existing_p and existing_p.is_alive():
             log.warning(
-                "Watchdog: task '%s' is already active in process %s — skipping overlapping execution",
+                "Watchdog: task '%s' already has an active worker — skipping overlapping execution",
                 func_name,
-                existing_p.pid,
             )
             return False
 
@@ -240,12 +239,13 @@ def run_with_timeout(func, timeout: int = 600, *args, **kwargs) -> bool:
         _ACTIVE_TASKS[func_name] = p
         p.start()
 
-    start_ts = time.time()
+    start_ts = time.monotonic()
+    deadline = start_ts + timeout
     while p.is_alive():
-        p.join(timeout=10.0)
-        elapsed = int(time.time() - start_ts)
+        p.join(timeout=max(0.0, min(10.0, deadline - time.monotonic())))
+        elapsed = int(time.monotonic() - start_ts)
         touch_heartbeat(f"executing {func_name} ({elapsed}s)")
-        if time.time() - start_ts >= timeout:
+        if p.is_alive() and time.monotonic() >= deadline:
             log.error(
                 "Watchdog: function '%s' timed out after %ds and is hung — terminating %s %s",
                 func_name,
@@ -272,7 +272,15 @@ def run_with_timeout(func, timeout: int = 600, *args, **kwargs) -> bool:
                 pass
             with _ACTIVE_TASKS_LOCK:
                 if _ACTIVE_TASKS.get(func_name) is p:
-                    _ACTIVE_TASKS.pop(func_name, None)
+                    if p.is_alive():
+                        log.warning(
+                            "Watchdog: keeping timed-out '%s' (%s %s) registered until it terminates to prevent overlap",
+                            func_name,
+                            "process" if use_process else "thread",
+                            p.pid if use_process else p.ident,
+                        )
+                    else:
+                        _ACTIVE_TASKS.pop(func_name, None)
             return False
 
     with _ACTIVE_TASKS_LOCK:
@@ -1555,6 +1563,7 @@ def _check_live_exits(symbol: str, underlying: float, strikes: list[dict]) -> No
 
 def _update_live_cmps() -> None:
     """Lightweight live CMP refresh for symbols with OPEN trades."""
+    deadline = time.monotonic() + 90.0
     from src.models.schema import get_conn, insert_snapshots, insert_underlying_price
 
     # Reclaim live trades stuck in EXIT_PENDING (process died mid-exit or the
@@ -1628,12 +1637,15 @@ def _update_live_cmps() -> None:
         return required
 
     def _update_single_symbol(symbol: str) -> None:
-        if not _is_open_for(symbol):
+        if time.monotonic() >= deadline or not _is_open_for(symbol):
             return
         try:
             # Get strikes from open trades to ensure they're included in fetch
             required_strikes = _get_required_strikes(symbol)
             oc_data = fetch_option_chain(symbol, required_strikes=required_strikes)
+            if time.monotonic() >= deadline:
+                log.warning("Discarding expired live CMP refresh for %s", symbol)
+                return
             if oc_data and oc_data.get("strikes"):
                 fetched_at = datetime.now(timezone.utc).isoformat()
                 underlying = oc_data["underlying_price"]
@@ -1673,19 +1685,22 @@ def _update_live_cmps() -> None:
                 )
 
                 # H4 fix: check live trade SL/Target exits between full scans
-                _check_live_exits(symbol, underlying, oc_data.get("strikes") or [])
+                if time.monotonic() < deadline:
+                    _check_live_exits(symbol, underlying, oc_data.get("strikes") or [])
         except Exception as e:
             log.warning("Live CMP refresh failed for %s: %s", symbol, e)
 
-    # Run all symbol refreshes in parallel. Timeout after 60 seconds to prevent
-    # blockages or watchdog timeouts.
+    # Wait for workers to exit so a delayed fetch cannot overlap the next refresh.
+    # Expired workers discard their results before reaching the exit evaluator.
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=len(open_symbols)
     ) as executor:
         futures = {
             executor.submit(_update_single_symbol, sym): sym for sym in open_symbols
         }
-        done, not_done = concurrent.futures.wait(futures.keys(), timeout=90)
+        _, not_done = concurrent.futures.wait(
+            futures.keys(), timeout=max(0.0, deadline - time.monotonic())
+        )
         for f in not_done:
             sym = futures[f]
             log.warning(

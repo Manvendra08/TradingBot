@@ -22,6 +22,7 @@ from src.fetchers.kite_fetcher import KiteDataClient, get_kite_data_client
 from src.models.schema import (
     close_stockfut_trade,
     get_open_stockfut_trades,
+    get_recorded_stockfut_fill_ids,
     log_stockfut_decision,
     update_stockfut_trade,
 )
@@ -59,6 +60,7 @@ class ReconcileReport:
     broker_open_db_flat: List[Dict[str, Any]] = field(default_factory=list)
     quantity_mismatches: List[Dict[str, Any]] = field(default_factory=list)
     gtt_mismatches: List[Dict[str, Any]] = field(default_factory=list)
+    unresolved_protection_failures: List[Dict[str, Any]] = field(default_factory=list)
     is_clean: bool = True
     summary: str = "CLEAN"
 
@@ -70,23 +72,45 @@ class _ExitFill:
     quantity: int
     price: float
     timestamp: Optional[datetime]
+    broker_trade_id: str = ""
 
 
-def _exit_totals(trade: Dict[str, Any], fills: List[_ExitFill]) -> Tuple[float, float]:
+def _exit_totals(
+    trade: Dict[str, Any], fills: List[_ExitFill]
+) -> Tuple[float, float, List[Dict[str, Any]]]:
     entry = float(trade["entry_price"])
     side = str(trade["side"]).upper()
     direction = 1 if side in ("LONG", "BUY") else -1
+    exit_side = "SELL" if direction == 1 else "BUY"
     lot_size = int(trade["lot_size"])
+    already_booked = int(trade["lots"]) * lot_size - int(trade["remaining_qty"])
+    entry_charged = already_booked > 0
     gross = float(trade.get("gross_pnl") or 0.0)
     fees = float(trade.get("tx_costs") or 0.0)
+    fill_records: List[Dict[str, Any]] = []
     for fill in fills:
-        gross += direction * (fill.price - entry) * fill.quantity
-        fees += calculate_transaction_costs(
+        fill_gross = direction * (fill.price - entry) * fill.quantity
+        fill_fee = calculate_transaction_costs(
             option_type="FUT", side=side, entry_premium=0.0, exit_premium=0.0,
             entry_underlying=entry, exit_underlying=fill.price,
             lot_size=lot_size, lots=fill.quantity // lot_size, symbol=trade["symbol"],
+            include_entry_brokerage=not entry_charged,
         )
-    return gross, fees
+        entry_charged = True
+        gross += fill_gross
+        fees += fill_fee
+        fill_records.append({
+            "broker_order_id": fill.order_id,
+            "broker_trade_id": fill.broker_trade_id,
+            "gtt_id": fill.gtt_id,
+            "side": exit_side,
+            "quantity": fill.quantity,
+            "price": fill.price,
+            "fill_time": fill.timestamp.isoformat() if fill.timestamp else None,
+            "gross_pnl": round(fill_gross, 2),
+            "charges": round(fill_fee, 2),
+        })
+    return gross, fees, fill_records
 
 
 def heartbeat_gap_alert(open_positions_count: int, minutes_down: int) -> bool:
@@ -209,7 +233,7 @@ class StockfutReconciler:
                         continue
                     if lex_flat._get_live_broker_position_qty(k, tsym) != 0:
                         continue
-                    total_gross, total_tx = _exit_totals(trade, fills)
+                    total_gross, total_tx, fill_records = _exit_totals(trade, fills)
                     total_net = total_gross - total_tx
                     entry_px = float(trade["entry_price"])
                     quantity = int(trade["lots"]) * int(trade["lot_size"])
@@ -226,6 +250,7 @@ class StockfutReconciler:
                         pnl_r=round(total_net / total_initial_risk, 2) if total_initial_risk > 0 else 0.0,
                         gross_pnl=round(total_gross, 2),
                         tx_costs=round(total_tx, 2),
+                        fills=fill_records,
                     )
                     log_stockfut_decision(
                         kind="RECONCILE_AUTO_CLOSE",
@@ -301,13 +326,14 @@ class StockfutReconciler:
                     updates: Dict[str, Any] = {"remaining_qty": b_qty}
                     eff_qty = b_qty
 
+                    fill_records: List[Dict[str, Any]] = []
                     if b_qty < db_qty:
                         booked_qty = db_qty - b_qty
                         fills, consumed = self._match_exit_fills(k, trade, gids, gtt_by_id, booked_qty)
                         if not fills:
                             continue
                         fill_px = sum(f.price * f.quantity for f in fills) / booked_qty
-                        tot_g, tot_t = _exit_totals(trade, fills)
+                        tot_g, tot_t, fill_records = _exit_totals(trade, fills)
                         gids = [gid for gid in gids if gid not in consumed]
                         updates.update(
                             gross_pnl=round(tot_g, 2), tx_costs=round(tot_t, 2),
@@ -344,7 +370,9 @@ class StockfutReconciler:
                     if needs_gtt_resync:
                         # Book the reduction and remove its completed triggers before rearming.
                         fill_time = max((f.timestamp for f in fills if f.timestamp), default=datetime.now(IST))
-                        update_stockfut_trade(trade["id"], updates, asof=fill_time.isoformat())
+                        update_stockfut_trade(
+                            trade["id"], updates, asof=fill_time.isoformat(), fills=fill_records
+                        )
                         log.info(
                             "[RECONCILE] Booked exit fills for #%d (%s): %s",
                             trade["id"], tsym, [(f.order_id, f.quantity, f.price) for f in fills],
@@ -364,7 +392,7 @@ class StockfutReconciler:
                         )
                         eff_gids = new_gtts
                         if gtt_err:
-                            report.gtt_mismatches.append({
+                            failure = {
                                 "symbol": trade["symbol"],
                                 "tradingsymbol": tsym,
                                 "trade_id": trade["id"],
@@ -372,7 +400,9 @@ class StockfutReconciler:
                                 "db_sl": eff_sl,
                                 "db_qty": eff_qty,
                                 "gtt_ids": eff_gids,
-                            })
+                            }
+                            report.gtt_mismatches.append(failure)
+                            report.unresolved_protection_failures.append(failure)
                     else:
                         update_stockfut_trade(trade["id"], updates)
 
@@ -422,7 +452,26 @@ class StockfutReconciler:
                         )
                         update_stockfut_trade(trade["id"], {"gtt_ids": new_gtts})
                         if gtt_err:
+                            report.unresolved_protection_failures.append({
+                                "symbol": trade["symbol"],
+                                "tradingsymbol": tsym,
+                                "trade_id": trade["id"],
+                                "reason": gtt_err,
+                                "db_sl": eff_sl,
+                                "db_qty": eff_qty,
+                                "gtt_ids": new_gtts,
+                            })
                             log.critical("[RECONCILE] Failed syncing GTTs for #%d (%s): %s", trade["id"], tsym, gtt_err)
+                    else:
+                        report.unresolved_protection_failures.append({
+                            "symbol": trade["symbol"],
+                            "tradingsymbol": tsym,
+                            "trade_id": trade["id"],
+                            "reason": mismatch,
+                            "db_sl": eff_sl,
+                            "db_qty": eff_qty,
+                            "gtt_ids": eff_gids,
+                        })
 
         if report.is_clean:
             report.summary = "ALL_MATCHED"
@@ -450,18 +499,24 @@ class StockfutReconciler:
         unverified_trigger = False
         if quantity <= 0 or lot_size <= 0:
             return [], set()
+        recorded_order_ids = get_recorded_stockfut_fill_ids(int(trade["id"]))
         for gid in gids:
             gtt = cls._fetch_gtt_record(kite, gid, cache) or {}
             if str(gtt.get("status") or "").lower() != "triggered":
                 continue
-            if (gtt.get("condition") or {}).get("tradingsymbol", tsym) != tsym:
+            cond = gtt.get("condition") if isinstance(gtt.get("condition"), dict) else {}
+            if str(cond.get("tradingsymbol") or "").upper() != tsym.upper():
+                unverified_trigger = True
+                continue
+            if cond.get("exchange") is not None and str(cond.get("exchange")).upper() != "NFO":
+                unverified_trigger = True
                 continue
             for order in gtt.get("orders") or []:
                 if not isinstance(order, dict):
                     unverified_trigger = True
                     continue
                 oid = ((order.get("result") or {}).get("order_result") or {}).get("order_id")
-                if not oid or str(oid) in fills:
+                if not oid or str(oid) in fills or str(oid) in recorded_order_ids:
                     continue
                 try:
                     history = kite.order_history(oid) or []
@@ -470,9 +525,10 @@ class StockfutReconciler:
                         unverified_trigger = True
                         continue
                     if (
-                        last.get("tradingsymbol", tsym) != tsym or last.get("exchange", "NFO") != "NFO"
-                        or last.get("product", "NRML") != "NRML"
-                        or last.get("transaction_type", exit_side) != exit_side
+                        str(last.get("tradingsymbol") or "").upper() != tsym.upper()
+                        or str(last.get("exchange") or "").upper() != "NFO"
+                        or str(last.get("product") or "").upper() != "NRML"
+                        or str(last.get("transaction_type") or "").upper() != exit_side
                     ):
                         unverified_trigger = True
                         continue
@@ -487,13 +543,23 @@ class StockfutReconciler:
                     timestamp = datetime.fromisoformat(str(stamp)) if stamp else None
                     if timestamp and timestamp.tzinfo is None:
                         timestamp = timestamp.replace(tzinfo=IST)
-                    fills[str(oid)] = _ExitFill(gid, str(oid), size, price, timestamp)
+                    broker_tid = str(last.get("trade_id") or "")
+                    fills[str(oid)] = _ExitFill(gid, str(oid), size, price, timestamp, broker_tid)
                 except Exception as exc:
                     unverified_trigger = True
                     log.warning("[RECONCILE] Could not verify GTT exit order %s for %s: %s", oid, tsym, exc)
 
         candidates = list(fills.values())
         observed = sum(f.quantity for f in candidates)
+        if recorded_order_ids:
+            if not unverified_trigger and observed == quantity:
+                return candidates, {f.gtt_id for f in candidates}
+            log.warning(
+                "[RECONCILE] Unconfirmed exit fills for #%d (%s): required_qty=%d observed_qty=%d",
+                trade["id"], tsym, quantity, observed,
+            )
+            return [], set()
+
         already_booked = int(trade["lots"]) * lot_size - int(trade["remaining_qty"])
         entry = float(trade["entry_price"])
         direction = 1 if is_long else -1
@@ -590,6 +656,7 @@ class StockfutReconciler:
         tick_size: float,
         gtt_by_id: Dict[str, Dict[str, Any]],
         has_gtt_snapshot: bool,
+        require_verified_protection: bool = False,
     ) -> Optional[str]:
         """Return mismatch reason if live GTTs disagree with DB SL/qty/status, else None."""
         records: Dict[str, Optional[Dict[str, Any]]] = {
@@ -608,6 +675,27 @@ class StockfutReconciler:
             g_stat = str(rec.get("status") or "").lower()
             if g_stat != "active":
                 return f"GTT_NOT_ACTIVE:{gid}:{g_stat or 'unknown'}"
+            if require_verified_protection:
+                condition = rec.get("condition") or {}
+                if (
+                    str(condition.get("tradingsymbol") or "").upper() != tsym
+                    or str(condition.get("exchange") or "").upper() != "NFO"
+                ):
+                    return f"GTT_INSTRUMENT_UNVERIFIED:{gid}"
+                orders = rec.get("orders") or []
+                qty = cls._gtt_order_qty(rec)
+                exit_side = "SELL" if is_long else "BUY"
+                if qty <= 0 or len(orders) != 2 or any(
+                    not isinstance(order, dict)
+                    or int(order.get("quantity") or 0) != qty
+                    or str(order.get("product") or "").upper() != "NRML"
+                    or str(order.get("transaction_type") or "").upper() != exit_side
+                    for order in orders
+                ):
+                    return f"GTT_ORDERS_UNVERIFIED:{gid}"
+                prices = cls._extract_gtt_sl_target(rec, is_long)
+                if any(price is None or not math.isfinite(price) or price <= 0 for price in prices):
+                    return f"GTT_PRICES_UNVERIFIED:{gid}"
 
         if eff_status == "PARTIAL" and len(gids) != 1:
             return f"PARTIAL_EXPECTED_SINGLE_GTT:{len(gids)}"

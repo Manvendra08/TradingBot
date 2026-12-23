@@ -53,11 +53,21 @@ def test_scheduler_watchdog():
 
     assert run_with_timeout(quick_func, timeout=1) is True
 
-    # Test timeout on hang
-    def slow_func():
-        time.sleep(2)
+    from threading import Event
 
-    assert run_with_timeout(slow_func, timeout=0.1) is False
+    release = Event()
+    started = Event()
+
+    def slow_func():
+        started.set()
+        release.wait(5)
+
+    try:
+        assert run_with_timeout(slow_func, timeout=0.1) is False
+        assert started.is_set()
+        assert run_with_timeout(slow_func, timeout=0.1) is False
+    finally:
+        release.set()
 
 
 @patch("requests.Session")

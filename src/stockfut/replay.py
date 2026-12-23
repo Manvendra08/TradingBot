@@ -271,6 +271,7 @@ class ReplayEngine:
             symbol=sym,
             entry_date=date.fromisoformat(pos["entry_date"]),
             exit_date=date.fromisoformat(exit_date),
+            include_entry_brokerage=pos.get("status") != "PARTIAL",
         )
         net_pnl = gross_pnl - tx
         initial_risk = pos["sl_distance"] * size * pos_lots

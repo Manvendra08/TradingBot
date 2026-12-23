@@ -52,6 +52,18 @@ def is_current_futures_quote(quote: Dict[str, Any]) -> bool:
     return -5 <= (datetime.now(IST) - asof).total_seconds() <= 60
 
 
+def _align_limit_to_tick(price: float, side: str, tick_size: float) -> float:
+    """Round an executable limit conservatively to the contract tick size."""
+    tick = tick_size if math.isfinite(tick_size) and tick_size > 0 else 0.05
+    decimals = 2 if tick >= 0.01 else 4
+    scaled = price / tick
+    if side.upper() == "SELL":
+        aligned = math.floor(scaled + 1e-9) * tick
+    else:
+        aligned = math.ceil(scaled - 1e-9) * tick
+    return round(max(tick, aligned), decimals)
+
+
 class PaperExecutor:
     """Executes paper swing trades for stock futures with realistic friction."""
 
@@ -188,6 +200,7 @@ class PaperExecutor:
                 return False
             new_remaining_qty = max(0, curr_remaining_qty - booked_qty)
 
+            already_booked = int(trade["lots"]) * lot_size - curr_remaining_qty
             tx_costs = calculate_transaction_costs(
                 option_type="FUT",
                 side=side,
@@ -198,6 +211,7 @@ class PaperExecutor:
                 lot_size=lot_size,
                 lots=booked_lots,
                 symbol=trade["symbol"],
+                include_entry_brokerage=(already_booked <= 0),
             )
             gross = (exit_price - entry_price) * booked_qty if side == "LONG" else (entry_price - exit_price) * booked_qty
             total_gross = float(trade.get("gross_pnl", 0.0)) + gross
@@ -242,6 +256,7 @@ class PaperExecutor:
             if close_qty <= 0:
                 return False
 
+            already_booked = int(trade["lots"]) * lot_size - close_qty
             tx_costs = calculate_transaction_costs(
                 option_type="FUT",
                 side=side,
@@ -252,6 +267,7 @@ class PaperExecutor:
                 lot_size=lot_size,
                 lots=close_lots,
                 symbol=trade["symbol"],
+                include_entry_brokerage=(already_booked <= 0),
             )
             gross = (exit_price - entry_price) * close_qty if side == "LONG" else (entry_price - exit_price) * close_qty
             total_gross = float(trade.get("gross_pnl", 0.0)) + gross
@@ -606,6 +622,7 @@ class LiveExecutor:
                 expected_price=price, tick_size=self._resolve_tick_size(tradingsymbol),
                 lot_size=lot_size, stockfut_order_tag=tag,
                 stockfut_entry_limit=price if recovery["kind"] == "ENTRY" else None,
+                stockfut_exit_limit=price if recovery["kind"] == "EXIT" else None,
             )
             if not shadow_mode:
                 update_stockfut_order_intent(tag, "RECOVERY_PENDING", broker_order_id=oid)
@@ -841,10 +858,15 @@ class LiveExecutor:
         old_ids = self._parse_gtt_ids(trade.get("gtt_ids"))
         if not self._cancel_gtts(kite, old_ids, shadow_mode, symbol, cancel_working=decision.action == "EXIT_ALL"):
             return False
-        update_stockfut_trade(trade_id, {"gtt_ids": []})
+        # Verify broker position BEFORE mutating/dropping stored GTT evidence so
+        # reconciliation retains the trigger IDs if a GTT filled during cancel.
         if not shadow_mode and self._get_live_broker_position_qty(kite, tsym) != expected_qty:
             return False
-        price = float(quote.get("bid" if side == "SELL" else "ask") or quote.get("price") or trade["entry_price"])
+        raw_price = float(quote.get("bid" if side == "SELL" else "ask") or quote.get("price") or trade["entry_price"])
+        if not math.isfinite(raw_price) or raw_price <= 0:
+            return False
+        tick_size = self._resolve_tick_size(tsym)
+        price = _align_limit_to_tick(raw_price, side, tick_size)
         if decision.action == "TIGHTEN_SL":
             tightened = {**trade, "sl": self._tighten_sl_monotonically(trade["side"], trade["sl"], decision.new_sl)}
             if self._protect_trade(kite, tightened, price, shadow_mode):
@@ -857,7 +879,7 @@ class LiveExecutor:
         fill = self._submit(
             kite, symbol=symbol, tradingsymbol=tsym, side=side, quantity=quantity,
             lot_size=lot_size, price=price, shadow_mode=shadow_mode,
-            recovery={"kind": "EXIT", "trade_id": trade_id, "decision": asdict(decision)},
+            recovery={"kind": "EXIT", "trade_id": trade_id, "decision": asdict(decision), "prior_gtt_ids": old_ids},
         )
         if (
             not shadow_mode and decision.action == "EXIT_ALL"
@@ -880,11 +902,11 @@ class LiveExecutor:
                     scan_context={"strategy": "STOCKFUT", "asset_class": "STOCKFUT", "expiry": trade["expiry"]},
                 ).is_authorized
             ):
-                price = fresh_price
+                price = _align_limit_to_tick(fresh_price, side, tick_size)
                 fill = self._submit(
                     kite, symbol=symbol, tradingsymbol=tsym, side=side, quantity=quantity,
                     lot_size=lot_size, price=price, shadow_mode=False,
-                    recovery={"kind": "EXIT", "trade_id": trade_id, "decision": asdict(decision)},
+                    recovery={"kind": "EXIT", "trade_id": trade_id, "decision": asdict(decision), "prior_gtt_ids": old_ids},
                 )
         if not fill:
             log.critical("[%s] Stock futures exit for #%d requires order reconciliation", symbol, trade_id)
@@ -909,20 +931,39 @@ class LiveExecutor:
             return False
         entry = float(trade["entry_price"])
         side = str(trade["side"])
-        costs = calculate_transaction_costs(
+        exit_side = "SELL" if side.upper() in ("LONG", "BUY") else "BUY"
+        already_booked = int(trade["lots"]) * lot_size - int(trade["remaining_qty"])
+        fill_cost = calculate_transaction_costs(
             option_type="FUT", side=side, entry_premium=0.0, exit_premium=0.0,
             entry_underlying=entry, exit_underlying=exit_price, lot_size=lot_size,
             lots=max(1, quantity // lot_size), symbol=trade["symbol"],
+            include_entry_brokerage=(already_booked <= 0),
         )
-        gross = float(trade.get("gross_pnl") or 0) + (exit_price - entry) * quantity * (1 if side == "LONG" else -1)
-        costs += float(trade.get("tx_costs") or 0)
+        fill_gross = (exit_price - entry) * quantity * (1 if side == "LONG" else -1)
+        gross = float(trade.get("gross_pnl") or 0) + fill_gross
+        costs = float(trade.get("tx_costs") or 0) + fill_cost
         net = gross - costs
         risk = abs(entry - float(trade["initial_sl"])) * int(trade["lots"]) * lot_size
+        fill_records = (
+            [{
+                "broker_order_id": str(fill["order_id"]),
+                "broker_trade_id": str(fill.get("trade_id") or ""),
+                "side": exit_side,
+                "quantity": quantity,
+                "price": exit_price,
+                "fill_time": asof.isoformat(),
+                "gross_pnl": round(fill_gross, 2),
+                "charges": round(fill_cost, 2),
+            }]
+            if not shadow_mode and fill.get("order_id")
+            else None
+        )
         if not remaining:
             close_stockfut_trade(
                 trade_id, exit_price, asof.isoformat(), decision.rule, round(net, 2),
                 round(net / risk, 2) if risk else 0.0, round(gross, 2), round(costs, 2),
                 order_intent_id=fill["intent_id"],
+                fills=fill_records,
             )
             return True
         t1_completed = decision.action == "PARTIAL_T1" and quantity == decision.lots * lot_size
@@ -932,7 +973,9 @@ class LiveExecutor:
             "sl": sl, "gtt_ids": [], "pnl": round(net, 2), "gross_pnl": round(gross, 2),
             "tx_costs": round(costs, 2),
         }
-        update_stockfut_trade(trade_id, updates, order_intent_id=fill["intent_id"], asof=asof.isoformat())
+        update_stockfut_trade(
+            trade_id, updates, order_intent_id=fill["intent_id"], asof=asof.isoformat(), fills=fill_records
+        )
         expected_qty = remaining if side == "LONG" else -remaining
         if shadow_mode or self._get_live_broker_position_qty(kite, str(trade["tradingsymbol"])) == expected_qty:
             self._protect_trade(kite, {**trade, **updates}, exit_price, shadow_mode)

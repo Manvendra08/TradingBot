@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 import time
 from datetime import date, datetime, time as dt_time, timedelta, timezone
@@ -58,6 +59,7 @@ from src.stockfut.features import (
 from src.stockfut.levels import build_zones, prior_thesis_level
 from src.stockfut.portfolio_risk import check_entry
 from src.stockfut.reconcile import (
+    ReconcileReport,
     StockfutReconciler,
     base_symbol_from_fut,
     extract_nfo_stockfut_positions,
@@ -155,7 +157,14 @@ def job_stockfut_morning_refresh() -> None:
         log.error("[STOCKFUT 08:45] Morning refresh failed: %s", e)
 
 
-def _load_execution_contexts(client: Any, live_on: bool, rt_cfg: Dict[str, Any]) -> Dict[str, Any]:
+def _load_execution_contexts(
+    client: Any,
+    live_on: bool,
+    rt_cfg: Dict[str, Any],
+    *,
+    reconcile_report: Optional[ReconcileReport] = None,
+    reconcile_failed: bool = False,
+) -> Dict[str, Any]:
     """Load separated PAPER and LIVE/Broker risk & dedupe contexts."""
     all_open = get_open_stockfut_trades()
     paper_open = [t for t in all_open if str(t.get("mode", "")).upper() == "PAPER"]
@@ -167,7 +176,21 @@ def _load_execution_contexts(client: Any, live_on: bool, rt_cfg: Dict[str, Any])
     live_risk_positions: List[Dict[str, Any]] = list(live_open)
 
     broker_sync_ok = True
+    protection_sync_ok = True
     if live_on and not is_shadow:
+        if reconcile_failed:
+            protection_sync_ok = False
+            log.warning("[STOCKFUT] Pre-entry exit reconciliation raised; blocking live entries (fail-closed)")
+        elif reconcile_report is not None and reconcile_report.unresolved_protection_failures:
+            protection_sync_ok = False
+            syms = ", ".join(
+                str(f.get("tradingsymbol") or f.get("symbol") or "?")
+                for f in reconcile_report.unresolved_protection_failures
+            )
+            log.warning(
+                "[STOCKFUT] Unresolved GTT protection failure(s) for %s; blocking new live entries",
+                syms,
+            )
         kite = getattr(client, "kite", None) if client else None
         if not kite or not hasattr(kite, "positions"):
             broker_sync_ok = False
@@ -195,6 +218,46 @@ def _load_execution_contexts(client: Any, live_on: bool, rt_cfg: Dict[str, Any])
                             "[STOCKFUT] Broker position mismatch: trade_id=%s contract=%s "
                             "db_qty=%d broker_qty=%d broker_product=%s; blocking live entries",
                             position.get("id"), tsym, expected_qty, broker_qty, b_pos.get("product") or "missing",
+                        )
+                if protection_sync_ok and live_open:
+                    try:
+                        raw_gtts = kite.get_gtts()
+                        if not isinstance(raw_gtts, list) or any(
+                            not isinstance(g, dict) or g.get("id") is None for g in raw_gtts
+                        ):
+                            raise ValueError("Invalid broker GTT snapshot")
+                        gtt_by_id = {
+                            str(g["id"]): g for g in raw_gtts
+                            if isinstance(g, dict) and g.get("id") is not None
+                        }
+                        lex_chk = LiveExecutor(kite_client=client)
+                        for position in live_open:
+                            tsym = str(position.get("tradingsymbol", "")).upper()
+                            mismatch = StockfutReconciler._check_gtts_sync(
+                                k=kite,
+                                gids=LiveExecutor._parse_gtt_ids(position.get("gtt_ids")),
+                                tsym=tsym,
+                                eff_status=str(position.get("status") or "OPEN").upper(),
+                                eff_sl=float(position.get("sl") or position.get("initial_sl") or 0.0),
+                                t2=float(position.get("t2") or 0.0),
+                                eff_qty=int(position.get("remaining_qty") or 0),
+                                is_long=str(position.get("side") or "LONG").upper() in ("LONG", "BUY"),
+                                tick_size=lex_chk._resolve_tick_size(tsym),
+                                gtt_by_id=gtt_by_id,
+                                has_gtt_snapshot=True,
+                                require_verified_protection=True,
+                            )
+                            if mismatch:
+                                protection_sync_ok = False
+                                log.warning(
+                                    "[STOCKFUT] Open live position %s has unresolved protection mismatch (%s); blocking new live entries",
+                                    tsym, mismatch,
+                                )
+                    except Exception as gtt_exc:
+                        protection_sync_ok = False
+                        log.warning(
+                            "[STOCKFUT] GTT protection verification failed (%s); blocking new live entries (fail-closed)",
+                            gtt_exc,
                         )
                 for tsym, b_pos in broker_fut_map.items():
                     b_sym = base_symbol_from_fut(tsym)
@@ -252,6 +315,7 @@ def _load_execution_contexts(client: Any, live_on: bool, rt_cfg: Dict[str, Any])
         "open_live_symbols": open_live_symbols,
         "live_risk_positions": live_risk_positions,
         "broker_sync_ok": broker_sync_ok,
+        "protection_sync_ok": protection_sync_ok,
         "live_unrealized_pnl": live_unrealized_pnl,
         "paper_unrealized_pnl": paper_unrealized_pnl,
     }
@@ -325,6 +389,8 @@ def _execute_candidate_entry(
             live_reason = "STALE_OR_UNKNOWN_QUOTE_TIME"
         elif not ctx["broker_sync_ok"]:
             live_reason = "BROKER_SYNC_FAILED"
+        elif not ctx.get("protection_sync_ok", True):
+            live_reason = "UNRESOLVED_PROTECTION_FAILURE"
         elif sym_upper in ctx["open_live_symbols"]:
             live_reason = "ALREADY_OPEN_BROKER_OR_DB"
         else:
@@ -590,13 +656,22 @@ def _run_morning_execution_locked() -> None:
         log.info("[STOCKFUT 09:30] Stock Futures paper and live execution disabled; skipping entries")
         return
 
+    pre_entry_report: Optional[ReconcileReport] = None
+    pre_entry_reconcile_failed = False
     if live_on and not rt_cfg.get("live_shadow_mode", True):
         # The periodic job yields this window. Sync confirmed exits under the same lock.
         try:
-            StockfutReconciler(kite_client=client).reconcile(exits_only=True)
+            raw_report = StockfutReconciler(kite_client=client).reconcile(exits_only=True)
+            if isinstance(raw_report, ReconcileReport):
+                pre_entry_report = raw_report
         except Exception:
+            pre_entry_reconcile_failed = True
             log.exception("[STOCKFUT 09:30] Pre-entry exit reconciliation failed")
-    ctx = _load_execution_contexts(client=client, live_on=live_on, rt_cfg=rt_cfg)
+    ctx = _load_execution_contexts(
+        client=client, live_on=live_on, rt_cfg=rt_cfg,
+        reconcile_report=pre_entry_report,
+        reconcile_failed=pre_entry_reconcile_failed,
+    )
     sector_map = load_stockfut_sectors()
     equity = resolve_stockfut_equity(cfg, rt_cfg.get("total_capital"))
 
@@ -633,25 +708,39 @@ def _run_morning_execution_locked() -> None:
     fills: List[Dict[str, Any]] = []
     rejections: List[Dict[str, Any]] = []
 
-    for r_dict in armed_rows:
-        row = _watchlist_dict_to_row(r_dict)
-        row, roll_skip = _apply_rollover_to_row(row, rollover_map, live_quotes, cfg, equity)
-        if roll_skip:
-            update_stockfut_watchlist_status(r_dict["id"], status="SKIPPED", skip_reason=roll_skip)
-            rejections.append({"symbol": row.symbol, "reason": roll_skip})
-            continue
-        sym_upper = row.symbol.upper()
-        paper_already = (not paper_on) or (sym_upper in ctx["open_paper_symbols"])
-        live_already = (not live_on) or (sym_upper in ctx["open_live_symbols"])
-        if paper_already and live_already:
-            update_stockfut_watchlist_status(r_dict["id"], status="SKIPPED", skip_reason="ALREADY_OPEN")
-            rejections.append({"symbol": row.symbol, "reason": "ALREADY_OPEN"})
-            continue
+    def _build_fill_alert(
+        row: WatchRow, quote: Dict[str, Any], live_tid: Optional[int], paper_tid: Optional[int]
+    ) -> Dict[str, Any]:
+        rec_tid = live_tid or paper_tid
+        trade_rec = get_stockfut_trade_by_id(rec_tid) if rec_tid else None
+        actual_mode = str(
+            (trade_rec or {}).get("mode") or (ctx.get("live_mode", "LIVE") if live_tid else "PAPER")
+        ).upper()
+        return {
+            "tradingsymbol": row.tradingsymbol,
+            "symbol": row.symbol,
+            "direction": row.side,
+            "lots": int((trade_rec or {}).get("lots") or row.lots),
+            "requested_lots": row.lots,
+            "entry_price": float(
+                (trade_rec or {}).get("entry_price") or quote.get("entry_limit_price") or quote["price"]
+            ),
+            "sl_price": float((trade_rec or {}).get("sl") or row.sl),
+            "t1_price": float((trade_rec or {}).get("t1") or row.t1),
+            "mode": actual_mode,
+        }
 
-        # Open check — use stored ATR from EOD scan; fall back to SL distance
-        stored_atr = float(r_dict.get("atr") or 0.0)
-        atr = stored_atr if stored_atr > 0 else abs(row.planned_entry - row.sl)
-        quote, open_reason = _prepare_scheduled_entry_quote(row, live_quotes.get(row.tradingsymbol) or {}, cfg)
+    transient_quote_prefixes = (
+        "INVALID_DEPTH",
+        "MISSING_OR_INVALID_DEPTH",
+        "INSUFFICIENT_ENTRY_DEPTH",
+        "STALE_OR_UNKNOWN_QUOTE_TIME",
+        "MISSING_QUOTE",
+    )
+    deferred_refresh: List[Tuple[Dict[str, Any], WatchRow, float]] = []
+
+    def _try_candidate(r_dict: Dict[str, Any], row: WatchRow, atr: float, q_raw: Dict[str, Any], allow_refresh: bool) -> None:
+        quote, open_reason = _prepare_scheduled_entry_quote(row, q_raw, cfg)
         passed_open, open_reason = open_check(
             row,
             quote=quote,
@@ -671,11 +760,14 @@ def _run_morning_execution_locked() -> None:
             min_sessions_near=int(cfg.get("min_sessions_to_expiry_near", 1)),
         ) if quote else (False, open_reason)
         if not passed_open:
+            if allow_refresh and str(open_reason or "").upper().startswith(transient_quote_prefixes):
+                deferred_refresh.append((r_dict, row, atr))
+                return
             next_status = "RETRY" if is_retryable_skip(open_reason) else "SKIPPED"
             update_stockfut_watchlist_status(r_dict["id"], status=next_status, skip_reason=open_reason)
             suffix = " (RETRY @ 12:20)" if next_status == "RETRY" else ""
             rejections.append({"symbol": row.symbol, "reason": f"{open_reason}{suffix}"})
-            continue
+            return
 
         paper_tid, live_tid, paper_reason, live_reason = _execute_candidate_entry(
             row=row,
@@ -693,16 +785,7 @@ def _run_morning_execution_locked() -> None:
 
         if paper_tid or live_tid:
             update_stockfut_watchlist_status(r_dict["id"], status="TRIGGERED")
-            fills.append({
-                "tradingsymbol": row.tradingsymbol,
-                "symbol": row.symbol,
-                "direction": row.side,
-                "lots": row.lots,
-                "entry_price": float(quote["price"]),
-                "sl_price": row.sl,
-                "t1_price": row.t1,
-                "mode": "LIVE" if live_tid else "PAPER",
-            })
+            fills.append(_build_fill_alert(row, quote, live_tid, paper_tid))
             if live_on and not live_tid and live_reason:
                 rejections.append({"symbol": f"{row.symbol} (LIVE)", "reason": live_reason})
         else:
@@ -714,6 +797,36 @@ def _run_morning_execution_locked() -> None:
             update_stockfut_watchlist_status(r_dict["id"], status=next_status, skip_reason=combined_reason)
             suffix = " (RETRY @ 12:20)" if next_status == "RETRY" else ""
             rejections.append({"symbol": row.symbol, "reason": f"{combined_reason}{suffix}"})
+
+    for r_dict in armed_rows:
+        row = _watchlist_dict_to_row(r_dict)
+        row, roll_skip = _apply_rollover_to_row(row, rollover_map, live_quotes, cfg, equity)
+        if roll_skip:
+            next_status = "RETRY" if is_retryable_skip(roll_skip) else "SKIPPED"
+            update_stockfut_watchlist_status(r_dict["id"], status=next_status, skip_reason=roll_skip)
+            suffix = " (RETRY @ 12:20)" if next_status == "RETRY" else ""
+            rejections.append({"symbol": row.symbol, "reason": f"{roll_skip}{suffix}"})
+            continue
+        sym_upper = row.symbol.upper()
+        paper_already = (not paper_on) or (sym_upper in ctx["open_paper_symbols"])
+        live_already = (not live_on) or (sym_upper in ctx["open_live_symbols"])
+        if paper_already and live_already:
+            update_stockfut_watchlist_status(r_dict["id"], status="SKIPPED", skip_reason="ALREADY_OPEN")
+            rejections.append({"symbol": row.symbol, "reason": "ALREADY_OPEN"})
+            continue
+
+        # Open check — use stored ATR from EOD scan; fall back to SL distance
+        stored_atr = float(r_dict.get("atr") or 0.0)
+        atr = stored_atr if stored_atr > 0 else abs(row.planned_entry - row.sl)
+        _try_candidate(r_dict, row, atr, live_quotes.get(row.tradingsymbol) or {}, allow_refresh=True)
+
+    # Single bounded same-window quote refresh for transient 09:30 depth/feed issues
+    if deferred_refresh:
+        time.sleep(2)
+        refresh_tsyms = sorted({row.tradingsymbol for _, row, _ in deferred_refresh})
+        refreshed_quotes = client.get_futures_quotes(refresh_tsyms) or {}
+        for r_dict, row, atr in deferred_refresh:
+            _try_candidate(r_dict, row, atr, refreshed_quotes.get(row.tradingsymbol) or {}, allow_refresh=False)
 
     try:
         send_morning_execution_alert(today_str, fills, rejections, get_open_stockfut_trades())
@@ -805,9 +918,24 @@ def _apply_rollover_to_row(
     new_expiry = str(next_c["expiry"])
     new_lot_size = int(next_c.get("lot_size") or row.lot_size)
 
-    old_px = float((live_quotes.get(old_tsym) or {}).get("price") or 0.0)
-    new_px = float((live_quotes.get(new_tsym) or {}).get("price") or 0.0)
-    carry = round(new_px - old_px, 2) if (old_px > 0 and new_px > 0) else 0.0
+    old_quote = live_quotes.get(old_tsym) or {}
+    new_quote = live_quotes.get(new_tsym) or {}
+    try:
+        old_px = float(old_quote.get("price") or 0.0)
+        new_px = float(new_quote.get("price") or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        old_px = new_px = 0.0
+    if (
+        not all(math.isfinite(px) and px > 0 for px in (old_px, new_px))
+        or not _is_current_futures_quote(old_quote)
+        or not _is_current_futures_quote(new_quote)
+    ):
+        log.warning(
+            "[STOCKFUT ROLLOVER] Deferring %s rollover %s -> %s: invalid or stale calendar spread quote",
+            row.symbol, old_tsym, new_tsym,
+        )
+        return row, "ROLLOVER_SPREAD_UNAVAILABLE"
+    carry = round(new_px - old_px, 2)
 
     planned_entry = round(row.planned_entry + carry, 2)
     sl = round(row.sl + carry, 2)
@@ -1065,15 +1193,23 @@ def _run_midday_retry_locked() -> None:
 
         if paper_tid or live_tid:
             update_stockfut_watchlist_status(r_dict["id"], status="TRIGGERED")
+            rec_tid = live_tid or paper_tid
+            trade_rec = get_stockfut_trade_by_id(rec_tid) if rec_tid else None
+            actual_mode = str(
+                (trade_rec or {}).get("mode") or (ctx.get("live_mode", "LIVE") if live_tid else "PAPER")
+            ).upper()
             fills.append({
                 "tradingsymbol": row.tradingsymbol,
                 "symbol": row.symbol,
                 "direction": row.side,
-                "lots": row.lots,
-                "entry_price": float(quote["price"]),
-                "sl_price": row.sl,
-                "t1_price": row.t1,
-                "mode": "LIVE" if live_tid else "PAPER",
+                "lots": int((trade_rec or {}).get("lots") or row.lots),
+                "requested_lots": row.lots,
+                "entry_price": float(
+                    (trade_rec or {}).get("entry_price") or quote.get("entry_limit_price") or quote["price"]
+                ),
+                "sl_price": float((trade_rec or {}).get("sl") or row.sl),
+                "t1_price": float((trade_rec or {}).get("t1") or row.t1),
+                "mode": actual_mode,
             })
             if live_on and not live_tid and live_reason:
                 rejections.append({"symbol": f"{row.symbol} (LIVE)", "reason": live_reason})
@@ -1158,10 +1294,11 @@ def _run_eod_scan_pipeline(
                 cash_keys = [f"NSE:{s}" for s in cash_symbols]
                 cash_quotes = client.get_market_quotes(cash_keys)
                 for s in cash_symbols:
-                    q = cash_quotes.get(f"NSE:{s}")
-                    if q and q.get("last_price"):
-                        # last_price at 19:30 is post-CAS settled close (ohlc.close is prev day)
-                        cash_quotes_map[s] = float(q["last_price"])
+                    q = cash_quotes.get(s.upper()) or cash_quotes.get(f"NSE:{s.upper()}")
+                    px = float((q or {}).get("price") or (q or {}).get("last_price") or 0.0)
+                    if math.isfinite(px) and px > 0:
+                        # Normalized get_market_quotes() returns {"price": last_price} keyed by base symbol
+                        cash_quotes_map[s] = px
                 log.debug("[STOCKFUT EOD] Fetched %d post-CAS cash quotes", len(cash_quotes_map))
         except Exception as q_exc:
             log.debug("[STOCKFUT EOD] Bulk cash quote fetch skipped: %s", q_exc)
@@ -1224,6 +1361,14 @@ def _run_eod_scan_pipeline(
             # (ohlc.close in quote is PREVIOUS day's close — never use it)
             if asof_time >= "15:40:00" and cash_quotes_map and sym in cash_quotes_map:
                 cash_close = cash_quotes_map[sym]
+                bar = daily[-1]
+                # Keep the signal candle and futures basis on the same closing print.
+                daily = [*daily[:-1], {
+                    **bar,
+                    "close": cash_close,
+                    "high": max(float(bar["high"]), cash_close),
+                    "low": min(float(bar["low"]), cash_close),
+                }]
             if signal_day != asof_str or fut_close <= 0 or cash_close <= 0:
                 if drop_reasons is not None:
                     drop_reasons[sym] = "MISSING_ALIGNED_BASIS"

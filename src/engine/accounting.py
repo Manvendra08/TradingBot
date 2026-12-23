@@ -116,6 +116,7 @@ def calculate_transaction_costs(
     entry_date: date | None = None,
     exit_date: date | None = None,
     settlement_intrinsic: float | None = None,
+    include_entry_brokerage: bool = True,
 ) -> float:
     """Estimate Zerodha F&O fees, assuming one order per traded side.
 
@@ -143,13 +144,17 @@ def calculate_transaction_costs(
     if is_option:
         entry_turnover = float(entry_premium or 0.0) * quantity
         exit_turnover = 0.0 if is_settlement else float(exit_premium or 0.0) * quantity
-        brokerage = 20.0 if settlement_intrinsic == 0 else 40.0
+        if settlement_intrinsic == 0:
+            brokerage = 20.0 if include_entry_brokerage else 0.0
+        else:
+            brokerage = 40.0 if include_entry_brokerage else 20.0
         exchange_rate = 0.000418 if is_mcx else 0.000325 if is_bse else 0.0003553
         stamp_rate = 0.00003
     else:
         entry_turnover = float(entry_underlying or 0.0) * quantity
         exit_turnover = float(exit_underlying or 0.0) * quantity
-        brokerage = min(20.0, entry_turnover * 0.0003) + min(20.0, exit_turnover * 0.0003)
+        entry_brokerage = min(20.0, entry_turnover * 0.0003) if include_entry_brokerage else 0.0
+        brokerage = entry_brokerage + min(20.0, exit_turnover * 0.0003)
         exchange_rate = 0.000021 if is_mcx else 0.0 if is_bse else 0.0000183
         stamp_rate = 0.00002
 

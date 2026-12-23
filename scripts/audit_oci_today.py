@@ -17,13 +17,13 @@ cur = conn.cursor()
 
 tables = [("paper_trades", "opened_at"), ("live_trades", "opened_at"), ("stockfut_trades", "entry_time"), ("decision_audit", "timestamp")]
 for table, ts_col in tables:
-    cur.execute("SELECT * FROM " + table + " WHERE datetime(" + ts_col + ") >= ? AND datetime(" + ts_col + ") < ? ORDER BY " + ts_col, (start_utc.isoformat(), end_utc.isoformat()))
+    cur.execute("SELECT * FROM " + table + " WHERE datetime(" + ts_col + ") >= datetime(?) AND datetime(" + ts_col + ") < datetime(?) ORDER BY " + ts_col, (start_utc.isoformat(), end_utc.isoformat()))
     rows = cur.fetchall()
     print("\n### " + table + " (" + str(len(rows)) + ")")
     for r in rows:
         print(dict(r))
 
-cur.execute("SELECT * FROM multi_leg_trades WHERE datetime(opened_at) >= ? AND datetime(opened_at) < ? ORDER BY opened_at", (start_utc.isoformat(), end_utc.isoformat()))
+cur.execute("SELECT * FROM multi_leg_trades WHERE datetime(opened_at) >= datetime(?) AND datetime(opened_at) < datetime(?) ORDER BY opened_at", (start_utc.isoformat(), end_utc.isoformat()))
 ml = cur.fetchall()
 print("\n### multi_leg_trades (" + str(len(ml)) + ")")
 for r in ml:

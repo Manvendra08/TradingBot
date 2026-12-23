@@ -1626,8 +1626,13 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
                         # Live disabled for this strategy: only monitor exits on already-open live books
                         log.info("%s: %s live entries disabled (execution_mode=%s)", symbol, sid, get_strategy_execution_mode(sid, symbol))
                         if sid in ("CORE", "NG_MOMENTUM", "NG_PARITY", "NG_EVENT", "TIMEFRAME"):
-                            from src.models.schema import get_open_live_trade
-                            if get_open_live_trade(symbol):
+                            if sid == "TIMEFRAME":
+                                from src.models.schema import get_open_live_timeframe_trades
+                                has_open_live = bool(get_open_live_timeframe_trades(symbol))
+                            else:
+                                from src.models.schema import get_open_live_trade
+                                has_open_live = bool(get_open_live_trade(symbol))
+                            if has_open_live:
                                 exit_intel = dict(intel) if isinstance(intel, dict) else {}
                                 exit_intel["is_exit_poll"] = True
                                 exit_intel["trade_decision"] = {"status": "BLOCKED", "reason": "STRATEGY_EXIT_ONLY"}
@@ -1670,8 +1675,13 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
                         # Keep exit monitoring alive for already-open single-leg live/shadow trades even when entries are blocked.
                         if sid in ("CORE", "NG_MOMENTUM", "NG_PARITY", "NG_EVENT", "TIMEFRAME"):
                             try:
-                                from src.models.schema import get_open_live_trade
-                                if get_open_live_trade(symbol):
+                                if sid == "TIMEFRAME":
+                                    from src.models.schema import get_open_live_timeframe_trades
+                                    has_open_live = bool(get_open_live_timeframe_trades(symbol))
+                                else:
+                                    from src.models.schema import get_open_live_trade
+                                    has_open_live = bool(get_open_live_trade(symbol))
+                                if has_open_live:
                                     exit_only_intel = dict(intel) if isinstance(intel, dict) else {}
                                     exit_only_intel["is_exit_poll"] = True
                                     exit_only_intel["trade_decision"] = {"status": "BLOCKED", "reason": "EXIT_CHECK_ONLY"}
@@ -1773,6 +1783,23 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
                                         intel["live_res"] = ml_live_res
                             except Exception as le:
                                 log.exception("%s: live/shadow multileg strategy execution failed", symbol)
+                if "TIMEFRAME" not in active_strategies:
+                    try:
+                        from config.runtime_config import is_broker_trade_enabled, load_runtime_config
+                        from src.models.schema import get_open_live_timeframe_trades
+
+                        _tf_cfg = load_runtime_config()
+                        _tf_live_on = not bool(_tf_cfg.get("live_broker_disabled", False)) and (
+                            is_broker_trade_enabled() or bool(_tf_cfg.get("live_shadow_mode", False))
+                        )
+                        if _tf_live_on and get_open_live_timeframe_trades(symbol):
+                            _tf_exit_intel = dict(intel) if isinstance(intel, dict) else {}
+                            _tf_exit_intel["is_exit_poll"] = True
+                            _tf_exit_intel["trade_decision"] = {"status": "BLOCKED", "reason": "TIMEFRAME_EXIT_ONLY"}
+                            from src.engine.live_trading import run_live_timeframe_strategy
+                            run_live_timeframe_strategy(symbol, scan_context, scan_digest_id, _tf_exit_intel, ai_verdict=None)
+                    except Exception:
+                        log.exception("%s: exit-only live monitoring failed for disabled TIMEFRAME strategy", symbol)
             except Exception:
                 position_sync_dirty_state.mark_dirty("broker_action_failed")
                 kite_health_cache.invalidate("session_ok")

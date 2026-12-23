@@ -644,18 +644,23 @@ def place_kite_order(
         best_bid = None
         best_ask = None
         preflight_limit = kwargs.get("stockfut_entry_limit")
+        if preflight_limit is None:
+            preflight_limit = kwargs.get("stockfut_exit_limit")
         if preflight_limit is not None:
             from math import isfinite
 
             limit_price = float(preflight_limit)
             if not isfinite(limit_price) or limit_price <= 0:
                 raise ValueError(f"Invalid preflighted price for {full_symbol}")
+            order_kwargs: dict[str, Any] = {}
+            if kwargs.get("stockfut_order_tag"):
+                order_kwargs["tag"] = kwargs["stockfut_order_tag"]
             return kite.place_order(
                 variety=kite.VARIETY_REGULAR, exchange=exchange, tradingsymbol=tradingsymbol,
                 transaction_type=transaction_type, quantity=quantity,
                 product=product if product is not None else kite.PRODUCT_NRML,
                 order_type=kite.ORDER_TYPE_LIMIT, price=limit_price,
-                tag=kwargs["stockfut_order_tag"],
+                **order_kwargs,
             )
 
         # 1. First attempt full quote to retrieve order book depth (bid/ask)

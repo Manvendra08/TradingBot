@@ -15,7 +15,7 @@ The trading engine itself shows unusually mature safety engineering for a person
 
 **However, this audit found credential leaks and access-control holes that the prior self-audits missed — and one of them requires action today, independent of whether the bot ever trades live:**
 
-> 🔴 **Your Zerodha and Shoonya TOTP 2FA seeds are committed in plaintext to a public GitHub repo** (`GenTOTP/vault_data.json`), together with the vault password (`12345678`). Anyone on the internet can generate valid 2FA codes for both broker accounts right now. **Reset 2FA on both brokers immediately.**
+> 🔴 **Your Zerodha and Shoonya TOTP 2FA seeds are committed in plaintext to a public GitHub repo** (`GenTOTP/vault_data.json`), together with the vault password (`<REDACTED_WEAK_PASSWORD>`). Anyone on the internet can generate valid 2FA codes for both broker accounts right now. **Reset 2FA on both brokers immediately.**
 
 ### Findings at a glance
 
@@ -48,18 +48,18 @@ The trading engine itself shows unusually mature safety engineering for a person
 The file contains, in **plaintext**:
 - Zerodha TOTP secret (`"id": "zerodha-main"`, 32-char base32 seed)
 - Shoonya TOTP secret (`"id": "shoonya-main"`, 32-char base32 seed)
-- `"cached_pw": "12345678"` — the vault master password
+- `"cached_pw": "<REDACTED>"` — the vault master password
 - `"require_pw": false` — no password prompt before autofill
 
-The extension's crypto library (`GenTOTP/lib/vault.js`) is actually well-built (PBKDF2 310k iterations, AES-256-GCM), but it's irrelevant: `GenTOTP/lib/store.js:23` seeds the vault from this plaintext JSON with `masterPw = "12345678"` hardcoded as the default. The encryption protects nothing when the plaintext and the password ship together.
+The extension's crypto library (`GenTOTP/lib/vault.js`) is actually well-built (PBKDF2 310k iterations, AES-256-GCM), but it's irrelevant: `GenTOTP/lib/store.js:23` seeds the vault from this plaintext JSON with `masterPw = "<REDACTED>"` hardcoded as the default. The encryption protects nothing when the plaintext and the password ship together.
 
-**Impact:** TOTP is the second factor on your broker logins. Anyone with these seeds can generate valid 2FA codes indefinitely. Combined with a password leak (phishing, reuse — and `12345678` suggests weak password habits), this is full account takeover: positions, funds withdrawal to mapped accounts, margin abuse.
+**Impact:** TOTP is the second factor on your broker logins. Anyone with these seeds can generate valid 2FA codes indefinitely. Combined with a password leak (phishing, reuse — and `<REDACTED_WEAK_PASSWORD>` suggests weak password habits), this is full account takeover: positions, funds withdrawal to mapped accounts, margin abuse.
 
 **Aggravating factor:** `GenTOTP/manifest.json` declares `vault_data.json` as a `web_accessible_resources` for `<all_urls>` — any website can fetch the vault file straight out of the installed extension (`chrome-extension://<id>/vault_data.json`), no repo access needed.
 
 **Fix (today, in this order):**
 1. **Reset 2FA on Zerodha Kite and Shoonya now** (deregister TOTP, re-enroll with a new seed). Treat both old seeds as permanently burned.
-2. Change any account password that is `12345678` or resembles it.
+2. Change any account password that is `<REDACTED_WEAK_PASSWORD>` or resembles it.
 3. Make the repo **private** immediately (stops new exposure; history still contains the seeds).
 4. Purge history: `git filter-repo --path GenTOTP/vault_data.json --invert-paths`, force-push, and remember forks/clones/caches may persist — rotation (step 1) is the only real remedy.
 5. Remove `vault_data.json` from the extension's seed flow and from `web_accessible_resources`. Require a real master password at setup; never cache it in plaintext (`gentop_cached_pw` in `chrome.storage.local` is readable by any code with extension storage access).
@@ -69,7 +69,7 @@ The extension's crypto library (`GenTOTP/lib/vault.js`) is actually well-built (
 **Where:** `dashboard_server.py:6950–6960`
 
 ```python
-expected_key = os.environ.get("ANTIGRAVITY_GATEWAY_KEY", "sk-antigravity-gateway-manav-2026")
+expected_key = os.environ.get("ANTIGRAVITY_GATEWAY_KEY", "<REDACTED_HARDCODED_KEY>")
 if token != expected_key:  # also: non-constant-time comparison
 ```
 

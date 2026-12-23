@@ -1,6 +1,6 @@
 """Tests for stock futures universe builder."""
 
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import MagicMock
 from src.stockfut.universe import UniverseBuilder, count_trading_sessions, Contract
 
@@ -179,6 +179,14 @@ def test_expiry_day_watchlist_rolls_to_next_month_instead_of_rejecting():
         "SRF26DECFUT": {"price": 2625.0, "bid": 2624.5, "ask": 2625.5, "bid_qty": 1000, "ask_qty": 1000},
         "SRF27JANFUT": {"price": 2640.0, "bid": 2639.5, "ask": 2640.5, "bid_qty": 1000, "ask_qty": 1000},
     }
+    now = datetime.now(timezone.utc)
+    for quote in quotes.values():
+        quote["timestamp"] = now.isoformat()
+    for patch in ({"timestamp": (now - timedelta(minutes=2)).isoformat()}, {"price": float("nan")}):
+        invalid_quotes = {**quotes, row.tradingsymbol: {**quotes[row.tradingsymbol], **patch}}
+        assert _apply_rollover_to_row(row, rollover_map, invalid_quotes, {}, 10000000.0) == (
+            row, "ROLLOVER_SPREAD_UNAVAILABLE",
+        )
     rolled, skip = _apply_rollover_to_row(row, rollover_map, quotes, {}, 10000000.0)
     assert skip is None
     assert rolled.tradingsymbol == "SRF27JANFUT"

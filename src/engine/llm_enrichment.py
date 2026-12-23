@@ -371,7 +371,9 @@ def _get_llm_daily_budget() -> float:
     return 2.00
 
 
-def reserve_daily_llm_budget(prompt: str, max_output_tokens: int, *, ledger_path=None) -> bool:
+def reserve_daily_llm_budget(
+    prompt: str, max_output_tokens: int, *, system_prompt: str = "", ledger_path=None
+) -> bool:
     """Reserve a conservative estimated maximum before each provider attempt."""
     import sqlite3
     from contextlib import closing
@@ -381,8 +383,9 @@ def reserve_daily_llm_budget(prompt: str, max_output_tokens: int, *, ledger_path
     budget = _get_llm_daily_budget()
     day = datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat()
     # UTF-8 bytes bound ordinary text token counts. Reserve at the highest
-    # configured model rates, including output, for every attempted provider.
-    reservation = (len(prompt.encode("utf-8")) * 15 + max_output_tokens * 75) / 1_000_000
+    # configured model rates, including system prompt and output, per attempt.
+    input_bytes = len((system_prompt or "").encode("utf-8")) + len((prompt or "").encode("utf-8"))
+    reservation = (input_bytes * 15 + max_output_tokens * 75) / 1_000_000
     path = ledger_path or Path(__file__).resolve().parents[2] / "data" / "llm_daily_budget.sqlite3"
     try:
         with closing(sqlite3.connect(path, timeout=10)) as conn:
@@ -3248,7 +3251,9 @@ def call_llm_api(
                 log.warning("[llm] Deadline reached, skipping remaining models")
                 return None
 
-            if not reserve_daily_llm_budget(prompt, provider.get("max_tokens_override", max_tokens)):
+            if not reserve_daily_llm_budget(
+                prompt, provider.get("max_tokens_override", max_tokens), system_prompt=system_prompt
+            ):
                 log.warning("[llm] Daily budget exhausted or unavailable")
                 return None
 
@@ -3704,7 +3709,9 @@ def call_llm_api(
                         log.debug("[llm] Retry skipped — insufficient time remaining")
                         break
 
-                    if not reserve_daily_llm_budget(prompt, provider.get("max_tokens_override", max_tokens)):
+                    if not reserve_daily_llm_budget(
+                        prompt, provider.get("max_tokens_override", max_tokens), system_prompt=system_prompt
+                    ):
                         log.warning("[llm] Daily budget exhausted before retry")
                         return None
 

@@ -86,13 +86,15 @@ def build_morning_execution_digest(
             side = f.get("direction", "")
             icon = "🟢" if side == "LONG" else "🔴"
             lots = f.get("lots", 0)
+            req_lots = f.get("requested_lots")
+            lots_label = f"{lots}/{req_lots} lots" if (req_lots and lots < req_lots) else f"{lots} lots"
             px = f.get("entry_price", 0.0)
             sl = f.get("sl_price", 0.0)
             t1 = f.get("t1_price", 0.0)
             mode = str(f.get("mode") or "").upper()
             mode_tag = f" [{mode}]" if mode else ""
             lines.append(
-                f"  {icon} *{sym}*{mode_tag} {side} {lots} lots @ ₹{px:.2f} (SL: ₹{sl:.2f}, T1: ₹{t1:.2f})"
+                f"  {icon} *{sym}*{mode_tag} {side} {lots_label} @ ₹{px:.2f} (SL: ₹{sl:.2f}, T1: ₹{t1:.2f})"
             )
     else:
         lines.append("_No new entries filled this morning._")

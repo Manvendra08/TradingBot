@@ -642,10 +642,27 @@ CREATE TABLE IF NOT EXISTS stockfut_order_intents (
     updated_at          TEXT DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS stockfut_fills (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    trade_id            INTEGER NOT NULL,
+    broker_order_id     TEXT NOT NULL,
+    broker_trade_id     TEXT NOT NULL DEFAULT '',
+    gtt_id              TEXT,
+    side                TEXT NOT NULL,
+    quantity            INTEGER NOT NULL,
+    price               REAL NOT NULL,
+    fill_time           TEXT,
+    gross_pnl           REAL DEFAULT 0.0,
+    charges             REAL DEFAULT 0.0,
+    created_at          TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(trade_id, broker_order_id, broker_trade_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_stockfut_trades_status ON stockfut_trades (status, mode);
 CREATE INDEX IF NOT EXISTS idx_stockfut_watchlist_date ON stockfut_watchlist (scan_date, status);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_stockfut_watchlist_date_symbol ON stockfut_watchlist (scan_date, symbol);
 CREATE INDEX IF NOT EXISTS idx_stockfut_decisions_sym ON stockfut_decisions (symbol, timestamp);
+CREATE INDEX IF NOT EXISTS idx_stockfut_fills_trade ON stockfut_fills (trade_id);
 
 """
 
@@ -951,6 +968,22 @@ _MIGRATIONS = [
         ON direct_kite_books (symbol) WHERE status IN ('OPEN', 'EXIT_PENDING')"""),
     ("M173_direct_kite_book_live_approval_time", "ALTER TABLE direct_kite_books ADD COLUMN live_approved_at TEXT"),
     ("M174_direct_kite_book_live_approval_operator", "ALTER TABLE direct_kite_books ADD COLUMN live_approved_by TEXT"),
+    ("M175_create_stockfut_fills", """CREATE TABLE IF NOT EXISTS stockfut_fills (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        trade_id INTEGER NOT NULL,
+        broker_order_id TEXT NOT NULL,
+        broker_trade_id TEXT NOT NULL DEFAULT '',
+        gtt_id TEXT,
+        side TEXT NOT NULL,
+        quantity INTEGER NOT NULL,
+        price REAL NOT NULL,
+        fill_time TEXT,
+        gross_pnl REAL DEFAULT 0.0,
+        charges REAL DEFAULT 0.0,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(trade_id, broker_order_id, broker_trade_id)
+    )"""),
+    ("M176_idx_stockfut_fills_trade", "CREATE INDEX IF NOT EXISTS idx_stockfut_fills_trade ON stockfut_fills (trade_id)"),
 ]
 
 
@@ -4212,8 +4245,53 @@ def _finish_stockfut_intent(conn: sqlite3.Connection, intent_id: str | None) -> 
         )
 
 
+def get_recorded_stockfut_fill_ids(trade_id: int) -> set[str]:
+    """Return broker_order_ids durably recorded for a stock futures trade."""
+    with get_read_conn() as conn:
+        rows = conn.execute(
+            "SELECT broker_order_id FROM stockfut_fills WHERE trade_id = ?",
+            (trade_id,),
+        ).fetchall()
+        return {str(r[0]) for r in rows if r[0]}
+
+
+def _insert_stockfut_fills(
+    conn: sqlite3.Connection, trade_id: int, fills: list[dict] | None
+) -> None:
+    if not fills:
+        return
+    for f in fills:
+        oid = str(f.get("broker_order_id") or "").strip()
+        if not oid:
+            continue
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO stockfut_fills (
+                trade_id, broker_order_id, broker_trade_id, gtt_id, side,
+                quantity, price, fill_time, gross_pnl, charges
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                trade_id,
+                oid,
+                str(f.get("broker_trade_id") or ""),
+                str(f.get("gtt_id") or "") or None,
+                str(f.get("side") or ""),
+                int(f["quantity"]),
+                float(f["price"]),
+                f.get("fill_time"),
+                float(f.get("gross_pnl") or 0.0),
+                float(f.get("charges") or 0.0),
+            ),
+        )
+
+
 def update_stockfut_trade(
-    trade_id: int, updates: dict, order_intent_id: str | None = None, asof: str | None = None
+    trade_id: int,
+    updates: dict,
+    order_intent_id: str | None = None,
+    asof: str | None = None,
+    fills: list[dict] | None = None,
 ) -> None:
     """Update arbitrary fields of a stock futures trade."""
     if not updates:
@@ -4232,6 +4310,7 @@ def update_stockfut_trade(
         if "pnl" in updates:
             _record_stockfut_realized_delta(conn, trade_id, float(updates["pnl"]), asof)
         conn.execute(f"UPDATE stockfut_trades SET {set_clause}, updated_at = ? WHERE id = ?", values)
+        _insert_stockfut_fills(conn, trade_id, fills)
         _finish_stockfut_intent(conn, order_intent_id)
 
 
@@ -4261,6 +4340,7 @@ def close_stockfut_trade(
     gross_pnl: float = 0.0,
     tx_costs: float = 0.0,
     order_intent_id: str | None = None,
+    fills: list[dict] | None = None,
 ) -> None:
     """Mark a stock futures trade closed."""
     with get_conn() as conn:
@@ -4275,6 +4355,7 @@ def close_stockfut_trade(
             """,
             (exit_price, exit_time, exit_reason, pnl, pnl_r, gross_pnl, tx_costs, trade_id),
         )
+        _insert_stockfut_fills(conn, trade_id, fills)
         _finish_stockfut_intent(conn, order_intent_id)
 
 
