@@ -289,6 +289,8 @@ def is_daily_reversal(
     high = float(bar["high"])
     low = float(bar["low"])
     close = float(bar["close"])
+    raw_open = bar.get("open")
+    bar_open = float(raw_open) if raw_open is not None else None
     prev_close = float(prev_bar["close"])
     bar_range = high - low
 
@@ -310,10 +312,10 @@ def is_daily_reversal(
             return None
 
         # 2. Reversal Close
-        # Branch (a): Close in upper 35% of bar's own range
+        # Branch (a): Close in upper 35% of bar's own range (bullish body when open present)
         if bar_range > 0:
             pct_in_range = (close - low) / bar_range
-            if pct_in_range >= 0.65:  # upper 35%
+            if pct_in_range >= 0.65 and (bar_open is None or close > bar_open):  # upper 35%
                 return "UPPER_35"
 
         # Branch (b): Close above previous day's close AND 20-day OI flow is net Long Buildup
@@ -335,10 +337,10 @@ def is_daily_reversal(
         if not touched:
             return None
 
-        # Branch (a): Close in lower 35% of bar's own range
+        # Branch (a): Close in lower 35% of bar's own range (bearish body when open present)
         if bar_range > 0:
             pct_in_range = (close - low) / bar_range
-            if pct_in_range <= 0.35:  # lower 35%
+            if pct_in_range <= 0.35 and (bar_open is None or close < bar_open):  # lower 35%
                 return "LOWER_35"
 
         # Branch (b): Close below previous day's close AND 20-day OI flow is Short Buildup

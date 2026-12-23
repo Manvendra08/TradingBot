@@ -55,7 +55,7 @@ DEFAULT_STOCKFUT_CONFIG: Dict[str, Any] = {
     "consecutive_loss_limit": 3,
     "drawdown_kill_switch_pct": 0.08,
     "min_sessions_to_expiry_near": 1,
-    "expiry_squareoff_sessions": 3,
+    "expiry_squareoff_sessions": 0,
     "events_blackout_sessions": 7,
     "mwpl_max_pct": 70.0,
     "min_oi_value_cr": 50.0,

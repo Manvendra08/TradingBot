@@ -1203,7 +1203,35 @@ def _run_eod_scan_pipeline(
                 if drop_reasons is not None:
                     drop_reasons[sym] = "MISSING_ALIGNED_BASIS"
                 continue
-            live_basis_map[sym] = round(fut_close - cash_close, 2)
+            basis = round(fut_close - cash_close, 2)
+            # Guard against unsettled 15:30 last-tick cash/futures divergence at EOD scan
+            if asof_time >= "15:30:00" and contract.tradingsymbol in futures_quotes_map:
+                q_ltp = float(futures_quotes_map[contract.tradingsymbol].get("price") or 0.0)
+                if q_ltp > 0 and abs(q_ltp - fut_close) / fut_close > 0.0025:
+                    log.info(
+                        "[%s] EOD futures close mismatch (hist=%.2f vs quote=%.2f); using quote",
+                        sym, fut_close, q_ltp,
+                    )
+                    fut_close = q_ltp
+                    basis = round(fut_close - cash_close, 2)
+            if len(daily) >= 2:
+                prev_day = str(daily[-2].get("date") or "")[:10]
+                prev_cash = float(daily[-2].get("close") or 0.0)
+                prev_fut = next(
+                    (float(b["close"]) for b in reversed(chosen_candles) if str(b.get("date") or "")[:10] == prev_day),
+                    0.0,
+                )
+                if prev_cash > 0 and prev_fut > 0:
+                    basis_jump_pct = abs(basis - (prev_fut - prev_cash)) / cash_close * 100.0
+                    if basis_jump_pct > 0.75:
+                        if drop_reasons is not None:
+                            drop_reasons[sym] = f"ANOMALOUS_BASIS_JUMP({basis_jump_pct:.2f}%)"
+                        log.warning(
+                            "[%s] Skipping EOD setup: anomalous 1-day basis jump %.2f%% (cash=%.2f fut=%.2f prev_basis=%.2f)",
+                            sym, basis_jump_pct, cash_close, fut_close, prev_fut - prev_cash,
+                        )
+                        continue
+            live_basis_map[sym] = basis
 
             closes = [float(b["close"]) for b in daily]
             ret_20d = (closes[-1] - closes[-20]) / closes[-20] * 100.0 if len(closes) >= 20 and closes[-20] > 0 else 0.0

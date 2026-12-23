@@ -95,7 +95,7 @@ def evaluate_future_exit(
             cfg = load_stockfut_config()
         except Exception:
             cfg = {}
-    expiry_squareoff_sessions = int(cfg.get("expiry_squareoff_sessions", 3))
+    expiry_squareoff_sessions = int(cfg.get("expiry_squareoff_sessions", 0))
 
     symbol = str(trade.get("symbol", "")).upper()
     side = str(trade.get("side", "LONG")).upper()

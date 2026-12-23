@@ -574,3 +574,28 @@ def test_shadow_short_at_threshold_still_requires_valid_geometry() -> None:
     zones[1] = Zone(980, 990, "SUPPORT", 3)
     assert scan(trial) == []
     assert drops["TEST"] == "GEOMETRY_FAILED"
+
+
+def test_reversal_upper_lower_35_requires_matching_candle_body() -> None:
+    zones_sup = [Zone(low=2616.0, high=2623.0, kind="SUPPORT", strength=3)]
+    # Red candle with late closing spike (SRF 2026-12-21 unsettled glitch) must NOT pass UPPER_35
+    red_daily = [
+        {"open": 2680.0, "high": 2680.0, "low": 2620.8, "close": 2666.5},
+        {"open": 2663.0, "high": 2664.0, "low": 2631.2, "close": 2655.0},
+    ]
+    assert is_daily_reversal("LONG", red_daily, zones_sup, atr=60.35, oi_flow_20d="NONE") is None
+
+    # Bullish green candle closing in upper 35% passes
+    green_daily = [
+        {"open": 2680.0, "high": 2680.0, "low": 2620.8, "close": 2666.5},
+        {"open": 2640.0, "high": 2664.0, "low": 2631.2, "close": 2655.0},
+    ]
+    assert is_daily_reversal("LONG", green_daily, zones_sup, atr=60.35, oi_flow_20d="NONE") == "UPPER_35"
+
+    # Green candle closing in lower 35% must NOT pass LOWER_35 for SHORT
+    zones_res = [Zone(low=2660.0, high=2670.0, kind="RESISTANCE", strength=3)]
+    green_short_daily = [
+        {"open": 2650.0, "high": 2670.0, "low": 2645.0, "close": 2660.0},
+        {"open": 2640.0, "high": 2668.0, "low": 2635.0, "close": 2645.0},
+    ]
+    assert is_daily_reversal("SHORT", green_short_daily, zones_res, atr=30.0, oi_flow_20d="NONE") is None
