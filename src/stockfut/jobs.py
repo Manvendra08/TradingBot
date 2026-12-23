@@ -1130,6 +1130,11 @@ def _run_eod_scan_pipeline(
     except Exception as q_exc:
         log.debug("[STOCKFUT EOD] Bulk futures quote pre-fetch skipped: %s", q_exc)
 
+    # Post-CAS cash close fix (SEBI CAS: 15:30-15:45, post-close 15:50-16:00)
+    # At 19:30 EOD scan, daily candles stop at 15:29 (cash) vs 15:44 (futures).
+    # Use bulk kite.quote() last_price (post-CAS settled) when available.
+    cash_quotes_map: Dict[str, float] = {}
+
     universe = builder.build_universe(
         asof=asof,
         capital=equity,
@@ -1144,6 +1149,22 @@ def _run_eod_scan_pipeline(
                      "baseline": scan_counts({}, drop_reasons, [])},
         )
         return [], "NEUTRAL", asof_str
+
+    # Post-CAS cash close fix: fetch bulk cash quotes at/after 15:40 for settled closes
+    if asof_time >= "15:40:00":
+        try:
+            cash_symbols = [c.symbol for c in universe]
+            if cash_symbols:
+                cash_keys = [f"NSE:{s}" for s in cash_symbols]
+                cash_quotes = client.get_market_quotes(cash_keys)
+                for s in cash_symbols:
+                    q = cash_quotes.get(f"NSE:{s}")
+                    if q and q.get("last_price"):
+                        # last_price at 19:30 is post-CAS settled close (ohlc.close is prev day)
+                        cash_quotes_map[s] = float(q["last_price"])
+                log.debug("[STOCKFUT EOD] Fetched %d post-CAS cash quotes", len(cash_quotes_map))
+        except Exception as q_exc:
+            log.debug("[STOCKFUT EOD] Bulk cash quote fetch skipped: %s", q_exc)
 
     features_map: Dict[str, Dict[str, Any]] = {}
     zones_map: Dict[str, List[Any]] = {}
@@ -1199,6 +1220,10 @@ def _run_eod_scan_pipeline(
                 (float(b["close"]) for b in reversed(chosen_candles) if str(b.get("date") or "")[:10] == signal_day),
                 0.0,
             )
+            # Post-CAS cash close override: at/after 15:40, quote last_price is settled CAS close
+            # (ohlc.close in quote is PREVIOUS day's close — never use it)
+            if asof_time >= "15:40:00" and cash_quotes_map and sym in cash_quotes_map:
+                cash_close = cash_quotes_map[sym]
             if signal_day != asof_str or fut_close <= 0 or cash_close <= 0:
                 if drop_reasons is not None:
                     drop_reasons[sym] = "MISSING_ALIGNED_BASIS"
