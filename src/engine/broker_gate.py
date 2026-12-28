@@ -301,29 +301,35 @@ def authorize_broker_execution(
     # The option-premium replay cannot qualify StockFut trades. StockFut uses its
     # own strategy, contract, and portfolio preflights as well as the gates above.
     if operation == "ENTRY" and not is_stockfut:
-        # ── Walk-Forward Positive Expectancy Gate ─────────────────────────
-        try:
-            from src.engine.replay_backtester import verify_positive_expectancy
-            exp_check = verify_positive_expectancy(symbol)
-            if exp_check.get("passed") is not True:
+        if config.get("enforce_expectancy_gate", True) is False:
+            log.warning(
+                "[broker-gate] %s: Positive expectancy gate bypassed (enforce_expectancy_gate=False)",
+                symbol,
+            )
+        else:
+            # ── Walk-Forward Positive Expectancy Gate ─────────────────────────
+            try:
+                from src.engine.replay_backtester import verify_positive_expectancy
+                exp_check = verify_positive_expectancy(symbol)
+                if exp_check.get("passed") is not True:
+                    return ExecutionAuthorization(
+                        is_authorized=False,
+                        is_shadow=False,
+                        symbol=symbol,
+                        operation=operation,
+                        reason=f"Positive expectancy gate failed for {symbol}: {exp_check.get('reason')}",
+                        config_snapshot=config,
+                    )
+            except Exception as e:
+                log.error("[broker-gate] %s: Positive expectancy gate error (fail-closed): %s", symbol, e)
                 return ExecutionAuthorization(
                     is_authorized=False,
                     is_shadow=False,
                     symbol=symbol,
                     operation=operation,
-                    reason=f"Positive expectancy gate failed for {symbol}: {exp_check.get('reason')}",
+                    reason=f"Positive expectancy gate evaluation failed (fail-closed): {e}",
                     config_snapshot=config,
                 )
-        except Exception as e:
-            log.error("[broker-gate] %s: Positive expectancy gate error (fail-closed): %s", symbol, e)
-            return ExecutionAuthorization(
-                is_authorized=False,
-                is_shadow=False,
-                symbol=symbol,
-                operation=operation,
-                reason=f"Positive expectancy gate evaluation failed (fail-closed): {e}",
-                config_snapshot=config,
-            )
 
     return ExecutionAuthorization(
         is_authorized=True,

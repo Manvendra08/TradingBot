@@ -1567,22 +1567,26 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
                     is_broker_trade_enabled = lambda: False
                 _live_entries_blocked = False
                 if is_broker_trade_enabled() and any(is_strategy_enabled_for_live(s, symbol) for s in active_strategies):
-                    _edge_ok = True
-                    _edge_reason = ""
-                    try:
-                        from src.engine.replay_backtester import verify_positive_expectancy
-                        _res = verify_positive_expectancy(symbol)
-                        if _res.get("passed") is not True:
+                    from config.runtime_config import is_expectancy_gate_enforced
+                    if not is_expectancy_gate_enforced():
+                        log.warning("%s: positive expectancy gate bypassed (enforce_expectancy_gate=False)", symbol)
+                    else:
+                        _edge_ok = True
+                        _edge_reason = ""
+                        try:
+                            from src.engine.replay_backtester import verify_positive_expectancy
+                            _res = verify_positive_expectancy(symbol)
+                            if _res.get("passed") is not True:
+                                _edge_ok = False
+                                _edge_reason = _res.get("reason") or "Positive expectancy not verified"
+                        except Exception as _exc:
                             _edge_ok = False
-                            _edge_reason = _res.get("reason") or "Positive expectancy not verified"
-                    except Exception as _exc:
-                        _edge_ok = False
-                        _edge_reason = f"Edge validation error: {_exc}"
-                    if not _edge_ok:
-                        # Block NEW live entries only — paper runners and exit monitoring
-                        # of already-open books must keep running.
-                        log.error("%s: blocking new live entries — %s", symbol, _edge_reason)
-                        _live_entries_blocked = True
+                            _edge_reason = f"Edge validation error: {_exc}"
+                        if not _edge_ok:
+                            # Block NEW live entries only — paper runners and exit monitoring
+                            # of already-open books must keep running.
+                            log.error("%s: blocking new live entries — %s", symbol, _edge_reason)
+                            _live_entries_blocked = True
                 for sid in active_strategies:
                     runner = get_runner(sid)
                     if runner is None:

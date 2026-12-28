@@ -92,6 +92,7 @@ def get_fail_closed_defaults(default_freq: int = 15) -> dict:
         "enable_tfss_tranche_scaling": True,
         "enable_ng_parity_trades": False,  # BLOCK NG PARITY
         "focused_strategy_entries": True,  # STRICT FOCUS ON CORRUPT/MISSING CONFIG
+        "enforce_expectancy_gate": True,  # FAIL-CLOSED: require strategy-matched OOS evidence
         "stockfut_live_enabled": False,  # STOCK FUTURES LIVE TRADING
         "stockfut_paper_enabled": True,  # STOCK FUTURES PAPER TRADING
         "sentinel_report_mode": "anomalies",
@@ -122,7 +123,7 @@ def validate_config_dict(config: dict) -> None:
                 raise ValueError
         except (ValueError, TypeError):
             raise ValueError(f"Config field 'capital_cap_pct' must be a positive number, got {config.get('capital_cap_pct')}")
-    for bool_key in ("live_shadow_mode", "live_broker_disabled", "trading_paused", "live_ai_exit_advisor_enabled", "gemini_spark_feed_enabled", "stockfut_live_enabled", "stockfut_paper_enabled", "direct_kite_books_live_enabled", "focused_strategy_entries"):
+    for bool_key in ("live_shadow_mode", "live_broker_disabled", "trading_paused", "live_ai_exit_advisor_enabled", "gemini_spark_feed_enabled", "stockfut_live_enabled", "stockfut_paper_enabled", "direct_kite_books_live_enabled", "focused_strategy_entries", "enforce_expectancy_gate"):
         if bool_key in config and not isinstance(config[bool_key], bool):
             raise TypeError(f"Config field '{bool_key}' must be a boolean, got {type(config[bool_key]).__name__}")
     for list_key in ("live_enabled_broker_symbols", "paper_enabled_symbols"):
@@ -188,6 +189,7 @@ def load_runtime_config() -> dict:
         "enable_tfss_tranche_scaling": True,
         "enable_ng_parity_trades": True,  # Natural Gas Fair Value Parity arbitrage
         "focused_strategy_entries": False,  # Defer to Per-Symbol Strategy & Execution Target matrix unless enabled
+        "enforce_expectancy_gate": True,  # Require strategy-matched OOS evidence for live non-StockFut entries
         "gemini_spark_feed_enabled": True,  # Independent Gemini Spark trade feed via Google Sheets
         "gemini_spark_sheet_id": "19OiN3QrC75S5TRccF0QdzoC5SX1XGshzlJ2hPyIkW7I",
         "gemini_spark_poll_interval_sec": 20,
@@ -486,5 +488,15 @@ def set_capital_cap_pct(pct: float) -> float:
     config["capital_cap_pct"] = val
     save_runtime_config(config)
     return val
+
+
+def is_expectancy_gate_enforced() -> bool:
+    """Return True unless runtime_config explicitly sets enforce_expectancy_gate=False (fail-closed)."""
+    try:
+        cfg = load_runtime_config()
+        val = cfg.get("enforce_expectancy_gate", True)
+        return val is not False
+    except Exception:
+        return True
 
 
