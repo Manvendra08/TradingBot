@@ -343,32 +343,8 @@ _cost_tracker_lock = threading.Lock()
 
 
 def _get_llm_daily_budget() -> float:
-    """Read LLM daily budget from runtime_config.json or env, capped at 2.00 USD."""
-    try:
-        import json
-        from pathlib import Path
-
-        config_path = Path(__file__).resolve().parents[2] / "data" / "runtime_config.json"
-        if config_path.exists():
-            with open(config_path, "r", encoding="utf-8") as f:
-                config = json.load(f)
-            budget = config.get("llm_daily_budget_usd")
-            if budget is not None:
-                value = float(budget)
-                return min(2.0, value) if 0 <= value < float("inf") else 0.0
-    except Exception:
-        pass
-
-    import os
-    env_budget = os.environ.get("LLM_DAILY_BUDGET_USD")
-    if env_budget:
-        try:
-            value = float(env_budget)
-            return min(2.0, value) if 0 <= value < float("inf") else 0.0
-        except ValueError:
-            return 0.0
-
-    return 2.00
+    """No LLM daily budget cap (uncapped by explicit user directive)."""
+    return float("inf")
 
 
 def reserve_daily_llm_budget(
@@ -381,6 +357,8 @@ def reserve_daily_llm_budget(
     from pathlib import Path
 
     budget = _get_llm_daily_budget()
+    if budget == float("inf"):
+        return True
     day = datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat()
     # UTF-8 bytes bound ordinary text token counts. Reserve at the highest
     # configured model rates, including system prompt and output, per attempt.
