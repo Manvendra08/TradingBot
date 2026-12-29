@@ -2242,7 +2242,7 @@ def call_llm_api(
     # fallback is not permitted because different models can yield different
     # trade decisions for identical input.
     _PROVIDER_LADDER_ORDER = [
-        "Antigravity Direct",
+        "Gemini",
         "OmniRouter (Claude-Models Combo)",
         "OmniRouter (Claude/Antigravity)",
         "OmniRouter (Claude/Free)",
@@ -2250,10 +2250,10 @@ def call_llm_api(
         "OmniRouter (GLM 5 KR)",
         "OmniRouter (KR Haiku)",
         "Groq",
-        "OpenCode Zen",
         "NVIDIA NIM",
+        "OpenCode Zen",
         "OpenRouter",
-        "Gemini",
+        "Antigravity Direct",
     ]
 
     def _provider_sort_key(provider: dict) -> int:
@@ -2473,12 +2473,6 @@ def call_llm_api(
                 "name": "Gemini SDK (2.5 Flash)",
                 "env_key": "GEMINI_API_KEY",
                 "model": "gemini-2.5-flash",
-                "use_gemini_sdk": True,
-            },
-            {
-                "name": "Gemini SDK (2.0 Flash)",
-                "env_key": "GEMINI_API_KEY",
-                "model": "gemini-2.0-flash",
                 "use_gemini_sdk": True,
             },
         ],
@@ -2966,18 +2960,6 @@ def call_llm_api(
                     "model": "gemini-2.5-flash",
                     "use_gemini_sdk": True,
                 },
-                {
-                    "name": "Gemini SDK (1.5 Flash)",
-                    "env_key": "GEMINI_API_KEY",
-                    "model": "gemini-1.5-flash",
-                    "use_gemini_sdk": True,
-                },
-                {
-                    "name": "Gemini SDK (2.0 Flash)",
-                    "env_key": "GEMINI_API_KEY",
-                    "model": "gemini-2.0-flash",
-                    "use_gemini_sdk": True,
-                },
             ],
         }
 
@@ -3086,38 +3068,11 @@ def call_llm_api(
         }
 
         if _is_mcx:
-            # MCX: OmniRouter → Groq → Gemini → OpenCode Zen → Nvidia NIM → OpenRouter
-            FREE_MODEL_PIPELINE = (
-                [_antigravity_direct_group, _omnirouter_group, _gemini_group, _groq_group]
-                if getattr(schema, "__name__", "") == "LLMMultiLegVerdict"
-                else [_antigravity_direct_group, _omnirouter_group, _groq_group, _gemini_group]
-            ) + [
-                _opencode_zen_group,
-                _nvidia_nim_group,
-                {
-                    "model_group": "openrouter-gpt-oss-free",
-                    "providers": [
-                        {
-                            "name": "OpenRouter (GPT-OSS 120B Free)",
-                            "env_key": "OPENROUTER_API_KEY",
-                            "url": "https://openrouter.ai/api/v1/chat/completions",
-                            "model": "openai/gpt-oss-120b:free",
-                        },
-                    ],
-                },
-                _openrouter_group,
-            ]
+            # MCX: Gemini SDK (2.5 Flash) primary; dead Antigravity/OpenCode/OpenRouter removed from live chain
+            FREE_MODEL_PIPELINE = [_gemini_group, _omnirouter_group, _groq_group, _nvidia_nim_group]
         else:
-            # NSE/BSE indices: OmniRouter → Groq → Gemini → OpenCode Zen → Nvidia NIM → OpenRouter
-            FREE_MODEL_PIPELINE = (
-                [_antigravity_direct_group, _omnirouter_group, _gemini_group, _groq_group]
-                if getattr(schema, "__name__", "") == "LLMMultiLegVerdict"
-                else [_antigravity_direct_group, _omnirouter_group, _groq_group, _gemini_group]
-            ) + [
-                _opencode_zen_group,
-                _nvidia_nim_group,
-                _openrouter_group,
-            ]
+            # NSE/BSE: Gemini SDK (2.5 Flash) primary; dead Antigravity/OpenCode/OpenRouter removed from live chain
+            FREE_MODEL_PIPELINE = [_gemini_group, _omnirouter_group, _groq_group, _nvidia_nim_group]
 
     max_tokens = _max_tokens_for_purpose(purpose)
 
