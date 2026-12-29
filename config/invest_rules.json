@@ -1,0 +1,61 @@
+{
+  "initial_capital": 10000000.0,
+  "cash_rate_fallback_annual": 0.065,
+  "veto_cooldown_days": 30,
+  "tranche": {
+    "equity_pct": 0.05,
+    "min_amount": 250000.0,
+    "normal_max_per_week": 2,
+    "accel_after_days": 90,
+    "accel_below_deployed_pct": 0.50,
+    "accel_exit_deployed_pct": 0.80,
+    "accel_max_per_week": 3
+  },
+  "regime": {
+    "sma_window": 200,
+    "confirm_sessions": 5
+  },
+  "costs_tax": {
+    "mf_stamp_duty_pct": 0.00005,
+    "stock_brokerage_pct": 0.0,
+    "stock_stt_pct": 0.001,
+    "stock_stamp_duty_buy_pct": 0.00015,
+    "stock_slippage_pct": 0.001,
+    "equity_stcg_rate": 0.20,
+    "equity_ltcg_rate": 0.125,
+    "equity_ltcg_exemption": 125000.0,
+    "equity_ltcg_days": 365,
+    "gold_ltcg_days": 730,
+    "gold_ltcg_rate": 0.125,
+    "income_slab_rate": 0.30
+  },
+  "mf": {
+    "equity_budget_on": 0.90,
+    "equity_budget_off": 0.50,
+    "min_fund_age_years": 3.0,
+    "min_aum_cr": 1000.0,
+    "min_small_cap_aum_cr": 2000.0,
+    "min_manager_tenure_years": 2.0,
+    "rebalance_drift_pp": 0.05,
+    "drawdown_stop_pp": 0.10,
+    "switch_underperform_reviews": 3,
+    "switch_hurdle_pp": 0.01,
+    "monthly_trade_cap": 4,
+    "pullback_min_pct": 0.03,
+    "pullback_max_pct": 0.10,
+    "scoring_weights": {
+      "consistency": 0.40,
+      "downside_capture": 0.25,
+      "return_6m": 0.20,
+      "expense_ratio": 0.15
+    },
+    "bands": {
+      "LARGE_CORE": { "min": 0.20, "max": 0.60, "categories": ["LARGE_CAP", "NIFTY50_INDEX", "NEXT50_INDEX"] },
+      "FLEXI_LM": { "min": 0.10, "max": 0.40, "categories": ["FLEXI_CAP", "LARGE_MID_CAP"] },
+      "MID_CAP": { "min": 0.00, "max": 0.30, "categories": ["MID_CAP"] },
+      "SMALL_CAP": { "min": 0.00, "max": 0.25, "categories": ["SMALL_CAP"] },
+      "MOMENTUM_INDEX": { "min": 0.00, "max": 0.15, "categories": ["MOMENTUM_INDEX"] },
+      "GOLD": { "min": 0.00, "max": 0.10, "categories": ["GOLD"] }
+    }
+  }
+}

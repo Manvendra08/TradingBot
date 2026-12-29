@@ -271,3 +271,13 @@ def is_market_holiday(symbol: str, dt: datetime) -> bool:
                 return True
 
     return False
+
+
+def is_trading_day(d: date | None = None, symbol: str = "NIFTY") -> bool:
+    """Return True if `d` (default: today IST) is a non-weekend, non-holiday trading day."""
+    if d is None:
+        d = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+    if d.weekday() >= 5:
+        return False
+    return not is_market_holiday(symbol, datetime(d.year, d.month, d.day, 12, 0))
+

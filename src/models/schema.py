@@ -984,6 +984,101 @@ _MIGRATIONS = [
         UNIQUE(trade_id, broker_order_id, broker_trade_id)
     )"""),
     ("M176_idx_stockfut_fills_trade", "CREATE INDEX IF NOT EXISTS idx_stockfut_fills_trade ON stockfut_fills (trade_id)"),
+    # M177-M183: Investments Module (isolated virtual books — DDL only; queries live in src/invest/)
+    ("M177_create_invest_books", """CREATE TABLE IF NOT EXISTS invest_books (
+        book TEXT PRIMARY KEY,
+        start_date TEXT NOT NULL,
+        initial_cash REAL NOT NULL,
+        cash REAL NOT NULL,
+        cash_return_accrued REAL NOT NULL DEFAULT 0.0,
+        realized_pnl REAL NOT NULL DEFAULT 0.0,
+        tax_paid REAL NOT NULL DEFAULT 0.0,
+        in_accelerated_mode INTEGER NOT NULL DEFAULT 0,
+        regime_is_on INTEGER NOT NULL DEFAULT 1,
+        regime_below_streak INTEGER NOT NULL DEFAULT 0,
+        regime_above_streak INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+    )"""),
+    ("M178_create_invest_lots", """CREATE TABLE IF NOT EXISTS invest_lots (
+        lot_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        book TEXT NOT NULL,
+        instrument TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT '',
+        tax_category TEXT NOT NULL DEFAULT 'EQUITY',
+        acquired_date TEXT NOT NULL,
+        qty_original REAL NOT NULL,
+        qty_remaining REAL NOT NULL,
+        unit_cost REAL NOT NULL,
+        exit_load_pct REAL NOT NULL DEFAULT 0.0,
+        exit_load_days INTEGER NOT NULL DEFAULT 0,
+        decision_id INTEGER,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )"""),
+    ("M179_create_invest_ledger", """CREATE TABLE IF NOT EXISTS invest_ledger (
+        txn_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        book TEXT NOT NULL,
+        trade_date TEXT NOT NULL,
+        instrument TEXT NOT NULL,
+        side TEXT NOT NULL,
+        qty REAL NOT NULL,
+        price REAL NOT NULL,
+        gross_amount REAL NOT NULL,
+        charges REAL NOT NULL DEFAULT 0.0,
+        exit_load REAL NOT NULL DEFAULT 0.0,
+        tax_delta REAL NOT NULL DEFAULT 0.0,
+        realized_gain REAL NOT NULL DEFAULT 0.0,
+        decision_id INTEGER,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )"""),
+    ("M180_create_invest_fy_tax_state", """CREATE TABLE IF NOT EXISTS invest_fy_tax_state (
+        book TEXT NOT NULL,
+        fy_label TEXT NOT NULL,
+        eq_stcg REAL NOT NULL DEFAULT 0.0,
+        eq_ltcg REAL NOT NULL DEFAULT 0.0,
+        gold_stcg REAL NOT NULL DEFAULT 0.0,
+        gold_ltcg REAL NOT NULL DEFAULT 0.0,
+        debt_gain REAL NOT NULL DEFAULT 0.0,
+        tax_booked REAL NOT NULL DEFAULT 0.0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (book, fy_label)
+    )"""),
+    ("M181_create_invest_decisions", """CREATE TABLE IF NOT EXISTS invest_decisions (
+        decision_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        book TEXT NOT NULL,
+        decision_date TEXT NOT NULL,
+        decision_type TEXT NOT NULL,
+        instrument TEXT NOT NULL,
+        rule TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        inputs_json TEXT NOT NULL,
+        data_sources_json TEXT NOT NULL DEFAULT '{}',
+        llm_thesis TEXT,
+        veto_reason TEXT,
+        input_hash TEXT NOT NULL,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )"""),
+    ("M182_create_invest_equity_curve", """CREATE TABLE IF NOT EXISTS invest_equity_curve (
+        book TEXT NOT NULL,
+        as_of_date TEXT NOT NULL,
+        cash REAL NOT NULL,
+        holdings_value REAL NOT NULL,
+        equity REAL NOT NULL,
+        deployed_pct REAL NOT NULL,
+        cash_return_cum REAL NOT NULL DEFAULT 0.0,
+        tax_paid_cum REAL NOT NULL DEFAULT 0.0,
+        benchmark_value REAL,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (book, as_of_date)
+    )"""),
+    ("M183_create_invest_vetoes", """CREATE TABLE IF NOT EXISTS invest_vetoes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        book TEXT NOT NULL,
+        instrument TEXT NOT NULL,
+        veto_reason TEXT NOT NULL,
+        vetoed_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        decision_id INTEGER
+    )"""),
 ]
 
 

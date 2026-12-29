@@ -95,6 +95,8 @@ def get_fail_closed_defaults(default_freq: int = 15) -> dict:
         "enforce_expectancy_gate": True,  # FAIL-CLOSED: require strategy-matched OOS evidence
         "stockfut_live_enabled": False,  # STOCK FUTURES LIVE TRADING
         "stockfut_paper_enabled": True,  # STOCK FUTURES PAPER TRADING
+        "invest_stocks_enabled": False,  # INVESTMENTS MODULE - STOCKS BOOK (DISABLED BY DEFAULT)
+        "invest_mf_enabled": False,      # INVESTMENTS MODULE - MF BOOK (DISABLED BY DEFAULT)
         "sentinel_report_mode": "anomalies",
         "telegram_scan_alert_mode": "all_scans",
         "ops_agent_mode": "observe",
