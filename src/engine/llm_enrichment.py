@@ -2054,6 +2054,7 @@ def call_llm_api(
     deadline: float | None = None,
     purpose: str | None = None,
     model_override: str | None = None,
+    system_prompt_override: str | None = None,
 ) -> BaseModel | None:
     """Call LLM APIs in order of reasoning and output quality using available providers
     (OpenRouter, Groq, Gemini). If a model fails on one provider, we fallback
@@ -2172,28 +2173,31 @@ def call_llm_api(
             "You MUST output fields: reasons_held, primary_failure, note for each trade record."
         )
 
-    system_prompt = (
-        f"Options trading analyst. {schema_clarification}\n"
-        f"Respond with a valid JSON object populated with actual analysis values matching schema '{schema_name}'.\n"
-        "Do NOT return the schema definition itself. Output ONLY the JSON object — no markdown fences, no prose before or after.\n"
-        "Rules: Complete English only. No abbreviations (use 'underlying' not 'und', 'target' not 'tgt'). "
-        "Specific numbers required. No vague language. Use only values present in the prompt data — never invent a level, date, or figure. "
-        "Every derived number (risk_reward, breakevens, max_profit/max_loss, net_premium) must reconcile arithmetically with your own stated levels and the input premiums; if you cannot compute it from given data, choose NO_TRADE rather than estimate.\n"
-        "DATA LEGITIMACY & INTEGRITY: Validate that the provided underlying spot, strikes, and DTE are coherent. "
-        "If data is unpopulated, contradictory, or lacks liquidity across all strikes, you MUST set action='NO_TRADE' / strategy_type='NO_TRADE' "
-        "and explain the data discrepancy in the thesis.\n"
-        "MARKET MECHANICS (NSE/BSE/MCX DERIVATIVES — WRITER GROUND TRUTH):\n"
-        "In Indian options markets, institutional OI represents options writing/selling. "
-        "1. PE OI addition (+PE ΔOI) = Put Writing = BULLISH support floor. "
-        "2. CE OI addition (+CE ΔOI) = Call Writing = BEARISH resistance ceiling. "
-        "3. PE OI unwinding (-PE ΔOI) = Put closure = BEARISH support breakdown. "
-        "4. CE OI unwinding (-CE ΔOI) = Call short covering = BULLISH resistance clearance. "
-        "5. Rising PCR (or >1.0) = BULLISH accumulation / put addition; Falling PCR (or <1.0) = BEARISH distribution / call addition. "
-        "NEVER describe PE buildup as bearish institutional short positioning, and NEVER claim a rising PCR is bearish.\n"
-        "RISK MANDATE: Capital preservation is paramount. Every decision must prioritize capital protection over profit capture. Max loss per trade must be strictly limited. Prefer defined-risk structures (e.g., credit spreads, iron condors) over undefined-risk structures when market volatility, gap risk, or event risk is elevated. If market structure, liquidity, or risk-reward is questionable, default to NO_TRADE. NO_TRADE is always acceptable; a missed trade costs nothing.\n"
-        "CONTEXT RULES: All times are IST (UTC+5:30). All monetary amounts are INR (₹). All prices and premiums are per-unit INR unless explicitly stated. Do not use USD, $, ET, UTC, or other timezones in reasoning or output.\n"
-        f"Target Schema ({schema_name}):\n{schema_json}"
-    )
+    if system_prompt_override:
+        system_prompt = system_prompt_override
+    else:
+        system_prompt = (
+            f"Options trading analyst. {schema_clarification}\n"
+            f"Respond with a valid JSON object populated with actual analysis values matching schema '{schema_name}'.\n"
+            "Do NOT return the schema definition itself. Output ONLY the JSON object — no markdown fences, no prose before or after.\n"
+            "Rules: Complete English only. No abbreviations (use 'underlying' not 'und', 'target' not 'tgt'). "
+            "Specific numbers required. No vague language. Use only values present in the prompt data — never invent a level, date, or figure. "
+            "Every derived number (risk_reward, breakevens, max_profit/max_loss, net_premium) must reconcile arithmetically with your own stated levels and the input premiums; if you cannot compute it from given data, choose NO_TRADE rather than estimate.\n"
+            "DATA LEGITIMACY & INTEGRITY: Validate that the provided underlying spot, strikes, and DTE are coherent. "
+            "If data is unpopulated, contradictory, or lacks liquidity across all strikes, you MUST set action='NO_TRADE' / strategy_type='NO_TRADE' "
+            "and explain the data discrepancy in the thesis.\n"
+            "MARKET MECHANICS (NSE/BSE/MCX DERIVATIVES — WRITER GROUND TRUTH):\n"
+            "In Indian options markets, institutional OI represents options writing/selling. "
+            "1. PE OI addition (+PE ΔOI) = Put Writing = BULLISH support floor. "
+            "2. CE OI addition (+CE ΔOI) = Call Writing = BEARISH resistance ceiling. "
+            "3. PE OI unwinding (-PE ΔOI) = Put closure = BEARISH support breakdown. "
+            "4. CE OI unwinding (-CE ΔOI) = Call short covering = BULLISH resistance clearance. "
+            "5. Rising PCR (or >1.0) = BULLISH accumulation / put addition; Falling PCR (or <1.0) = BEARISH distribution / call addition. "
+            "NEVER describe PE buildup as bearish institutional short positioning, and NEVER claim a rising PCR is bearish.\n"
+            "RISK MANDATE: Capital preservation is paramount. Every decision must prioritize capital protection over profit capture. Max loss per trade must be strictly limited. Prefer defined-risk structures (e.g., credit spreads, iron condors) over undefined-risk structures when market volatility, gap risk, or event risk is elevated. If market structure, liquidity, or risk-reward is questionable, default to NO_TRADE. NO_TRADE is always acceptable; a missed trade costs nothing.\n"
+            "CONTEXT RULES: All times are IST (UTC+5:30). All monetary amounts are INR (₹). All prices and premiums are per-unit INR unless explicitly stated. Do not use USD, $, ET, UTC, or other timezones in reasoning or output.\n"
+            f"Target Schema ({schema_name}):\n{schema_json}"
+        )
 
     # Configure retry strategy for transient network errors
     retry_strategy = Retry(

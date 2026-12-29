@@ -10,9 +10,10 @@ from src.invest.core.alerts import format_decision_alert
 from src.invest.core.costs_tax import calc_mf_buy_charges, is_lot_exit_load_free
 from src.invest.core.ledger import InvestLedger
 from src.invest.core.regime import RegimeState, update_regime_state
+from src.invest.core.thesis import InvestThesisVerdict
 from src.invest.core.tranche import TrancheState, evaluate_tranche_allowance
 from src.invest.core.types import DecisionType, MFSchemeMeta, NavPoint
-from src.invest.data.interfaces import CashRateSource, IndexSource, MFMetaSource, MFNavSource
+from src.invest.data.interfaces import CashRateSource, IndexSource, MFMetaSource, MFNavSource, NewsSource
 from src.invest.mf.allocation import compute_category_targets
 from src.invest.mf.scoring import RankedFund, compute_momentum_score, filter_eligible_funds, rank_funds_in_category
 
@@ -32,6 +33,8 @@ class MFBookEngine:
         cash_rate_source: CashRateSource,
         rules: dict[str, Any],
         alert_fn: Callable[[str], bool] | None = None,
+        news_source: NewsSource | None = None,
+        thesis_fn: Callable[..., InvestThesisVerdict] | None = None,
     ) -> None:
         self.ledger = ledger
         self.nav_source = nav_source
@@ -40,6 +43,8 @@ class MFBookEngine:
         self.cash_rate_source = cash_rate_source
         self.rules = rules
         self.alert_fn = alert_fn
+        self.news_source = news_source
+        self.thesis_fn = thesis_fn
 
     def record_underperformance_streak(self, scheme_code: str, streak: int) -> None:
         self.ledger.set_mf_streak(BOOK, scheme_code, max(0, int(streak)))
@@ -384,10 +389,32 @@ class MFBookEngine:
                     continue
                 charges = calc_mf_buy_charges(allowance.amount, self.rules["costs_tax"])
                 reason = f"{grp} gap {gap*100:.1f}pp, score {ranked[0].score:.2f}"
+                buy_inputs = {"group": grp, "gap": gap, "score": ranked[0].score, "accelerated": allowance.accelerated}
+                llm_thesis: str | None = None
+                if self.thesis_fn is not None:
+                    verdict = self.thesis_fn(
+                        BOOK, pick.name, "OPPORTUNITY", buy_inputs,
+                        as_of=as_of, news_source=self.news_source,
+                    )
+                    if verdict.decision == "VETO":
+                        v_reason = verdict.veto_reason.value if verdict.veto_reason else "other"
+                        d_id = self.ledger.log_decision(
+                            BOOK, DecisionType.VETO, pick.scheme_code, "LLM_VETO", verdict.thesis or v_reason,
+                            buy_inputs, as_of, data_sources=self._data_sources_map(),
+                            llm_thesis=verdict.thesis or None, veto_reason=v_reason,
+                        )
+                        self.ledger.record_veto(
+                            BOOK, pick.scheme_code, v_reason, as_of,
+                            cooldown_days=int(self.rules.get("veto_cooldown_days", 30)),
+                            decision_id=d_id,
+                        )
+                        decisions.append({"decision_id": d_id, "decision_type": DecisionType.VETO.value, "instrument": pick.scheme_code, "group": grp, "rule": "LLM_VETO", "veto_reason": v_reason})
+                        break
+                    llm_thesis = verdict.thesis or None
                 d_id = self.ledger.log_decision(
                     BOOK, DecisionType.BUY, pick.scheme_code, "OPPORTUNITY", reason,
-                    {"group": grp, "gap": gap, "score": ranked[0].score, "accelerated": allowance.accelerated},
-                    as_of, data_sources=self._data_sources_map(),
+                    buy_inputs,
+                    as_of, data_sources=self._data_sources_map(), llm_thesis=llm_thesis,
                 )
                 buy_res = self.ledger.execute_buy(
                     BOOK, pick.scheme_code, pick.category, pick.tax_category,
@@ -404,7 +431,7 @@ class MFBookEngine:
                 })
                 alert = format_decision_alert(
                     BOOK, DecisionType.BUY, pick.scheme_code, allowance.amount, buy_res["qty"], nav,
-                    reason, None, holdings_val + allowance.amount, equity,
+                    reason, llm_thesis, holdings_val + allowance.amount, equity,
                 )
                 self._emit_alert(alert)
                 break  # One tranche per evaluation cycle

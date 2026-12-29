@@ -37,6 +37,14 @@ from src.invest.data.stock_fixtures import (
     FixtureStockSurveillanceSource,
     FixtureStockUniverseSource,
 )
+from src.invest.data.stock_sources import (
+    CompositeFundamentalsSource,
+    CsvStockFundamentalsSource,
+    CsvStockSurveillanceSource,
+    CsvStockUniverseSource,
+    KiteStockPriceSource,
+)
+from src.invest.data.xbrl_fundamentals import XbrlStockFundamentalsSource
 from src.invest.mf.engine import MFBookEngine
 from src.invest.stocks.engine import StockBookEngine
 from src.models.schema import _MIGRATIONS
@@ -101,18 +109,40 @@ def run_backtest(
             biased = False
             bias_reason = None
         else:
+            if source == "live":
+                meta_src = JsonFileMFMetaSource()
+                raw = meta_src.load_raw()
+                nav_src = AmfiMFNavSource()
+                nav_src.refresh_daily_amfi()
+                price_src: Any = KiteStockPriceSource()
+                uni_src: Any = CsvStockUniverseSource()
+                fund_src: Any = CompositeFundamentalsSource(
+                    primary=XbrlStockFundamentalsSource(),
+                    fallback=CsvStockFundamentalsSource(),
+                )
+                surv_src: Any = CsvStockSurveillanceSource()
+                idx_src = MFIndexProxySource(nav_src, str(raw.get("benchmark_index_scheme_code", "120716")))
+                cash_src = MFapiCashRateSource(nav_src, str(raw.get("cash_rate_scheme_code", "119091")))
+                bias_reason = "Kite lacks dividend adjustment & delisted stocks; XBRL/CSV PIT coverage incomplete"
+            else:
+                price_src = FixtureStockPriceSource()
+                uni_src = FixtureStockUniverseSource()
+                fund_src = FixtureStockFundamentalsSource()
+                surv_src = FixtureStockSurveillanceSource()
+                idx_src = FixtureIndexSource()
+                cash_src = FixtureCashRateSource(float(cfg.get("cash_rate_fallback_annual", 0.065)))
+                bias_reason = "fixture/non-PIT universe and no delisted stocks"
             engine = StockBookEngine(
                 ledger=ledger,
-                price_source=FixtureStockPriceSource(),
-                universe_source=FixtureStockUniverseSource(),
-                fundamentals_source=FixtureStockFundamentalsSource(),
-                surveillance_source=FixtureStockSurveillanceSource(),
-                index_source=FixtureIndexSource(),
-                cash_rate_source=FixtureCashRateSource(float(cfg.get("cash_rate_fallback_annual", 0.065))),
+                price_source=price_src,
+                universe_source=uni_src,
+                fundamentals_source=fund_src,
+                surveillance_source=surv_src,
+                index_source=idx_src,
+                cash_rate_source=cash_src,
                 rules=cfg,
             )
             biased = True
-            bias_reason = "fixture/non-PIT universe and no delisted stocks"
 
         cur = start_date
         last_month: tuple[int, int] | None = None
@@ -173,7 +203,7 @@ def main() -> None:
     parser.add_argument("--book", choices=["mf", "stocks"], required=True)
     parser.add_argument("--start", required=True, help="Start date YYYY-MM-DD")
     parser.add_argument("--end", required=True, help="End date YYYY-MM-DD")
-    parser.add_argument("--source", choices=["fixture", "amfi"], default="fixture")
+    parser.add_argument("--source", choices=["fixture", "amfi", "live"], default="fixture")
     args = parser.parse_args()
     res = run_backtest(
         book=args.book,

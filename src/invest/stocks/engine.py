@@ -10,9 +10,10 @@ from src.invest.core.alerts import format_decision_alert
 from src.invest.core.costs_tax import lot_holding_days
 from src.invest.core.ledger import InvestLedger
 from src.invest.core.regime import RegimeState, update_regime_state
+from src.invest.core.thesis import InvestThesisVerdict
 from src.invest.core.tranche import TrancheState, evaluate_tranche_allowance
 from src.invest.core.types import DecisionType, TaxCategory
-from src.invest.data.interfaces import CashRateSource, IndexSource
+from src.invest.data.interfaces import CashRateSource, IndexSource, NewsSource
 from src.invest.stocks.momentum import RankedStock, rank_stocks
 from src.invest.stocks.quality import evaluate_quality_gate
 from src.invest.stocks.types import (
@@ -56,6 +57,8 @@ class StockBookEngine:
         cash_rate_source: CashRateSource,
         rules: dict[str, Any],
         alert_fn: Callable[[str], bool] | None = None,
+        news_source: NewsSource | None = None,
+        thesis_fn: Callable[..., InvestThesisVerdict] | None = None,
     ) -> None:
         self.ledger = ledger
         self.price_source = price_source
@@ -66,6 +69,8 @@ class StockBookEngine:
         self.cash_rate_source = cash_rate_source
         self.rules = rules
         self.alert_fn = alert_fn
+        self.news_source = news_source
+        self.thesis_fn = thesis_fn
         self._last_rankings: dict[str, RankedStock] = {}
 
     def record_high_water_mark(self, symbol: str, price: float) -> None:
@@ -340,10 +345,32 @@ class StockBookEngine:
                 fill_px = round(bars[-1].close * (1.0 + slippage), 4)
                 charges = _calc_stock_buy_charges(allowance.amount, self.rules.get("costs_tax", {}))
                 reason = f"rank {item.rank}/{len(ranked)}, sector {sector}"
+                buy_inputs = {"rank": item.rank, "score": item.score, "fill_px": fill_px, "accelerated": allowance.accelerated, "sector": sector}
+                llm_thesis: str | None = None
+                if self.thesis_fn is not None:
+                    verdict = self.thesis_fn(
+                        BOOK, sym, "OPPORTUNITY", buy_inputs,
+                        as_of=as_of, news_source=self.news_source,
+                    )
+                    if verdict.decision == "VETO":
+                        v_reason = verdict.veto_reason.value if verdict.veto_reason else "other"
+                        d_id = self.ledger.log_decision(
+                            BOOK, DecisionType.VETO, sym, "LLM_VETO", verdict.thesis or v_reason,
+                            buy_inputs, as_of, data_sources=self._data_sources_map(),
+                            llm_thesis=verdict.thesis or None, veto_reason=v_reason,
+                        )
+                        self.ledger.record_veto(
+                            BOOK, sym, v_reason, as_of,
+                            cooldown_days=int(self.rules.get("veto_cooldown_days", 30)),
+                            decision_id=d_id,
+                        )
+                        decisions.append({"decision_id": d_id, "decision_type": DecisionType.VETO.value, "instrument": sym, "rule": "LLM_VETO", "veto_reason": v_reason})
+                        break
+                    llm_thesis = verdict.thesis or None
                 d_id = self.ledger.log_decision(
                     BOOK, DecisionType.BUY, sym, "OPPORTUNITY", reason,
-                    {"rank": item.rank, "score": item.score, "fill_px": fill_px, "accelerated": allowance.accelerated},
-                    as_of, data_sources=self._data_sources_map(),
+                    buy_inputs,
+                    as_of, data_sources=self._data_sources_map(), llm_thesis=llm_thesis,
                 )
                 buy_res = self.ledger.execute_buy(
                     BOOK, sym, sector, TaxCategory.EQUITY, allowance.amount, fill_px, as_of, d_id, charges=charges,
@@ -355,7 +382,7 @@ class StockBookEngine:
                         self.alert_fn(
                             format_decision_alert(
                                 BOOK, DecisionType.BUY, sym, allowance.amount, buy_res["qty"], fill_px,
-                                reason, None, holdings_val + allowance.amount, equity,
+                                reason, llm_thesis, holdings_val + allowance.amount, equity,
                             )
                         )
                     except Exception as exc:
