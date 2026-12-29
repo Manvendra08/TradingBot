@@ -387,7 +387,15 @@ class MFBookEngine:
                 nav = self._latest_nav(pick.scheme_code, as_of)
                 if not nav:
                     continue
-                charges = calc_mf_buy_charges(allowance.amount, self.rules["costs_tax"])
+                free_cash = float(book["cash"])
+                buy_gross = allowance.amount
+                charges = calc_mf_buy_charges(buy_gross, self.rules["costs_tax"])
+                if buy_gross + charges > free_cash:
+                    stamp_pct = float(self.rules["costs_tax"].get("mf_stamp_duty_pct", 0.00005))
+                    buy_gross = round((free_cash / (1.0 + stamp_pct)) - 0.01, 2)
+                    charges = calc_mf_buy_charges(buy_gross, self.rules["costs_tax"])
+                if buy_gross <= 0 or buy_gross + charges > free_cash:
+                    continue
                 reason = f"{grp} gap {gap*100:.1f}pp, score {ranked[0].score:.2f}"
                 buy_inputs = {"group": grp, "gap": gap, "score": ranked[0].score, "accelerated": allowance.accelerated}
                 llm_thesis: str | None = None
@@ -418,7 +426,7 @@ class MFBookEngine:
                 )
                 buy_res = self.ledger.execute_buy(
                     BOOK, pick.scheme_code, pick.category, pick.tax_category,
-                    allowance.amount, nav, as_of, d_id,
+                    buy_gross, nav, as_of, d_id,
                     charges=charges, exit_load_pct=pick.exit_load_pct, exit_load_days=pick.exit_load_days,
                 )
                 decisions.append({

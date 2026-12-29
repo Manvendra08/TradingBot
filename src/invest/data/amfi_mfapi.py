@@ -142,6 +142,7 @@ class AmfiMFNavSource:
         self.timeout_s = timeout_s
         self._daily_map: dict[str, NavPoint] | None = None
         self._daily_fetched_on: date | None = None
+        self._mem_cache: dict[str, list[NavPoint]] = {}
 
     def refresh_daily_amfi(self, today: date | None = None) -> int:
         """Fetch latest AMFI NAVAll.txt once per day into memory."""
@@ -167,6 +168,9 @@ class AmfiMFNavSource:
 
     def _load_or_fetch_history(self, scheme_code: str, as_of: date) -> list[NavPoint]:
         code = _validate_scheme_code(scheme_code)
+        mem = self._mem_cache.get(code)
+        if mem and (as_of - mem[-1].nav_date).days <= 3:
+            return mem
         path = self._cache_path(code)
         if path.is_file():
             try:
@@ -176,6 +180,7 @@ class AmfiMFNavSource:
                     for r in cached.get("points", [])
                 ]
                 if pts and (as_of - pts[-1].nav_date).days <= 3:
+                    self._mem_cache[code] = pts
                     return pts
             except Exception as exc:
                 log.warning("Ignoring corrupt MF cache %s: %s", path, exc)
@@ -196,6 +201,7 @@ class AmfiMFNavSource:
                     ),
                     encoding="utf-8",
                 )
+                self._mem_cache[code] = pts
             return pts
         except Exception as exc:
             log.warning("MFapi.in fetch failed for %s: %s", code, exc)

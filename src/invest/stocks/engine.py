@@ -343,7 +343,20 @@ class StockBookEngine:
                         )
                         continue
                 fill_px = round(bars[-1].close * (1.0 + slippage), 4)
-                charges = _calc_stock_buy_charges(allowance.amount, self.rules.get("costs_tax", {}))
+                free_cash = float(book["cash"])
+                buy_gross = allowance.amount
+                charges = _calc_stock_buy_charges(buy_gross, self.rules.get("costs_tax", {}))
+                if buy_gross + charges > free_cash:
+                    ct = self.rules.get("costs_tax", {})
+                    fee_rate = (
+                        float(ct.get("stock_brokerage_pct", 0.0))
+                        + float(ct.get("stock_stt_pct", 0.001))
+                        + float(ct.get("stock_stamp_duty_buy_pct", 0.00015))
+                    )
+                    buy_gross = round((free_cash / (1.0 + fee_rate)) - 0.01, 2)
+                    charges = _calc_stock_buy_charges(buy_gross, ct)
+                if buy_gross <= 0 or buy_gross + charges > free_cash:
+                    continue
                 reason = f"rank {item.rank}/{len(ranked)}, sector {sector}"
                 buy_inputs = {"rank": item.rank, "score": item.score, "fill_px": fill_px, "accelerated": allowance.accelerated, "sector": sector}
                 llm_thesis: str | None = None
@@ -373,7 +386,7 @@ class StockBookEngine:
                     as_of, data_sources=self._data_sources_map(), llm_thesis=llm_thesis,
                 )
                 buy_res = self.ledger.execute_buy(
-                    BOOK, sym, sector, TaxCategory.EQUITY, allowance.amount, fill_px, as_of, d_id, charges=charges,
+                    BOOK, sym, sector, TaxCategory.EQUITY, buy_gross, fill_px, as_of, d_id, charges=charges,
                 )
                 self.record_high_water_mark(sym, bars[-1].close)
                 decisions.append({"decision_id": d_id, "decision_type": DecisionType.BUY.value, "instrument": sym, "rule": "OPPORTUNITY", **buy_res})
