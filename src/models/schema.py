@@ -1086,6 +1086,13 @@ _MIGRATIONS = [
         updated_at TEXT NOT NULL,
         PRIMARY KEY (book, scheme_code)
     )"""),
+    ("M185_create_invest_stock_hwm", """CREATE TABLE IF NOT EXISTS invest_stock_hwm (
+        book TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        high_water_mark REAL NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (book, symbol)
+    )"""),
 ]
 
 

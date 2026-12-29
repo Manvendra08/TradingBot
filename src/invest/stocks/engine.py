@@ -66,13 +66,10 @@ class StockBookEngine:
         self.cash_rate_source = cash_rate_source
         self.rules = rules
         self.alert_fn = alert_fn
-        self._high_water_marks: dict[str, float] = {}
         self._last_rankings: dict[str, RankedStock] = {}
 
     def record_high_water_mark(self, symbol: str, price: float) -> None:
-        prev = self._high_water_marks.get(symbol, 0.0)
-        if price > prev:
-            self._high_water_marks[symbol] = price
+        self.ledger.set_stock_hwm(BOOK, symbol, price)
 
     def _data_sources_map(self) -> dict[str, str]:
         return {
@@ -146,7 +143,7 @@ class StockBookEngine:
                     continue
                 close = bars[-1].close
             self.record_high_water_mark(sym, close)
-            hwm = self._high_water_marks.get(sym, close)
+            hwm = self.ledger.get_stock_hwm(BOOK, sym)
             if hwm > 0 and (hwm - close) / hwm >= stop_dd:
                 reason = f"safety_stop: close {close:.2f} is {(hwm - close)/hwm*100:.1f}% below peak {hwm:.2f}"
                 d_id = self.ledger.log_decision(

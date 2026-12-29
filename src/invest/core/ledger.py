@@ -5,9 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from src.invest.core.costs_tax import (
     calc_mf_sell_exit_load,
@@ -33,13 +34,17 @@ class InvestLedger:
         self.db_path = Path(db_path) if db_path is not None else Path(DB_PATH)
         self.rules = rules or {}
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=60.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout = 60000")
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = NORMAL")
-        return conn
+        try:
+            yield conn
+        finally:
+            conn.close()
 
     @staticmethod
     def _now_iso() -> str:
@@ -462,6 +467,32 @@ class InvestLedger:
                 (book, scheme_code, max(0, int(streak)), self._now_iso()),
             )
             conn.commit()
+
+    def get_stock_hwm(self, book: str, symbol: str) -> float:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT high_water_mark FROM invest_stock_hwm WHERE book = ? AND symbol = ?",
+                (book, symbol),
+            ).fetchone()
+        return float(row["high_water_mark"]) if row else 0.0
+
+    def set_stock_hwm(self, book: str, symbol: str, price: float) -> float:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT high_water_mark FROM invest_stock_hwm WHERE book = ? AND symbol = ?",
+                (book, symbol),
+            ).fetchone()
+            best = max(float(row["high_water_mark"]) if row else 0.0, float(price))
+            conn.execute(
+                """INSERT INTO invest_stock_hwm (book, symbol, high_water_mark, updated_at)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(book, symbol) DO UPDATE SET
+                     high_water_mark = excluded.high_water_mark,
+                     updated_at = excluded.updated_at""",
+                (book, symbol, best, self._now_iso()),
+            )
+            conn.commit()
+            return best
 
     def record_equity_point(
         self,

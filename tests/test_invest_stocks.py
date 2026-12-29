@@ -36,7 +36,7 @@ def _make_invest_db(tmp_path: Path) -> Path:
     db_path = tmp_path / "test_invest_stocks.db"
     conn = sqlite3.connect(db_path)
     for m_id, sql in _MIGRATIONS:
-        if m_id.startswith(("M177_", "M178_", "M179_", "M180_", "M181_", "M182_", "M183_", "M184_")):
+        if m_id.startswith(("M177_", "M178_", "M179_", "M180_", "M181_", "M182_", "M183_", "M184_", "M185_")):
             conn.executescript(sql)
     conn.commit()
     conn.close()

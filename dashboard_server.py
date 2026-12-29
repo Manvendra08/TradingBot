@@ -7088,6 +7088,20 @@ async def chat_completions(request: Request):
         )
 
 
+from src.invest.api import router as _invest_router
+
+app.include_router(_invest_router)
+
+
+@app.get("/invest", response_class=HTMLResponse)
+async def invest_page():
+    """Investments Module — Virtual Stocks & Mutual Funds Portfolios."""
+    html_path = ROOT / "src" / "dashboard" / "invest.html"
+    if html_path.exists():
+        return HTMLResponse(html_path.read_text(encoding="utf-8"))
+    return HTMLResponse("<h1>invest.html not found</h1>", status_code=404)
+
+
 if __name__ == "__main__":
     # Supervise-launch ops_agent so the Ops Agent Activity Log stays live
     threading.Thread(target=_supervise_ops_agent, daemon=True).start()

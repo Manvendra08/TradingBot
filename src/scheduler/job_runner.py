@@ -1840,6 +1840,12 @@ def start_scheduler(immediate: bool = False):
             register_stockfut_jobs(_stockfut_scheduler)
             _stockfut_scheduler.start()
             log.info("[scheduler] Stock Futures APScheduler started successfully")
+        # ── Investments Module (ships disabled behind invest_mf_enabled) ────
+        from config.runtime_config import load_runtime_config
+        from src.invest.mf.jobs import register_invest_jobs
+
+        invest_enabled = bool(load_runtime_config().get("invest_mf_enabled", False))
+        register_invest_jobs(_stockfut_scheduler, enabled=invest_enabled)
     except Exception as sfe:
         log.error("[scheduler] Failed to start Stock Futures APScheduler: %s", sfe)
 

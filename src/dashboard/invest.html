@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <title>NSEBOT — Investments</title>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" />
+    <link rel="stylesheet" href="/static/theme.css" />
+    <script>
+        (function () {
+            var theme = localStorage.getItem("nsebot-theme") || "dark";
+            document.documentElement.setAttribute("data-theme", theme);
+        })();
+    </script>
+    <script src="/static/theme.js" defer></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <style>
+        :root {
+            --bg: #090b0e; --surface: #10141a; --surface-2: #161c24;
+            --border: #222b38; --text: #e2e8f0; --text-dim: #94a3b8;
+            --accent: #00e5a0; --red: #ff4d6d; --yellow: #ffd166; --blue: #4da6ff;
+            --mono: "JetBrains Mono", monospace; --sans: "Inter", -apple-system, sans-serif;
+        }
+        [data-theme="light"] {
+            --bg: #f8fafc; --surface: #ffffff; --surface-2: #f1f5f9;
+            --border: #cbd5e1; --text: #0f172a; --text-dim: #475569;
+            --accent: #0284c7; --red: #dc2626; --yellow: #d97706; --blue: #2563eb;
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            background: var(--bg); color: var(--text); font-family: var(--sans);
+            font-size: 13px; line-height: 1.5; font-variant-numeric: tabular-nums;
+        }
+        .topbar {
+            display: flex; align-items: center; justify-content: space-between;
+            padding: 12px 20px; background: var(--surface); border-bottom: 1px solid var(--border);
+            position: sticky; top: 0; z-index: 20;
+        }
+        .topbar-left { display: flex; align-items: center; gap: 16px; }
+        .brand { font-weight: 700; font-size: 14px; letter-spacing: 0.03em; }
+        .nav-link { color: var(--text-dim); text-decoration: none; font-size: 12px; }
+        .nav-link:hover { color: var(--text); }
+        .theme-toggle-btn {
+            width: 32px; height: 32px; border: 1px solid var(--border); border-radius: 6px;
+            background: var(--surface-2); color: var(--text); cursor: pointer;
+            display: inline-flex; align-items: center; justify-content: center;
+        }
+        .wrap { max-width: 1400px; margin: 0 auto; padding: 18px 20px; display: grid; gap: 16px; }
+        .tabs { display: flex; gap: 8px; }
+        .tab-btn {
+            padding: 7px 14px; border: 1px solid var(--border); border-radius: 6px;
+            background: var(--surface); color: var(--text-dim); cursor: pointer; font-weight: 600;
+        }
+        .tab-btn.active { background: var(--surface-2); color: var(--text); border-color: var(--accent); }
+        .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
+        .card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 14px; }
+        .kpi-label { font-size: 11px; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.04em; }
+        .kpi-val { font-family: var(--mono); font-size: 18px; font-weight: 600; margin-top: 4px; }
+        .pos { color: var(--accent); } .neg { color: var(--red); } .warn { color: var(--yellow); }
+        .section-title { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-dim); margin-bottom: 10px; }
+        .table-wrap { overflow-x: auto; }
+        table { width: 100%; border-collapse: collapse; font-size: 12px; }
+        th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+        th { color: var(--text-dim); font-weight: 600; background: var(--surface-2); }
+        td.num, th.num { text-align: right; font-family: var(--mono); }
+        .badge { padding: 2px 6px; border-radius: 4px; font-size: 11px; font-family: var(--mono); border: 1px solid var(--border); }
+        .empty { color: var(--text-dim); padding: 14px 0; font-size: 12px; }
+    </style>
+</head>
+<body>
+    <header class="topbar">
+        <div class="topbar-left">
+            <span class="brand">NSEBOT · INVESTMENTS</span>
+            <a class="nav-link" href="/">Cockpit</a>
+            <a class="nav-link" href="/paper">Paper</a>
+            <a class="nav-link" href="/futures">Futures</a>
+            <a class="nav-link" href="/contributors">Contributors</a>
+        </div>
+        <button id="themeToggle" class="theme-toggle-btn" title="Toggle theme" onclick="toggleTheme && toggleTheme()">◐</button>
+    </header>
+
+    <main class="wrap">
+        <div class="tabs">
+            <button class="tab-btn active" data-book="MF">Mutual Funds</button>
+            <button class="tab-btn" data-book="STOCKS">Stocks</button>
+        </div>
+
+        <section class="kpi-grid" id="kpis">
+            <div class="card"><div class="kpi-label">Book Equity</div><div class="kpi-val" id="kEquity">—</div></div>
+            <div class="card"><div class="kpi-label">vs Benchmark</div><div class="kpi-val" id="kBench">—</div></div>
+            <div class="card"><div class="kpi-label">Deployed</div><div class="kpi-val" id="kDeployed">—</div></div>
+            <div class="card"><div class="kpi-label">Free Cash</div><div class="kpi-val" id="kCash">—</div></div>
+            <div class="card"><div class="kpi-label">Cash Return</div><div class="kpi-val" id="kCashRet">—</div></div>
+            <div class="card"><div class="kpi-label">Tax Booked (FY)</div><div class="kpi-val" id="kTax">—</div></div>
+            <div class="card"><div class="kpi-label">Mode / Regime</div><div class="kpi-val" id="kMode">—</div></div>
+        </section>
+
+        <section class="card">
+            <div class="section-title">Equity Curve vs Benchmark</div>
+            <div style="height:260px;"><canvas id="equityChart"></canvas></div>
+        </section>
+
+        <section class="card">
+            <div class="section-title">Open Tax Lots</div>
+            <div class="table-wrap">
+                <table>
+                    <thead><tr><th>Instrument</th><th>Category</th><th>Acquired</th><th class="num">Qty</th><th class="num">Unit Cost</th><th class="num">Cost Value</th><th>Exit Load</th></tr></thead>
+                    <tbody id="holdingsBody"><tr><td colspan="7" class="empty">No open lots.</td></tr></tbody>
+                </table>
+            </div>
+        </section>
+
+        <section class="card">
+            <div class="section-title">Decision Log</div>
+            <div class="table-wrap">
+                <table>
+                    <thead><tr><th>Date</th><th>Type</th><th>Instrument</th><th>Rule</th><th>Reason</th><th>Thesis / Veto</th></tr></thead>
+                    <tbody id="decisionsBody"><tr><td colspan="6" class="empty">No decisions recorded yet.</td></tr></tbody>
+                </table>
+            </div>
+        </section>
+    </main>
+
+    <script>
+        let currentBook = "MF";
+        let equityChart = null;
+
+        function fmtINR(v) {
+            if (v == null || isNaN(v)) return "—";
+            const a = Math.abs(v);
+            if (a >= 1e7) return "₹" + (v / 1e7).toFixed(2) + " Cr";
+            if (a >= 1e5) return "₹" + (v / 1e5).toFixed(2) + "L";
+            return "₹" + Math.round(v).toLocaleString("en-IN");
+        }
+
+        function esc(s) {
+            return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+        }
+
+        async function loadBook(book) {
+            currentBook = book;
+            document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.book === book));
+            const [sRes, hRes, dRes, cRes] = await Promise.all([
+                fetch(`/api/invest/${book}/summary`).then(r => r.json()),
+                fetch(`/api/invest/${book}/holdings`).then(r => r.json()),
+                fetch(`/api/invest/${book}/decisions?limit=50`).then(r => r.json()),
+                fetch(`/api/invest/${book}/equity_curve`).then(r => r.json()),
+            ]);
+
+            const s = sRes.data || {};
+            document.getElementById("kEquity").textContent = fmtINR(s.equity);
+            const vb = s.vs_benchmark_pct;
+            const kBench = document.getElementById("kBench");
+            kBench.textContent = vb == null ? "—" : `${vb >= 0 ? "+" : ""}${vb.toFixed(2)}%`;
+            kBench.className = "kpi-val " + (vb == null ? "" : vb >= 0 ? "pos" : "neg");
+            document.getElementById("kDeployed").textContent = s.deployed_pct != null ? `${s.deployed_pct.toFixed(1)}%` : "—";
+            document.getElementById("kCash").textContent = fmtINR(s.cash);
+            document.getElementById("kCashRet").textContent = fmtINR(s.cash_return_accrued);
+            document.getElementById("kTax").textContent = fmtINR(s.tax_paid);
+            document.getElementById("kMode").textContent = `${s.mode || "normal"} · ${s.regime_is_on ? "ON" : "OFF"}`;
+
+            const hRows = hRes.data || [];
+            document.getElementById("holdingsBody").innerHTML = hRows.length
+                ? hRows.map(r => `<tr>
+                    <td><b>${esc(r.instrument)}</b></td>
+                    <td>${esc(r.category)}</td>
+                    <td>${esc(r.acquired_date)}</td>
+                    <td class="num">${Number(r.qty).toFixed(2)}</td>
+                    <td class="num">₹${Number(r.unit_cost).toFixed(2)}</td>
+                    <td class="num">${fmtINR(r.cost_value)}</td>
+                    <td>${r.exit_load_days > 0 ? `${r.exit_load_pct}% / ${r.exit_load_days}d` : "—"}</td>
+                </tr>`).join("")
+                : `<tr><td colspan="7" class="empty">No open lots for ${book}.</td></tr>`;
+
+            const dRows = dRes.data || [];
+            document.getElementById("decisionsBody").innerHTML = dRows.length
+                ? dRows.map(r => `<tr>
+                    <td>${esc(r.date)}</td>
+                    <td><span class="badge">${esc(r.type)}</span></td>
+                    <td><b>${esc(r.instrument)}</b></td>
+                    <td>${esc(r.rule)}</td>
+                    <td>${esc(r.reason)}</td>
+                    <td>${esc(r.veto_reason || r.thesis || "—")}</td>
+                </tr>`).join("")
+                : `<tr><td colspan="6" class="empty">No decisions recorded for ${book}.</td></tr>`;
+
+            const pts = cRes.data || [];
+            const labels = pts.map(p => p.date);
+            const eqData = pts.map(p => p.equity);
+            const baseEq = eqData.length ? eqData[0] : (s.initial_cash || 1e7);
+            const b0 = pts.length && pts[0].benchmark_value ? pts[0].benchmark_value : null;
+            const benchData = b0 ? pts.map(p => p.benchmark_value != null ? baseEq * (p.benchmark_value / b0) : null) : [];
+            const ctx = document.getElementById("equityChart").getContext("2d");
+            if (equityChart) equityChart.destroy();
+            equityChart = new Chart(ctx, {
+                type: "line",
+                data: {
+                    labels,
+                    datasets: [
+                        { label: `${book} Equity`, data: eqData, borderColor: "#00e5a0", borderWidth: 2, tension: 0.15, pointRadius: 0 },
+                        ...(benchData.length ? [{ label: "Benchmark (scaled)", data: benchData, borderColor: "#4da6ff", borderDash: [4, 4], borderWidth: 1.5, tension: 0.15, pointRadius: 0 }] : []),
+                    ],
+                },
+                options: {
+                    responsive: true, maintainAspectRatio: false,
+                    plugins: { legend: { labels: { color: "#94a3b8" } } },
+                    scales: {
+                        x: { ticks: { color: "#94a3b8", maxTicksLimit: 8 }, grid: { color: "rgba(148,163,184,0.08)" } },
+                        y: { ticks: { color: "#94a3b8", callback: v => fmtINR(v) }, grid: { color: "rgba(148,163,184,0.08)" } },
+                    },
+                },
+            });
+        }
+
+        document.querySelectorAll(".tab-btn").forEach(btn => btn.addEventListener("click", () => loadBook(btn.dataset.book)));
+        loadBook("MF");
+    </script>
+</body>
+</html>
