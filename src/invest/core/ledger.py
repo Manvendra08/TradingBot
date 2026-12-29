@@ -443,6 +443,26 @@ class InvestLedger:
                 conn.commit()
             return interest
 
+    def get_mf_streak(self, book: str, scheme_code: str) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT underperform_streak FROM invest_mf_streaks WHERE book = ? AND scheme_code = ?",
+                (book, scheme_code),
+            ).fetchone()
+        return int(row["underperform_streak"]) if row else 0
+
+    def set_mf_streak(self, book: str, scheme_code: str, streak: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """INSERT INTO invest_mf_streaks (book, scheme_code, underperform_streak, updated_at)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(book, scheme_code) DO UPDATE SET
+                     underperform_streak = excluded.underperform_streak,
+                     updated_at = excluded.updated_at""",
+                (book, scheme_code, max(0, int(streak)), self._now_iso()),
+            )
+            conn.commit()
+
     def record_equity_point(
         self,
         book: str,

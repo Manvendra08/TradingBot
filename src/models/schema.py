@@ -1079,6 +1079,13 @@ _MIGRATIONS = [
         expires_at TEXT NOT NULL,
         decision_id INTEGER
     )"""),
+    ("M184_create_invest_mf_streaks", """CREATE TABLE IF NOT EXISTS invest_mf_streaks (
+        book TEXT NOT NULL,
+        scheme_code TEXT NOT NULL,
+        underperform_streak INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (book, scheme_code)
+    )"""),
 ]
 
 

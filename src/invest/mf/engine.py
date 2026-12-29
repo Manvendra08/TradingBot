@@ -40,10 +40,9 @@ class MFBookEngine:
         self.cash_rate_source = cash_rate_source
         self.rules = rules
         self.alert_fn = alert_fn
-        self._underperform_streaks: dict[str, int] = {}
 
     def record_underperformance_streak(self, scheme_code: str, streak: int) -> None:
-        self._underperform_streaks[scheme_code] = max(0, int(streak))
+        self.ledger.set_mf_streak(BOOK, scheme_code, max(0, int(streak)))
 
     def _data_sources_map(self) -> dict[str, str]:
         return {
@@ -269,10 +268,10 @@ class MFBookEngine:
             top_n = max(1, len(ranked) // 4)
             top_quartile_codes = {r.meta.scheme_code for r in ranked[:top_n]}
             if code in top_quartile_codes:
-                self._underperform_streaks[code] = 0
+                self.ledger.set_mf_streak(BOOK, code, 0)
                 continue
-            streak = self._underperform_streaks.get(code, 0) + 1
-            self._underperform_streaks[code] = streak
+            streak = self.ledger.get_mf_streak(BOOK, code) + 1
+            self.ledger.set_mf_streak(BOOK, code, streak)
             if streak < req_streak:
                 continue
             runner_up = ranked[0]

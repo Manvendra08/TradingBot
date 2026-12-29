@@ -31,7 +31,7 @@ def _make_invest_db(tmp_path: Path) -> Path:
         "CREATE TABLE IF NOT EXISTS schema_migrations (migration_id TEXT PRIMARY KEY, applied_at TEXT)"
     )
     for m_id, sql in _MIGRATIONS:
-        if m_id.startswith(("M177_", "M178_", "M179_", "M180_", "M181_", "M182_", "M183_")):
+        if m_id.startswith(("M177_", "M178_", "M179_", "M180_", "M181_", "M182_", "M183_", "M184_")):
             conn.executescript(sql)
     conn.commit()
     conn.close()
