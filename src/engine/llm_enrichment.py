@@ -2242,6 +2242,7 @@ def call_llm_api(
     # fallback is not permitted because different models can yield different
     # trade decisions for identical input.
     _PROVIDER_LADDER_ORDER = [
+        "Kilo",
         "Gemini",
         "OmniRouter (Claude-Models Combo)",
         "OmniRouter (Claude/Antigravity)",
@@ -2262,6 +2263,26 @@ def call_llm_api(
             if name.startswith(canonical):
                 return idx
         return len(_PROVIDER_LADDER_ORDER) + 1
+
+    # Kilo AI Gateway group — OpenAI-compatible default primary using kilo-auto/free
+    _kilo_url = (
+        os.environ.get("KILO_BASE_URL", "https://ai-gateway.kilo.ai/api/v1").rstrip("/")
+        + "/chat/completions"
+    )
+    _kilo_group = {
+        "model_group": "kilo-auto-free",
+        "providers": [
+            {
+                "name": "Kilo (Auto Free)",
+                "env_key": "KILO_API_KEY",
+                "url": _kilo_url,
+                "model": "kilo-auto/free",
+                "model_group": "kilo-auto-free",
+                "timeout": 25,
+                "max_tokens_override": 4096,
+            },
+        ],
+    }
 
     # Antigravity Direct group — Standalone Google CloudCode direct bridge (Gemini 3.8 Flash High)
     _antigravity_direct_group = {
@@ -3068,11 +3089,11 @@ def call_llm_api(
         }
 
         if _is_mcx:
-            # MCX: Gemini SDK (2.5 Flash) primary; dead Antigravity/OpenCode/OpenRouter removed from live chain
-            FREE_MODEL_PIPELINE = [_gemini_group, _omnirouter_group, _groq_group, _nvidia_nim_group]
+            # MCX: Kilo (kilo-auto/free) primary → Gemini SDK (2.5 Flash) fallback
+            FREE_MODEL_PIPELINE = [_kilo_group, _gemini_group, _omnirouter_group, _groq_group, _nvidia_nim_group]
         else:
-            # NSE/BSE: Gemini SDK (2.5 Flash) primary; dead Antigravity/OpenCode/OpenRouter removed from live chain
-            FREE_MODEL_PIPELINE = [_gemini_group, _omnirouter_group, _groq_group, _nvidia_nim_group]
+            # NSE/BSE: Kilo (kilo-auto/free) primary → Gemini SDK (2.5 Flash) fallback
+            FREE_MODEL_PIPELINE = [_kilo_group, _gemini_group, _omnirouter_group, _groq_group, _nvidia_nim_group]
 
     max_tokens = _max_tokens_for_purpose(purpose)
 
