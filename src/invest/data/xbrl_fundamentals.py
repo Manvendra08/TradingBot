@@ -43,6 +43,7 @@ _TAG_ALIASES: dict[str, tuple[str, ...]] = {
         "BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations",
         "BasicEarningsLossPerShare",
         "BasicEarningsLossPerShareContinuingOperations",
+        "BasicEarningsPerShareAfterExtraordinaryItems",
         "BasicEPS",
     ),
     "equity_capital": ("PaidUpValueOfEquityShareCapital", "EquityShareCapital"),
@@ -57,11 +58,14 @@ _TAG_ALIASES: dict[str, tuple[str, ...]] = {
     ),
     "debt_to_equity": ("DebtEquityRatio", "DebtToEquityRatio"),
     "gnpa_pct": (
+        "PercentageOfGrossNpa",
         "PercentageOfGrossNonPerformingAssets",
         "GrossNPAPercentage",
         "GrossNonPerformingAssetsRatio",
     ),
     "nnpa_pct": (
+        "PercentageOfNetNpa",
+        "PercentageOfNpa",
         "PercentageOfNetNonPerformingAssets",
         "NetNPAPercentage",
         "NetNonPerformingAssetsRatio",
@@ -180,6 +184,7 @@ def parse_reg33_xml_facts(
     """Parse one Reg 33 XBRL XML document into normalized numeric facts."""
     parser_used = "lxml_fallback"
     raw_by_tag: dict[str, float] = {}
+    unit_by_tag: dict[str, str] = {}
     period_start: date | None = None
     period_end: date | None = period_end_override
     raw_fact_count = 0
@@ -246,6 +251,9 @@ def parse_reg33_xml_facts(
                 continue
             if ln not in raw_by_tag or (primary_cid is not None and ctx_ref == primary_cid):
                 raw_by_tag[ln] = val
+                u_ref = elem.get("unitRef")
+                if u_ref:
+                    unit_by_tag[ln] = u_ref
 
     if period_end is None:
         log.warning("XBRL filing for %s missing period_end — skipping", symbol)
@@ -257,6 +265,25 @@ def parse_reg33_xml_facts(
         if val is not None:
             facts[key] = val
 
+    # BSE Banking Reg 33 XML encodes NPA/ROA ratios with unitRef="pure" as decimal
+    # fractions (e.g. 0.0111 = 1.11%, quarterly ROA 0.0045 = 1.80% annualized).
+    is_annual = False
+    period_days: int | None = None
+    if period_start is not None:
+        period_days = (period_end - period_start).days
+        is_annual = period_days >= 300
+
+    for pct_key in ("gnpa_pct", "nnpa_pct", "roa_pct"):
+        if pct_key not in facts:
+            continue
+        matched_tag = next((a for a in _TAG_ALIASES[pct_key] if a in raw_by_tag), None)
+        if matched_tag and unit_by_tag.get(matched_tag, "").lower() == "pure":
+            facts[pct_key] = round(facts[pct_key] * 100.0, 4)
+            if pct_key == "roa_pct" and period_days is not None and 0 < period_days <= 120:
+                facts[pct_key] = round(facts[pct_key] * 4.0, 4)
+            elif pct_key == "roa_pct" and period_days is not None and 120 < period_days <= 220:
+                facts[pct_key] = round(facts[pct_key] * 2.0, 4)
+
     # Derive total equity when absent from share capital + reserves
     if "total_equity" not in facts and "equity_capital" in facts and "reserves" in facts:
         facts["total_equity"] = facts["equity_capital"] + facts["reserves"]
@@ -265,10 +292,6 @@ def parse_reg33_xml_facts(
     if "debt_to_equity" not in facts and "total_debt" in facts and facts.get("total_equity", 0.0) > 0:
         debt = facts["total_debt"] + facts.get("current_borrowings", 0.0)
         facts["debt_to_equity"] = round(debt / facts["total_equity"], 4)
-
-    is_annual = False
-    if period_start is not None:
-        is_annual = (period_end - period_start).days >= 300
 
     kind = _infer_company_kind(raw_by_tag, explicit_kind=kind_override)
     return ParsedReg33Filing(

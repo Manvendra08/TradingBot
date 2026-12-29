@@ -188,6 +188,30 @@ def test_xbrl_parser_multi_year_aggregation_and_zero_preservation(tmp_path: Path
     assert bsnap is not None and bsnap.nnpa_pct == 0.0 and bsnap.roa_pct == 1.5
 
 
+def test_xbrl_normalizes_bse_banking_pure_decimal_ratios() -> None:
+    xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<xbrl xmlns="http://www.xbrl.org/2003/instance"
+      xmlns:in-bse-fin="http://www.bseindia.com/xbrl/fin/2020-03-31/in-bse-fin">
+  <context id="OneD">
+    <entity><identifier scheme="http://www.bseindia.com">500180</identifier></entity>
+    <period><startDate>2026-07-01</startDate><endDate>2026-09-30</endDate></period>
+  </context>
+  <in-bse-fin:InterestEarned contextRef="OneD">10000</in-bse-fin:InterestEarned>
+  <in-bse-fin:PercentageOfGrossNpa contextRef="OneD" unitRef="pure">0.0111</in-bse-fin:PercentageOfGrossNpa>
+  <in-bse-fin:PercentageOfNpa contextRef="OneD" unitRef="pure">0.0037</in-bse-fin:PercentageOfNpa>
+  <in-bse-fin:ReturnOnAssets contextRef="OneD" unitRef="pure">0.0045</in-bse-fin:ReturnOnAssets>
+  <in-bse-fin:BasicEarningsPerShareAfterExtraordinaryItems contextRef="OneD" unitRef="INRPerShare">12.66</in-bse-fin:BasicEarningsPerShareAfterExtraordinaryItems>
+</xbrl>
+"""
+    rec = parse_reg33_xml_facts(xml, symbol="HDFCBANK", filing_date=date(2026, 10, 17), prefer_nse_xbrl_parser=False)
+    assert rec is not None
+    assert rec.kind == CompanyKind.BANK_NBFC
+    assert rec.facts["gnpa_pct"] == 1.11
+    assert rec.facts["nnpa_pct"] == 0.37
+    assert rec.facts["roa_pct"] == 1.8
+    assert rec.facts["eps_basic"] == 12.66
+
+
 def test_composite_fundamentals_uses_primary_then_fallback() -> None:
     class _StaticSrc:
         def __init__(self, name: str, snap: FundamentalSnapshot | None) -> None:
