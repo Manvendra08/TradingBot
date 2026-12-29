@@ -72,6 +72,27 @@ DEFAULT_INVEST_RULES: dict[str, Any] = {
             "GOLD": {"min": 0.00, "max": 0.10, "categories": ["GOLD"]},
         },
     },
+    "stocks": {
+        "min_avg_traded_value_inr": 50_000_000.0,
+        "max_promoter_pledge_pct": 25.0,
+        "max_holdings": 20,
+        "max_sector_weight_pct": 0.25,
+        "entry_rank_max": 20,
+        "exit_rank_min": 40,
+        "pullback_dma20_band_pct": 0.02,
+        "breakout_volume_mult": 1.5,
+        "safety_stop_drawdown_pct": 0.25,
+        "regime_off_equity_cap_pct": 0.50,
+        "tax_deferral_window_days": 30,
+        "quality": {
+            "min_roce_3y_pct": 15.0,
+            "max_debt_to_equity": 1.0,
+            "bank_min_roa_pct": 1.0,
+            "bank_max_gnpa_pct": 5.0,
+            "bank_max_nnpa_pct": 2.0,
+            "other_fin_min_roe_3y_pct": 15.0,
+        },
+    },
 }
 
 _CACHE: dict[str, Any] | None = None
