@@ -96,6 +96,7 @@ def get_fail_closed_defaults(default_freq: int = 15) -> dict:
         "stockfut_live_enabled": False,  # STOCK FUTURES LIVE TRADING
         "stockfut_paper_enabled": True,  # STOCK FUTURES PAPER TRADING
         "sentinel_report_mode": "anomalies",
+        "telegram_scan_alert_mode": "all_scans",
         "ops_agent_mode": "observe",
         "tiered_gates_enabled": True,
         "typesafe_conviction_floor": 0.30,
@@ -111,6 +112,9 @@ def validate_config_dict(config: dict) -> None:
     if "live_ai_decision_mode" in config:
         if config["live_ai_decision_mode"] not in {"advisory", "boost_only", "full"}:
             raise ValueError(f"Invalid live_ai_decision_mode: {config['live_ai_decision_mode']}")
+    if "telegram_scan_alert_mode" in config:
+        if config["telegram_scan_alert_mode"] not in {"all_scans", "trades_only"}:
+            raise ValueError(f"Invalid telegram_scan_alert_mode: {config['telegram_scan_alert_mode']}")
     if "total_capital" in config:
         try:
             if float(config["total_capital"]) <= 0:
@@ -194,6 +198,7 @@ def load_runtime_config() -> dict:
         "gemini_spark_sheet_id": "19OiN3QrC75S5TRccF0QdzoC5SX1XGshzlJ2hPyIkW7I",
         "gemini_spark_poll_interval_sec": 20,
         "sentinel_report_mode": "anomalies",  # "anomalies" = only when rules fire; "full" = every scan
+        "telegram_scan_alert_mode": "all_scans",  # "all_scans" | "trades_only"
         "ops_agent_mode": "observe",  # "observe" = safe notify-only; "normal" = full protective actions
         "tiered_gates_enabled": True,
         "typesafe_conviction_floor": 0.30,

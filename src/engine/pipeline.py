@@ -1878,10 +1878,17 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
             pass
 
         should_send = bool(new_alerts) or (bool(digest_details) and trade_entered)
+        _has_exit_event = False
         if digest_details:
             from src.alerts.mcx_digest import mcx_exit_events
-            should_send = should_send or bool(mcx_exit_events(structured_payload))
-        if not should_send:
+            _has_exit_event = bool(mcx_exit_events(structured_payload))
+            should_send = should_send or _has_exit_event
+        _tg_scan_mode = str(load_runtime_config().get("telegram_scan_alert_mode") or "all_scans").lower().strip()
+        if _tg_scan_mode == "trades_only":
+            should_send = bool(trade_entered or _has_exit_event)
+            if not should_send:
+                log.debug("[pipeline] %s: telegram_scan_alert_mode=trades_only — suppressing scan digest (no trade placed)", symbol)
+        elif not should_send:
             if not market_is_active:
                 log.info("[pipeline] Market closed for %s — suppressing off-market zero-signal digest send", symbol)
                 should_send = False

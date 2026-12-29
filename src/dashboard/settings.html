@@ -2379,6 +2379,17 @@
 
                     <div class="switch-group" style="margin-bottom: 24px">
                         <div class="switch-label">
+                            <span>Telegram Scan Alerts</span>
+                            <span class="switch-sub">All Scans: send scan digests per normal rules. Only When Trades Are Placed: suppress scan digests unless a trade enters or exits.</span>
+                        </div>
+                        <select id="sett-telegram-scan-alert-mode">
+                            <option value="all_scans">All Scans</option>
+                            <option value="trades_only">Only When Trades Are Placed</option>
+                        </select>
+                    </div>
+
+                    <div class="switch-group" style="margin-bottom: 24px">
+                        <div class="switch-label">
                             <span>Ops Agent Mode</span>
                             <span class="switch-sub">Observe-only (safe): logs incidents to the Activity Log but
                                 never acts. Full protective: also restarts the bot, re-auths the broker, and
@@ -3386,6 +3397,8 @@
                 (runtimeConfig.gemini_spark_feed_enabled !== false) ||
                 document.getElementById("sett-sentinel-report-mode").value !==
                 (runtimeConfig.sentinel_report_mode || "anomalies") ||
+                document.getElementById("sett-telegram-scan-alert-mode").value !==
+                (runtimeConfig.telegram_scan_alert_mode || "all_scans") ||
                 document.getElementById("sett-ops-agent-mode").value !==
                 (runtimeConfig.ops_agent_mode || "observe") ||
                 document.getElementById("sett-direct-kite-mode").value !==
@@ -3926,6 +3939,13 @@
                         sentinelReportModeSelect.value =
                             data.sentinel_report_mode || "anomalies";
 
+                    const tgScanAlertModeSelect = document.getElementById(
+                        "sett-telegram-scan-alert-mode",
+                    );
+                    if (tgScanAlertModeSelect)
+                        tgScanAlertModeSelect.value =
+                            data.telegram_scan_alert_mode || "all_scans";
+
                     const opsAgentModeSelect = document.getElementById(
                         "sett-ops-agent-mode",
                     );
@@ -4145,6 +4165,9 @@
                 ).checked,
                 sentinel_report_mode: document.getElementById(
                     "sett-sentinel-report-mode",
+                ).value,
+                telegram_scan_alert_mode: document.getElementById(
+                    "sett-telegram-scan-alert-mode",
                 ).value,
                 ops_agent_mode: document.getElementById(
                     "sett-ops-agent-mode",
