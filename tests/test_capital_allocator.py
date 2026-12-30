@@ -34,7 +34,7 @@ from src.engine.capital_allocator import calculate_trade_lots
                 "paper_lots": 10,
             },
             "SENSEX",
-            7,
+            2,
         ),
         (
             {
@@ -44,7 +44,7 @@ from src.engine.capital_allocator import calculate_trade_lots
                 "paper_symbol_lots": {"NIFTY": 2},
             },
             "NIFTY",
-            4,
+            2,
         ),
     ],
 )
@@ -63,9 +63,8 @@ def test_calculate_trade_lots_live_respects_symbol_ceiling():
         assert calculate_trade_lots("SENSEX", 100.0, side="BUY", is_paper=False) == 6
 
 
-@pytest.mark.parametrize("is_paper", [False, True])
 @pytest.mark.parametrize("stop_distance, expected", [(30.0, 1), (100.0, 0)])
-def test_configured_live_ceiling_never_overrides_stop_risk(is_paper, stop_distance, expected):
+def test_configured_live_ceiling_never_overrides_stop_risk(stop_distance, expected):
     config = {
         "live_shadow_mode": False,
         "live_broker_disabled": False,
@@ -75,8 +74,19 @@ def test_configured_live_ceiling_never_overrides_stop_risk(is_paper, stop_distan
     }
     with patch("src.engine.capital_allocator.load_runtime_config", return_value=config):
         assert calculate_trade_lots(
-            "NIFTY", 100.0, is_paper=is_paper, sl_distance=stop_distance,
+            "NIFTY", 100.0, is_paper=False, sl_distance=stop_distance,
         ) == expected
+
+
+def test_configured_live_symbol_lots_not_capped_by_default_auto_ceiling():
+    config = {
+        "live_shadow_mode": False,
+        "live_broker_disabled": False,
+        "live_symbol_lots": {"SENSEX": 15},
+        "live_capital_per_trade_inr": 1_000_000,
+    }
+    with patch("src.engine.capital_allocator.load_runtime_config", return_value=config):
+        assert calculate_trade_lots("SENSEX", 172.4, side="SELL", is_paper=False) == 15
 
 
 @pytest.mark.parametrize("premium", [0.0, -1.0, float("nan"), float("inf")])

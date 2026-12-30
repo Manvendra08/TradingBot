@@ -148,8 +148,14 @@ def _calculate_live_lots(
     base = _base_symbol(symbol)
 
     configured_lots = (config.get("live_symbol_lots") or {}).get(base)
-    max_auto_lots = int(config.get("live_max_auto_lots") or _DEFAULT_MAX_AUTO_LOTS)
-    lot_ceiling = min(max_auto_lots, int(configured_lots)) if configured_lots is not None else max_auto_lots
+    raw_max_auto = config.get("live_max_auto_lots")
+    if configured_lots is not None:
+        # Honor explicit Settings Cockpit per-symbol lot setting unless user also sets live_max_auto_lots.
+        lot_ceiling = int(configured_lots)
+        if raw_max_auto is not None:
+            lot_ceiling = min(lot_ceiling, int(raw_max_auto))
+    else:
+        lot_ceiling = int(raw_max_auto or _DEFAULT_MAX_AUTO_LOTS)
     if lot_ceiling <= 0:
         return 0
 
@@ -262,8 +268,8 @@ def calculate_trade_lots(
     Calculate the number of lots to trade for a symbol based on settings, risk limits, and premium.
 
     Paper trades (is_paper=True):
-      - Broker mode ON (live_broker_disabled=False): mirror live_symbol_lots / live auto-calc.
-      - Broker mode OFF: paper_symbol_lots per symbol, else global paper_lots (default 10).
+      - Always honor paper_symbol_lots per symbol, else global paper_lots (default 10).
+        (Does not get hijacked by global broker mode enabled for other symbols.)
 
     Live trades:
       - Risk-based sizing with capital and live_symbol_lots ceilings.
@@ -277,21 +283,15 @@ def calculate_trade_lots(
     config = load_runtime_config()
     base = _base_symbol(symbol)
 
-    mirror_live = is_paper and _broker_mode_enabled(config)
+    mirror_live = False
     if is_paper:
-        if mirror_live:
-            # Broker mode ON: mirror live settings for paper trading
-            lots = _calculate_live_lots(base, entry_premium, side, config, option_type, strike, sl_premium=sl_premium, sl_distance=sl_distance)
-            log.debug("%s: paper trade (broker mode ON) — mirroring live lots=%d", base, lots)
+        paper_symbol_lots = config.get("paper_symbol_lots") or {}
+        if base in paper_symbol_lots and paper_symbol_lots[base] is not None:
+            lots = max(0, int(paper_symbol_lots[base]))
+            log.debug("%s: paper trade — using paper_symbol_lots=%d", base, lots)
         else:
-            # Broker mode OFF: use paper-specific settings
-            paper_symbol_lots = config.get("paper_symbol_lots") or {}
-            if base in paper_symbol_lots:
-                lots = max(0, int(paper_symbol_lots[base]))
-                log.debug("%s: paper trade — using paper_symbol_lots=%d", base, lots)
-            else:
-                lots = max(1, int(config.get("paper_lots") or 10))
-                log.debug("%s: paper trade — using global paper_lots=%d", base, lots)
+            lots = max(1, int(config.get("paper_lots") or 10))
+            log.debug("%s: paper trade — using global paper_lots=%d", base, lots)
     else:
         lots = _calculate_live_lots(base, entry_premium, side, config, option_type, strike, sl_premium=sl_premium, sl_distance=sl_distance)
 
