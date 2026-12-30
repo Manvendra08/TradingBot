@@ -50,8 +50,8 @@ _TAG_ALIASES: dict[str, tuple[str, ...]] = {
     "reserves": ("ReservesExcludingRevaluationReserves", "OtherEquity"),
     "total_equity": ("TotalEquity", "Equity", "ShareholdersFunds"),
     "total_assets": ("Assets", "TotalAssets"),
-    "total_debt": ("Borrowings", "NonCurrentBorrowings", "TotalBorrowings"),
-    "current_borrowings": ("CurrentBorrowings", "ShortTermBorrowings"),
+    "total_debt": ("BorrowingsNoncurrent", "Borrowings", "NonCurrentBorrowings", "TotalBorrowings"),
+    "current_borrowings": ("BorrowingsCurrent", "CurrentBorrowings", "ShortTermBorrowings"),
     "ocf": (
         "CashFlowsFromUsedInOperatingActivities",
         "NetCashFlowsFromUsedInOperatingActivities",
@@ -224,21 +224,37 @@ def parse_reg33_xml_facts(
             return None
 
         contexts = _extract_contexts_lxml(root)
-        # Prefer primary duration context (`OneD` / `current` / longest duration)
+        # Prefer the longest-duration primary context (e.g. `FourD` 12-month full-year over
+        # `OneD` 3-month Q4) so annual Reg 33 filings properly report `is_annual=True` and
+        # extract full-year P&L/EPS/OCF facts. Exclude segment/dimension contexts when
+        # standard contexts (`FourD`/`OneD`/`current`) exist.
         dur_items = [(cid, v) for cid, v in contexts.items() if v[2] and v[1] is not None]
         if dur_items:
-            primary_cid, (p_start, p_end, _) = next(
-                ((cid, v) for cid, v in dur_items if cid in {"OneD", "current", "Quarter"}),
-                dur_items[0],
-            )
+            def _dur_rank(item: tuple[str, tuple[date | None, date | None, bool]]) -> tuple[int, int, int, date]:
+                cid, (s_d, e_d, _) = item
+                days = (e_d - s_d).days if (s_d is not None and e_d is not None) else 0
+                is_std = 1 if cid in {"FourD", "OneD", "current", "Annual", "Quarter"} else 0
+                return (1 if days >= 300 else 0, is_std, days, e_d or date.min)
+
+            primary_cid, (p_start, p_end, _) = max(dur_items, key=_dur_rank)
             period_start = p_start
             if period_end is None:
                 period_end = p_end
         else:
             primary_cid = None
-            inst_items = [v[1] for v in contexts.values() if not v[2] and v[1] is not None]
-            if period_end is None and inst_items:
-                period_end = max(inst_items)
+
+        inst_items = [(cid, v[1]) for cid, v in contexts.items() if not v[2] and v[1] is not None]
+        if inst_items:
+            primary_inst_cid, latest_inst = max(
+                inst_items,
+                key=lambda item: (item[0] == "OneI", item[1]),
+            )
+            if period_end is None:
+                period_end = latest_inst
+        else:
+            primary_inst_cid = None
+
+        primary_cids = {c for c in (primary_cid, primary_inst_cid) if c is not None}
 
         for elem in root.iter():
             ln = _local_name(str(elem.tag))
@@ -249,7 +265,7 @@ def parse_reg33_xml_facts(
             val = _parse_float_strict(elem.text)
             if val is None:
                 continue
-            if ln not in raw_by_tag or (primary_cid is not None and ctx_ref == primary_cid):
+            if ln not in raw_by_tag or ctx_ref in primary_cids:
                 raw_by_tag[ln] = val
                 u_ref = elem.get("unitRef")
                 if u_ref:
@@ -288,9 +304,10 @@ def parse_reg33_xml_facts(
     if "total_equity" not in facts and "equity_capital" in facts and "reserves" in facts:
         facts["total_equity"] = facts["equity_capital"] + facts["reserves"]
 
-    # Derive debt-to-equity ratio when absent from total debt / total equity
-    if "debt_to_equity" not in facts and "total_debt" in facts and facts.get("total_equity", 0.0) > 0:
-        debt = facts["total_debt"] + facts.get("current_borrowings", 0.0)
+    # Always derive D/E from balance-sheet borrowings / total equity when available:
+    # BSE Ind-AS Q/FY XML `DebtEquityRatio` (unitRef="pure") can be scaled 100x too small.
+    if facts.get("total_equity", 0.0) > 0 and ("total_debt" in facts or "current_borrowings" in facts):
+        debt = facts.get("total_debt", 0.0) + facts.get("current_borrowings", 0.0)
         facts["debt_to_equity"] = round(debt / facts["total_equity"], 4)
 
     kind = _infer_company_kind(raw_by_tag, explicit_kind=kind_override)
