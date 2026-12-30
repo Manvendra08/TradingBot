@@ -188,6 +188,9 @@ def _filter_atm_strikes(result: dict, required_strikes: set[float] | None = None
 
     # Keep ATM +- dynamic strikes (expanded for DTE > 7; total up to 2N+1 strikes)
     strike_radius = get_strikes_around_atm(expiry=result.get("expiry"))
+    # Expand radius for NATURALGAS when DTE > 7
+    if result.get("symbol") == "NATURALGAS" and (result.get("dte", 0) or 0) > 7:
+        strike_radius = max(strike_radius, 20)
     try:
         idx = strikes_list.index(atm_strike)
         start_idx = max(0, idx - strike_radius)
