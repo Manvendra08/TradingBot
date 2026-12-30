@@ -144,3 +144,32 @@ def test_merge_combined_oi_preserves_none_on_missing_dates():
     near = [{"date": "2026-12-01", "oi": 1000}, {"date": "2026-12-03", "oi": 900}]
     merged = merge_combined_oi(daily, [near])
     assert merged == [1000, None, 900]
+
+
+def test_live_regime_reuses_eod_breadth_for_parity(monkeypatch):
+    from datetime import datetime
+    from src.stockfut import jobs
+
+    today = datetime.now(jobs.IST).date().isoformat()
+    nifty_bars = [{"date": today, "close": 25000.0} for _ in range(55)]
+    nifty_bars[-1] = {"date": today, "close": 25300.0}  # > EMA50 (+1)
+    vix_bars = [{"date": today, "close": 13.0}, {"date": today, "close": 13.1}]  # <= 15 (+1), chg +0.8% (0)
+
+    class _FakeClient:
+        def resolve_instrument_token(self, sym):
+            return 256265 if sym == "NIFTY" else 264969
+
+        def get_historical_candles(self, token, interval, from_date, to_date):
+            return nifty_bars if token == 256265 else vix_bars
+
+    monkeypatch.setattr(
+        jobs,
+        "get_latest_stockfut_decision",
+        lambda kind, symbol=None: {"payload": {"scan_date": today, "breadth_pct": 35.0}},
+    )
+    assert jobs._compute_live_regime(_FakeClient()) == "NEUTRAL"
+
+    # Without persisted breadth, same NIFTY + VIX would drift to RISK_ON
+    monkeypatch.setattr(jobs, "get_latest_stockfut_decision", lambda kind, symbol=None: None)
+    assert jobs._compute_live_regime(_FakeClient()) == "RISK_ON"
+

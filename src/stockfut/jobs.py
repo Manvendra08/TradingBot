@@ -1010,12 +1010,52 @@ def _watchlist_dict_to_row(r_dict: Dict[str, Any]) -> WatchRow:
     )
 
 
+def _compute_universe_breadth_pct(features_map: Optional[Dict[str, Dict[str, Any]]]) -> Optional[float]:
+    """Percent of universe stocks closing above EMA50."""
+    if not features_map:
+        return None
+    valid = [f for f in features_map.values() if float(f.get("ema50") or 0.0) > 0]
+    if not valid:
+        return None
+    above = sum(1 for f in valid if float(f.get("close") or 0.0) > float(f["ema50"]))
+    return round((above / len(valid)) * 100.0, 2)
+
+
+def _load_latest_eod_breadth(max_age_days: int = 7) -> Optional[float]:
+    """Reuse the most recent EOD SCAN_COUNTS breadth_pct so 09:30/12:20 match 19:30 scoring."""
+    try:
+        rec = get_latest_stockfut_decision("SCAN_COUNTS", "UNIVERSE")
+    except Exception as exc:
+        log.debug("Failed loading latest EOD breadth: %s", exc)
+        return None
+    if not rec:
+        return None
+    payload = rec.get("payload") or {}
+    raw = payload.get("breadth_pct")
+    if raw is None:
+        return None
+    try:
+        breadth = float(raw)
+        scan_date_str = str(payload.get("scan_date") or "")[:10]
+        if scan_date_str:
+            age_days = (datetime.now(IST).date() - parse_date(scan_date_str)).days
+            if age_days > max_age_days or age_days < 0:
+                log.debug("Ignoring stale/future EOD breadth from %s (age=%dd)", scan_date_str, age_days)
+                return None
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(breadth) or not (0.0 <= breadth <= 100.0):
+        return None
+    return breadth
+
+
 def _compute_live_regime(
     client: Any,
     nifty_daily: Optional[List[Dict[str, Any]]] = None,
     features_map: Optional[Dict[str, Dict[str, Any]]] = None,
     *,
     require_current: bool = False,
+    breadth_pct: Optional[float] = None,
 ) -> str:
     """Compute current RISK_ON | NEUTRAL | RISK_OFF regime from Nifty, breadth, and India VIX."""
     now_dt = datetime.now(IST)
@@ -1029,12 +1069,12 @@ def _compute_live_regime(
             log.debug("Regime Nifty fetch error: %s", e)
             nifty_daily = []
 
-    breadth: Optional[float] = None
     if features_map:
-        valid = [f for f in features_map.values() if float(f.get("ema50") or 0.0) > 0]
-        if valid:
-            above = sum(1 for f in valid if float(f.get("close") or 0.0) > float(f["ema50"]))
-            breadth = (above / len(valid)) * 100.0
+        breadth = _compute_universe_breadth_pct(features_map)
+    elif breadth_pct is not None:
+        breadth = breadth_pct
+    else:
+        breadth = _load_latest_eod_breadth()
 
     vix_val: Optional[float] = None
     vix_chg: Optional[float] = None
@@ -1438,7 +1478,10 @@ def _run_eod_scan_pipeline(
         atr = float(feat.get("atr14", 10.0))
         zones_map[sym] = build_zones(daily, atr=atr)
 
-    regime = _compute_live_regime(client, nifty_daily=nifty_daily, features_map=features_map)
+    breadth_pct = _compute_universe_breadth_pct(features_map)
+    regime = _compute_live_regime(
+        client, nifty_daily=nifty_daily, features_map=features_map, breadth_pct=breadth_pct,
+    )
     open_symbols: Set[str] = {str(t["symbol"]).upper() for t in get_open_stockfut_trades()}
 
     scan_inputs: Dict[str, Any] = dict(
@@ -1465,6 +1508,7 @@ def _run_eod_scan_pipeline(
             kind="SCAN_COUNTS", symbol="UNIVERSE",
             payload={
                 "scan_date": asof_str, "scan_time": asof_time, "regime": regime,
+                "breadth_pct": breadth_pct,
                 "baseline": scan_counts(features_map, drop_reasons, top_watchlist),
                 "countertrend_shadow": scan_counts(features_map, shadow_drops, shadow),
                 "shadow_picks": [

@@ -132,3 +132,28 @@ def test_tight_support_sl_and_bluesky_fallback():
     # Shorter than 0.55x ATR (e.g. 0.45x ATR) still rejected
     too_tight = [Zone(low=996.0, high=999.0, kind="SUPPORT", strength=3)]
     assert calculate_future_sl_target(entry=1000.0, side="LONG", zones=too_tight, atr=20.0) is None
+
+
+def test_t2_capped_at_max_t2_r_when_second_zone_is_far():
+    # Mirrors MARUTI 2026-12-29 SHORT: second support zone is 7.24R away -> capped at 4.0R
+    zones_short = [
+        Zone(low=13169.25, high=13198.04, kind="RESISTANCE", strength=3),
+        Zone(low=12577.60, high=12606.40, kind="SUPPORT", strength=5),
+        Zone(low=11167.60, high=11196.40, kind="SUPPORT", strength=4),
+    ]
+    plan_short = calculate_future_sl_target(entry=13020.0, side="SHORT", zones=zones_short, atr=287.9)
+    assert plan_short is not None
+    assert plan_short["sl"] == 13270.02
+    assert plan_short["t1"] == 12620.80
+    assert plan_short["t2"] == 12019.94  # unrounded sl_dist = 250.015 -> 13020 - 4*250.015
+
+    # Mirror LONG: distant second resistance capped at 4.0R
+    zones_long = [
+        Zone(low=975.0, high=980.0, kind="SUPPORT", strength=3),
+        Zone(low=1050.0, high=1055.0, kind="RESISTANCE", strength=3),
+        Zone(low=1250.0, high=1255.0, kind="RESISTANCE", strength=3),
+    ]
+    plan_long = calculate_future_sl_target(entry=1000.0, side="LONG", zones=zones_long, atr=20.0)
+    assert plan_long is not None
+    assert plan_long["t2"] == 1120.0  # sl=970 -> sl_dist=30 -> 1000 + 4*30
+
