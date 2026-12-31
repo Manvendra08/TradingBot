@@ -64,7 +64,7 @@ def patch_datetime():
         yield
 
 def set_mock_now(year, month, day, hour, minute, second=0):
-    MockDatetime._mock_now = datetime(year, month, day, hour, minute, second, tzinfo=IST)
+    MockDatetime._mock_now = IST.localize(datetime(year, month, day, hour, minute, second))
 
 def test_time_guards_opening_auction():
     # 09:20 IST -> Opening auction noise window
@@ -73,21 +73,24 @@ def test_time_guards_opening_auction():
     assert allowed is False
     assert "Opening auction noise" in reason
 
-def test_time_guards_expiry_end_of_session():
-    # 15:15 IST on NSE expiry day -> Expiry end-of-session window (for non-index F&O)
-    # But NIFTY is index F&O, trades until 15:40, end-of-session window is 15:25-15:40
-    # Use a non-index F&O symbol or test at 15:25 for NIFTY
-    set_mock_now(2026, 7, 8, 15, 30)
-    allowed, reason = is_trading_allowed_now("NIFTY", expiry_str="2026-07-08")
+def test_time_guards_expiry_entry_cutoff():
+    expiry = "2026-07-08"
+    set_mock_now(2026, 7, 8, 13, 59)
+    assert is_trading_allowed_now("NIFTY", expiry_str=expiry) == (True, "")
+
+    set_mock_now(2026, 7, 8, 14, 0)
+    allowed, reason = is_trading_allowed_now("NIFTY", expiry_str=expiry)
     assert allowed is False
-    assert "end-of-session" in reason
+    assert "0DTE expiry entry cutoff" in reason
+
 
 def test_time_guards_eia_natural_gas():
-    # Thursday 20:05 IST -> EIA window for NATURALGAS
     set_mock_now(2026, 7, 9, 20, 5)
-    allowed, reason = is_trading_allowed_now("NATURALGAS")
+    with patch("src.fetchers.eia_consensus_fetcher._EIA_CACHE", None):
+        allowed, reason = is_trading_allowed_now("NATURALGAS")
     assert allowed is False
     assert "EIA Natural Gas Storage Report" in reason
+
 
 def test_time_guards_eia_crudeoil():
     # Wednesday 19:55 IST -> EIA window for CRUDEOIL
@@ -112,16 +115,12 @@ def test_time_guards_cme_early_close(mock_cme_closed, mock_cme_early):
     assert "CME early close" in reason
 
 def test_time_guards_expiry_cutoff_nse():
-    # Index F&O (NIFTY) trades until 15:40 IST effective Aug 3 2026
-    # Expiry end-of-session window: 15:25-15:40 (Window 2)
-    set_mock_now(2026, 7, 8, 15, 30)
-    allowed, reason = is_trading_allowed_now("NIFTY", expiry_str="2026-07-08")
-    assert allowed is False
-    assert "end-of-session" in reason
+    expiry = "2026-07-08"
+    set_mock_now(2026, 7, 8, 15, 39)
+    assert is_trading_allowed_now("NIFTY", expiry_str=expiry, operation="EXIT") == (True, "")
 
-    # Expiry day trading cutoff: after 15:40 (Window 5)
-    set_mock_now(2026, 7, 8, 15, 45)
-    allowed, reason = is_trading_allowed_now("NIFTY", expiry_str="2026-07-08")
+    set_mock_now(2026, 7, 8, 15, 40)
+    allowed, reason = is_trading_allowed_now("NIFTY", expiry_str=expiry, operation="EXIT")
     assert allowed is False
     assert "Expiry day trading cutoff" in reason
 
@@ -130,7 +129,7 @@ def test_time_guards_expiry_cutoff_mcx():
     set_mock_now(2026, 7, 8, 20, 15)
     allowed, reason = is_trading_allowed_now("NATURALGAS", expiry_str="2026-07-08")
     assert allowed is False
-    assert "Expiry day trading cutoff" in reason
+    assert "Expiry day entry cutoff" in reason
 
 def test_time_guards_allowed():
     # normal trading time
@@ -144,8 +143,43 @@ def test_time_guards_error_fallback():
     MockDatetime._mock_now = None
     with patch.object(MockDatetime, "now", side_effect=Exception("test error")):
         allowed, reason = is_trading_allowed_now("NIFTY")
-        assert allowed is True
-        assert reason == ""
+        assert allowed is False
+        assert "test error" in reason
+
+@pytest.mark.parametrize("announcement_time", ["not-a-time", "12:60", 0])
+def test_invalid_rbi_time_blocks_entries_and_allows_exits(announcement_time):
+    set_mock_now(2026, 7, 8, 11, 0)
+    with patch("config.runtime_config.load_runtime_config", return_value={
+        "rbi_announcement_time": announcement_time,
+    }), patch("config.holidays.is_market_holiday", return_value=False):
+        allowed, reason = is_trading_allowed_now("BANKNIFTY")
+        assert allowed is False
+        assert "RBI announcement" in reason
+        assert is_trading_allowed_now("BANKNIFTY", operation="EXIT") == (True, "")
+
+
+def test_unavailable_event_shock_check_blocks_entries_and_allows_exits():
+    set_mock_now(2026, 7, 8, 11, 0)
+    with patch("src.engine.event_shock.is_event_shock_active", side_effect=RuntimeError("shock lookup failed")), \
+         patch("config.holidays.is_market_holiday", return_value=False):
+        allowed, reason = is_trading_allowed_now("NIFTY")
+        assert allowed is False
+        assert "shock lookup failed" in reason
+        assert is_trading_allowed_now("NIFTY", operation="EXIT") == (True, "")
+
+
+def test_invalid_eia_override_blocks_entries_and_allows_exits():
+    set_mock_now(2026, 7, 9, 18, 0)
+    with patch("src.fetchers.eia_consensus_fetcher._EIA_CACHE", {
+        "report_date": "2026-07-09", "release_datetime": "invalid",
+    }), patch("config.holidays.is_market_holiday", return_value=False), \
+         patch("config.cme_holidays.is_cme_closed", return_value=False), \
+         patch("config.cme_holidays.is_cme_early_close", return_value=False):
+        allowed, reason = is_trading_allowed_now("NATURALGAS")
+        assert allowed is False
+        assert "EIA release schedule" in reason
+        assert is_trading_allowed_now("NATURALGAS", operation="EXIT") == (True, "")
+
 
 # Test RBI announcement time
 @patch("config.runtime_config.load_runtime_config")

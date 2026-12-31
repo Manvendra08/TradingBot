@@ -19,6 +19,62 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 
+@pytest.mark.parametrize("terminal_status", ["COMPLETE", "REJECTED", "CANCELLED"])
+def test_fill_confirmation_honors_terminal_status_on_final_poll(terminal_status):
+    from src.engine.live_trading import confirm_order_fill
+
+    kite = MagicMock()
+    kite.order_history.side_effect = [[{"status": "OPEN"}]] * 10 + [
+        [{"status": terminal_status, "status_message": "Terminal update"}]
+    ]
+    with patch("time.sleep") as sleep:
+        status, _ = confirm_order_fill(kite, "order-1", shadow_mode=False)
+
+    assert status == terminal_status
+    assert sleep.call_count == 10
+
+
+def test_fill_confirmation_keeps_unavailable_history_pending(caplog):
+    from src.engine.live_trading import confirm_order_fill
+
+    kite = MagicMock()
+    kite.order_history.side_effect = [[{"status": "OPEN"}]] * 10 + [
+        RuntimeError("Final history lookup failed")
+    ]
+    with patch("time.sleep"):
+        status, _ = confirm_order_fill(kite, "order-1", shadow_mode=False)
+
+    assert status == "PENDING"
+    assert "Final history lookup failed" in caplog.text
+
+
+def test_quantity_cap_still_applies_when_symbol_is_omitted():
+    from src.engine.live_trading import place_kite_order
+
+    kite = MagicMock()
+    with patch("config.runtime_config.load_runtime_config", return_value={"live_max_lots_per_order": 1}):
+        with pytest.raises(ValueError, match="FAT-FINGER GUARD"):
+            place_kite_order(kite, tradingsymbol="NIFTY26DEC25000CE", quantity=2, lot_size=1, shadow_mode=True)
+    kite.place_order.assert_not_called()
+
+
+@pytest.mark.parametrize("saved", [True, False])
+def test_empty_multileg_book_reports_database_close_result(saved):
+    from src.engine.multileg_live_trading import _monitor_open_books_live
+
+    book = {"id": 7, "book_id": "empty-book"}
+    with patch("src.models.schema.get_open_book_legs", return_value=[]), \
+         patch("src.models.schema.close_book", return_value=saved), \
+         patch("src.engine.multileg_live_trading._update_live_book_pnl", return_value=0.0), \
+         patch("src.engine.trade_audit.audit_session_level_multileg_closes"):
+        result = _monitor_open_books_live(
+            "NIFTY", {"is_test": True}, "digest", {}, [book], "full", _now(),
+        )
+
+    assert result["closed"][0]["action"] == ("CLOSED" if saved else "CLOSE_PENDING")
+    assert result["open_books_remaining"] == (0 if saved else 1)
+
+
 def _now(offset_minutes: int = 0) -> str:
     return (datetime.now(timezone.utc) + timedelta(minutes=offset_minutes)).isoformat()
 
@@ -508,7 +564,9 @@ def test_preflight_margin_blocks_on_zero_avail_or_exception():
     mock_kite.margins.return_value = {"net": 0.0}
     mock_kite.basket_order_margins.return_value = {"initial": {"total": 50000.0}}
 
-    with patch("config.runtime_config.load_runtime_config", return_value={"trading_paused": False, "live_shadow_mode": False}), \
+    with patch("config.runtime_config.load_runtime_config", return_value={
+        "trading_paused": False, "live_shadow_mode": False, "focused_strategy_entries": False,
+    }), \
          patch("src.engine.broker_gate.authorize_broker_execution", return_value=SimpleNamespace(is_authorized=True, is_shadow=False, reason="")), \
          patch("src.models.schema.get_open_books_for_symbol", return_value=[]), \
          patch("src.engine.capital_allocator.calculate_trade_lots", return_value=5), \
@@ -526,6 +584,7 @@ def test_preflight_margin_blocks_on_zero_avail_or_exception():
 
     assert res_zero["action"] == "BLOCKED_MARGIN"
     assert res_err["action"] == "BLOCKED_MARGIN"
+    assert mock_kite.basket_order_margins.call_count == 2
     mock_place.assert_not_called()
 
 

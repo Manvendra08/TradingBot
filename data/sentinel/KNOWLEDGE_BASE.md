@@ -65,6 +65,8 @@ Use the recorded IST timestamp and the contract under review. `config/holidays.p
 
 ## Direct Kite and cutoff diagnostics
 
+- `EIA release schedule unavailable` blocks new Natural Gas entries when the cached schedule cannot be read. A missing optional override uses the calendar schedule. An invalid RBI announcement time blocks new BANKNIFTY entries. Event-data failures leave protective exits eligible under the normal session rules.
+
 - Manage Direct Kite Positions tracks broker positions individually. Automatic standalone exits require an ID in `direct_kite_standalone_exit_trade_ids`. Confirmed manual option books use a separate ownership record and the shared exit evaluator. Their live gate defaults off. Missing fills hold the remaining legs and preserve protection.
 - P09 checks live Natural Gas exposure at 19:40–19:59 IST on Thursday. Its restricted exit path can act on a verified, unambiguous bot-owned position. Direct Kite, mixed ownership and unresolved fills require operator review.
 - P10 reports residual live exposure outside the Friday carry exemption once the affected market is closed. The revised NSE/BSE window is 15:47–16:00 IST. P10 reports the exposure for review without submitting post-close orders.

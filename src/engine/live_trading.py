@@ -588,7 +588,8 @@ def place_kite_order(
     try:
         from config.settings import LOT_SIZES
         from config.runtime_config import load_runtime_config
-        base_sym = str(symbol or "").upper().split()[0]
+        symbol_parts = str(symbol or "").upper().split(maxsplit=1)
+        base_sym = symbol_parts[0] if symbol_parts else ""
         if not base_sym and tradingsymbol:
             ts_upper = tradingsymbol.upper()
             for s in ("BANKNIFTY", "NIFTY", "NATURALGAS", "CRUDEOIL", "GOLD", "SILVER", "SENSEX", "MIDCPNIFTY"):
@@ -606,8 +607,8 @@ def place_kite_order(
                     if str(inst.get("tradingsymbol", "")).upper() == ts_upper:
                         resolved_lot = int(inst.get("lot_size") or 0)
                         break
-            except Exception:
-                pass
+            except Exception as exc:
+                log.warning("Lot-size lookup failed for %s:%s: %s", exchange, tradingsymbol, exc)
         effective_lot_size = resolved_lot if resolved_lot > 0 else 1
         cfg = load_runtime_config()
         max_lots = int(cfg.get("live_max_lots_per_order") or 25)
@@ -808,48 +809,33 @@ def confirm_order_fill(kite, order_id: str, shadow_mode: bool) -> tuple[str, str
 
     import time
 
-    max_retries = 10
+    max_polls = 11
     delay_sec = 1.0
 
-    for attempt in range(max_retries):
+    for attempt in range(1, max_polls + 1):
         try:
             history = kite.order_history(order_id)
             if history:
                 latest = history[-1]
-                status = latest.get("status")
-                reason = latest.get("status_message") or "No status message"
+                status = latest.get("status") or "PENDING"
+                reason = latest.get("status_message")
 
                 if status == "COMPLETE":
                     return "COMPLETE", "Executed and filled on Kite Connect"
-                elif status in ("REJECTED", "CANCELLED"):
-                    return status, f"Order {status.lower()}: {reason}"
+                if status in ("REJECTED", "CANCELLED"):
+                    return status, f"Order {status.lower()}: {reason or 'No status message'}"
+                if attempt == max_polls:
+                    reason = reason or "Order is active/pending at exchange"
+                    return "PENDING", f"Status: {status} | {reason}"
 
-                log.info(
-                    "Order %s status is %s (attempt %d/%d)...",
-                    order_id,
-                    status,
-                    attempt + 1,
-                    max_retries,
-                )
+                log.info("Order %s status is %s (poll %d/%d)", order_id, status, attempt, max_polls)
             else:
                 log.warning("No order history found for %s", order_id)
-        except Exception as e:
-            log.warning("Failed to fetch order history for %s: %s", order_id, e)
+        except Exception as exc:
+            log.warning("Failed to fetch order history for %s: %s", order_id, exc)
 
-        time.sleep(delay_sec)
-
-    # If still not complete/rejected/cancelled, return PENDING
-    try:
-        history = kite.order_history(order_id)
-        if history:
-            latest = history[-1]
-            status = latest.get("status") or "PENDING"
-            reason = (
-                latest.get("status_message") or "Order is active/pending at exchange"
-            )
-            return "PENDING", f"Status: {status} | {reason}"
-    except Exception:
-        pass
+        if attempt < max_polls:
+            time.sleep(delay_sec)
 
     return "PENDING", "Order placed but fill confirmation timed out"
 

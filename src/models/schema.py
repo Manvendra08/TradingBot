@@ -3527,6 +3527,7 @@ def list_multi_leg_trades(status_filter: str | None = None, trade_mode_filter: s
     :param trade_mode_filter: 'PAPER', 'SHADOW', 'LIVE', or None (default None/ALL)
     """
     from config.settings import LOT_SIZES
+    from src.engine.accounting import calculate_book_pnl
 
     result_trades = []
     sf = (status_filter or "ALL").upper().strip()
@@ -3559,30 +3560,27 @@ def list_multi_leg_trades(status_filter: str | None = None, trade_mode_filter: s
                 lot_size = LOT_SIZES.get(base_sym, 1)
                 
                 is_open = (t.get("status") == "OPEN")
-                live_book_pnl = 0.0
-                has_live_pnl = False
                 
                 for leg in legs:
                     stk = leg.get("strike")
                     op_type = leg.get("option_type", "CE")
                     exp = leg.get("expiry") or t.get("expiry")
-                    side = (leg.get("side") or "SELL").upper()
                     entry_p = float(leg.get("entry_premium") or leg.get("entry_price") or 0.0)
-                    lots = int(leg.get("lots") or leg.get("lot_size") or 1)
-
                     leg_status = (leg.get("status") or ("OPEN" if is_open else "CLOSED")).upper()
 
-                    if not is_open or leg_status == "CLOSED":
-                        leg_exit_p = float(leg.get("exit_premium") or 0.0)
-                        cmp = leg_exit_p if leg_exit_p > 0 else float(leg.get("current_premium") or entry_p)
+                    if is_open and leg_status == "CLOSED":
+                        continue
+                    if not is_open:
+                        side = (leg.get("side") or "SELL").upper()
+                        lots = int(leg.get("lots") or leg.get("lot_size") or 1)
+                        leg_exit_p = leg.get("exit_premium")
+                        cmp = float(leg_exit_p) if leg_exit_p is not None else float(leg.get("current_premium") or entry_p)
                         leg["cmp"] = round(cmp, 2)
                         if side == "SELL":
                             leg_pnl = (entry_p - cmp) * lots * lot_size
                         else:
                             leg_pnl = (cmp - entry_p) * lots * lot_size
                         leg["pnl"] = round(leg_pnl, 2)
-                        live_book_pnl += leg_pnl
-                        has_live_pnl = True
                         continue
 
                     cmp = None
@@ -3650,21 +3648,7 @@ def list_multi_leg_trades(status_filter: str | None = None, trade_mode_filter: s
                         else:
                             cmp = entry_p
                             
-                    cmp_val = round(cmp, 2) if cmp is not None else entry_p
-                    leg["cmp"] = cmp_val
-
-                    if cmp is not None:
-                        has_live_pnl = True
-                        from src.engine.accounting import calculate_leg_pnl
-                        leg_pnl = calculate_leg_pnl(
-                            entry_premium=entry_p,
-                            current_or_exit_premium=cmp_val,
-                            side=side,
-                            lots=lots,
-                            lot_size=lot_size,
-                        )
-                        leg["pnl"] = round(leg_pnl, 2)
-                        live_book_pnl += leg_pnl
+                    leg["cmp"] = round(cmp, 2)
                 
                 t["legs"] = legs
                 if float(t.get("net_premium") or 0.0) <= 0 and legs:
@@ -3672,10 +3656,20 @@ def list_multi_leg_trades(status_filter: str | None = None, trade_mode_filter: s
                     buy_entry_sum = sum(float(l.get("entry_premium") or l.get("entry_price") or 0.0) for l in legs if (l.get("side") or "SELL").upper() == "BUY")
                     t["net_premium"] = round(sell_entry_sum - buy_entry_sum, 2)
 
-                if is_open and has_live_pnl:
-                    t["total_pnl"] = round(live_book_pnl, 2)
-                    sell_cmp_sum = sum(float(l.get("cmp") or l.get("entry_premium") or 0.0) for l in legs if (l.get("side") or "SELL").upper() == "SELL")
-                    buy_cmp_sum = sum(float(l.get("cmp") or l.get("entry_premium") or 0.0) for l in legs if (l.get("side") or "SELL").upper() == "BUY")
+                if is_open and legs:
+                    net_pnl, legs = calculate_book_pnl(
+                        legs, lot_size, symbol,
+                        exit_underlying=float(t.get("entry_underlying") or 0.0),
+                        deduct_transaction_costs=True,
+                    )
+                    gross_pnl = round(sum(leg["pnl"] for leg in legs), 2)
+                    t["legs"] = legs
+                    t["gross_pnl_rupees"] = gross_pnl
+                    t["estimated_transaction_costs"] = round(gross_pnl - net_pnl, 2)
+                    t["total_pnl"] = net_pnl
+                    open_legs = [l for l in legs if (l.get("status") or "OPEN").upper() != "CLOSED"]
+                    sell_cmp_sum = sum(float(l["cmp"]) for l in open_legs if (l.get("side") or "SELL").upper() == "SELL")
+                    buy_cmp_sum = sum(float(l["cmp"]) for l in open_legs if (l.get("side") or "SELL").upper() == "BUY")
                     t["cmp"] = round(sell_cmp_sum - buy_cmp_sum, 2)
                 result_trades.append(t)
     except Exception as e:

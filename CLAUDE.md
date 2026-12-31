@@ -132,8 +132,16 @@ alerts/digest.py + alerts/heavyweight_digest.py -> telegram_dispatcher.py
   - Places live legs sequentially, confirming order fills via `confirm_order_fill()`.
   - If any leg fails or rejects, `_rollback_placed_legs()` immediately flattens open legs with opposite market orders.
   - **Pre-flight Kite Basket Margin Check:** Before placing Leg 1, resolves instruments and calls `kite.basket_order_margins()` with `consider_positions=True` to verify sufficient free margin; aborts with `BLOCKED_MARGIN` if required margin exceeds available.
-- **Unified Trade Plan (`src/engine/trade_plan.py`):**
-  - Single source of truth for ATR-based SL/Target calculations across both paper and live trading. Never duplicate SL/Target logic in individual strategies.
+- **Unified Options Trade Plan (`src/engine/trade_plan.py`):**
+  - Single source of truth for ATR-based SL/Target calculations across CORE/TIMEFRAME option execution. Stock Future setup geometry and exits are owned by `src/stockfut/setups.py` and `src/stockfut/exits.py`.
+
+### 6a. Stock Future Swing Trading
+- **Separate scheduled subsystem (`src/stockfut/`):** Builds a single-stock NFO futures universe from Kite's instrument master, then applies contract expiry, liquidity/OI, ban-list, MWPL, event, quote-spread, and configuration-whitelist checks. Setup selection uses daily cash features, futures basis/OI, market regime, bias-to-regime permission, composite scoring, and reversal/price-action checks; ARMED watchlists are ranked and capped.
+- **Execution windows (`src/stockfut/jobs.py`):** Weekday 08:45 refresh, 09:30 exit-first execution, 12:20 retry for eligible transient rows, 15:10 read-only provisional scan, and 19:30 EOD scan. Startup and scheduled broker reconciliation are registered by `src/scheduler/job_runner.py`.
+- **Separate mode and portfolio controls:** `stockfut_live_enabled` and `stockfut_paper_enabled` control routing; the settings endpoint updates the `STOCKFUT` broker-symbol allowlist and execution target. When both modes are configured, entries attempt LIVE first and fall back to PAPER only when live is off or the live entry fails. `portfolio_risk.py` enforces configurable position, sector, gross-notional, directional-exposure, gap-stress, margin-headroom, and loss/halt checks before entries.
+- **Managed exits:** `evaluate_future_exit` prioritizes opening-gap and hard stops, partial T1/T2 exits, expiry square-off, and daily thesis/trailing/regime/time rules. Intraday quote checks handle gap/stop/target/expiry events; live exits require current futures quotes. Monthly contract rollover preserves risk geometry using the observed calendar spread and defers when quotes are stale or invalid.
+- **Live protection and reconciliation:** `LiveExecutor` verifies fills and manages protective OCO GTTs. `StockfutReconciler` compares LIVE database positions, Kite NFO NRML positions, pending orders, and GTT state; unreliable snapshots or unresolved orders are surfaced rather than treated as clean. Paper exits are isolated from broker execution.
+- **Dashboard:** NSE Stock Futures portfolio and execution cockpit at `/futures` (`src/dashboard/futures.html`); completed trade history is separate from open/partial positions.
 
 ### 7. Provenance & Persistence
 - **Immutable Scan Snapshots (`src/models/scan_snapshot.py`):** Context frozen at scan time with SHA-256 hash digests and `MappingProxyType` deep immutability.
@@ -150,7 +158,7 @@ alerts/digest.py + alerts/heavyweight_digest.py -> telegram_dispatcher.py
   - **Top Heavyweights Net Point Movement Table:** Compact 2-line headers (`13:17 BASE`, `13:47 Δ`, etc.) eliminating horizontal scrollbar (all 11 columns fit cleanly in 1920px container); center-zero diverging mini-bars (red growing left, green growing right); visually shaded baseline column.
   - **Institutional Execution Dossier:** State machine automatically trips `THESIS INVALIDATED — STAND DOWN` in high-contrast red when 15m scan delta impulse exceeds ±25 pts or boundaries breach; surfaces tripped condition with exact root cause; parses LLM prop desk synthesis cleanly into status badges.
 - **Swiss Modern Flat Architecture Design System (`theme.css`):**
-  - Professional, glare-free flat styling: solid 3-tier elevation (`#090b0e`, `#10141a`, `#161c24`), crisp 1px borders (`var(--border)`), tabular numbers (`font-variant-numeric: tabular-nums`), and standardized 32×32px theme toggles across all 8 web templates.
+  - Professional, glare-free flat styling: solid 3-tier elevation (`#090b0e`, `#10141a`, `#161c24`), crisp 1px borders (`var(--border)`), tabular numbers (`font-variant-numeric: tabular-nums`), and standardized 32×32px theme toggles across the web templates.
   - Paper trading collapsible equity curve features dynamic, precision-aware Y-axis tick formatting (`maxTicksLimit: 6`, fractional `k`/`L`) eliminating duplicate label collisions; holding durations sanitize sub-second trades to `—`.
 
 ### 9. Weekend & Market Session Guardrails
@@ -164,7 +172,7 @@ alerts/digest.py + alerts/heavyweight_digest.py -> telegram_dispatcher.py
 
 ## Critical Invariants & Constraints
 
-1. **All SL/Target logic must live in `trade_plan.py`:** Do not implement ad-hoc SL/Target math in strategy runners.
+1. **Options SL/Target logic must live in `trade_plan.py`;** Stock Future risk geometry and exit rules belong in `src/stockfut/setups.py` and `src/stockfut/exits.py`.
 2. **Never allow LLM direction flips:** Engine OI direction is authoritative.
 3. **Keep option-chain queries within ATM +/- 10 strikes:** Hard performance and payload constraint.
 4. **No Streamlit:** Dashboard is strictly FastAPI (`dashboard_server.py`).

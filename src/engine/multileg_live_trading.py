@@ -520,13 +520,13 @@ def _monitor_open_books_live(
                 symbol,
                 book_id,
             )
-            close_book(
+            _ok = close_book(
                 book_id, now_iso, "CLOSED", "NO_OPEN_LEGS", total_pnl, curr_und
             )
             closed_actions.append({
                 "action": "CLOSED" if _ok else "CLOSE_PENDING",
                 "book_id": book_id,
-                "reason": "No open legs — auto-closed",
+                "reason": "No open legs — auto-closed" if _ok else "No open legs — close write unconfirmed",
                 "total_pnl": total_pnl,
             })
             continue

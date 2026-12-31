@@ -1507,6 +1507,7 @@ async def set_runtime(
 
 def _enrich_open_trades_with_live_pnl(rows: list[dict]) -> None:
     from config.settings import LOT_SIZES
+    from src.engine.accounting import calculate_book_pnl
 
     for row in rows:
         if row.get("status") != "OPEN":
@@ -1528,7 +1529,6 @@ def _enrich_open_trades_with_live_pnl(rows: list[dict]) -> None:
 
             sell_cmp_sum = 0.0
             buy_cmp_sum = 0.0
-            total_pnl = 0.0
             lot_size = LOT_SIZES.get(symbol, LOT_SIZES.get(base_sym, 1))
 
             spot_res = _q("SELECT price FROM underlying_price WHERE (symbol=? OR symbol=?) ORDER BY fetched_at DESC LIMIT 1", (symbol, base_sym))
@@ -1539,27 +1539,10 @@ def _enrich_open_trades_with_live_pnl(rows: list[dict]) -> None:
                 leg_opt = (leg.get("option_type") or "").upper()
                 leg_side = (leg.get("side") or "SELL").upper()
                 entry_p = float(leg.get("entry_premium") or leg.get("entry_price") or 0.0)
-                leg_lots = int(leg.get("lots") or 1)
                 leg_exp = str(leg.get("expiry") or expiry or "").strip()
                 leg_status = (leg.get("status") or "OPEN").upper()
 
-                from src.engine.accounting import calculate_leg_pnl
-
                 if leg_status == "CLOSED":
-                    # For closed/rolled legs, CMP is their locked exit premium
-                    leg_exit_p = float(leg.get("exit_premium") or 0.0)
-                    leg_cmp = leg_exit_p if leg_exit_p > 0 else entry_p
-                    leg["cmp"] = round(leg_cmp, 2)
-                    leg["exit_or_cmp"] = round(leg_cmp, 2)
-                    pnl = calculate_leg_pnl(
-                        entry_premium=entry_p,
-                        current_or_exit_premium=leg_cmp,
-                        side=leg_side,
-                        lots=leg_lots,
-                        lot_size=lot_size,
-                    )
-                    leg["pnl"] = round(pnl, 2)
-                    total_pnl += pnl
                     continue
 
                 cmp_res = None
@@ -1579,29 +1562,26 @@ def _enrich_open_trades_with_live_pnl(rows: list[dict]) -> None:
                     else:
                         leg_cmp = raw_ltp
 
-                leg["cmp"] = round(leg_cmp, 2)
-                leg["exit_or_cmp"] = round(leg_cmp, 2)
-
-                pnl = calculate_leg_pnl(
-                    entry_premium=entry_p,
-                    current_or_exit_premium=leg_cmp,
-                    side=leg_side,
-                    lots=leg_lots,
-                    lot_size=lot_size,
-                )
+                leg["cmp"] = leg_cmp
                 if leg_side == "SELL":
                     sell_cmp_sum += leg_cmp
                 else:
                     buy_cmp_sum += leg_cmp
 
-                leg["pnl"] = round(pnl, 2)
-                total_pnl += pnl
-
-            row["pnl_rupees"] = round(total_pnl, 2)
+            net_pnl, marked_legs = calculate_book_pnl(
+                legs, lot_size, symbol, exit_underlying=current_spot, deduct_transaction_costs=True,
+            )
+            for leg in marked_legs:
+                leg["exit_or_cmp"] = leg["cmp"]
+            gross_pnl = round(sum(leg["pnl"] for leg in marked_legs), 2)
+            row["legs"] = marked_legs
+            row["gross_pnl_rupees"] = gross_pnl
+            row["estimated_transaction_costs"] = round(gross_pnl - net_pnl, 2)
+            row["pnl_rupees"] = net_pnl
             row["cmp"] = round(sell_cmp_sum - buy_cmp_sum, 2)
             open_legs = [l for l in legs if (l.get("status") or "OPEN").upper() != "CLOSED"]
             total_lots = max((int(l.get("lots") or 1) for l in (open_legs or legs)), default=1)
-            row["pnl_points"] = round(total_pnl / (lot_size * total_lots), 2) if (lot_size * total_lots) > 0 else 0.0
+            row["pnl_points"] = round(gross_pnl / (lot_size * total_lots), 2) if (lot_size * total_lots) > 0 else 0.0
             continue
 
         # ── Single-Leg Trade Live P&L Enrichment ─────────────────────────────
@@ -3879,7 +3859,7 @@ def get_live_trades(symbol: str = "", status: str = "", limit: int = 300):
         ml_modes_sql = "('SHADOW', 'LIVE')" if shadow_mode else "('LIVE')"
         ml_rows = _q(f"SELECT * FROM multi_leg_trades WHERE status='OPEN' AND trade_mode IN {ml_modes_sql}")
         from config.settings import LOT_SIZES
-        from src.engine.accounting import calculate_leg_pnl
+        from src.engine.accounting import calculate_leg_pnl, calculate_transaction_costs
         from src.engine.trade_plan import is_valid_option_premium
 
         for ml in ml_rows:
@@ -3946,6 +3926,17 @@ def get_live_trades(symbol: str = "", status: str = "", limit: int = 300):
                     if not matched_pos.get("expiry") or matched_pos.get("expiry") == "—":
                         matched_pos["expiry"] = leg_exp
                 else:
+                    costs = calculate_transaction_costs(
+                        option_type=leg_opt,
+                        side=leg_side,
+                        entry_premium=entry_p,
+                        entry_underlying=float(ml.get("entry_underlying") or current_spot),
+                        exit_premium=leg_cmp,
+                        exit_underlying=current_spot,
+                        lot_size=ml_lot_size,
+                        lots=leg_lots,
+                        symbol=ml_sym,
+                    )
                     real_positions.append({
                         "id": f"ML-LEG-{leg['id']}",
                         "book_id": ml.get("book_id"),
@@ -3961,7 +3952,9 @@ def get_live_trades(symbol: str = "", status: str = "", limit: int = 300):
                         "lot_size": ml_lot_size,
                         "entry_premium": entry_p,
                         "cmp": round(leg_cmp, 2),
-                        "pnl_rupees": round(leg_pnl, 2),
+                        "gross_pnl_rupees": round(leg_pnl, 2),
+                        "estimated_transaction_costs": costs,
+                        "pnl_rupees": round(leg_pnl - costs, 2),
                         "trade_status": ml_mode,
                         "broker_status": ml_mode,
                         "exit_mode": "BOT",

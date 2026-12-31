@@ -1,6 +1,6 @@
 # NSEBOT
 
-Autonomous options trading system, real-time option-chain monitor, signal engine, Telegram digest bot, multi-leg paper trading simulator, and Zerodha Kite live trading executor.
+Autonomous options and single-stock futures trading system, real-time option-chain monitor, signal engine, Telegram digest bot, paper trading simulator, and Zerodha Kite live trading executor.
 
 ---
 
@@ -10,6 +10,7 @@ Autonomous options trading system, real-time option-chain monitor, signal engine
 - **Deterministic Decision Matrix (v2.0 — Enforce Mode):** Fully decoupled from LLM stochastic variance via [decision_matrix.json](file:///c:/Users/manve/VibeProjects/NSEBOT/config/decision_matrix.json) and [decision_matrix.py](file:///c:/Users/manve/VibeProjects/NSEBOT/src/engine/decision_matrix.py).
   - Direction × IV Percentile Volatility Bucket (`Low`, `Mid`, `High`) deterministically maps to permitted structures (`IRON_CONDOR`, `SHORT_STRANGLE`, `BULL_PUT_SPREAD`, `BEAR_CALL_SPREAD`, `JADE_LIZARD`).
   - LLM authority is strictly limited to execution enrichment and tightening/veto only; proposals outside the regime cell are auto-rejected by [multileg_validator.py](file:///c:/Users/manve/VibeProjects/NSEBOT/src/engine/multileg_validator.py).
+- **Stock Future Swing Trading:** Separate scheduled subsystem in `src/stockfut/` for single-stock NFO futures. It filters eligible contracts, ranks daily setups from cash/futures features and regime alignment, and routes entries by paper/live mode under portfolio risk caps (paper is used when live is off or a live entry fails). Weekday jobs refresh at 08:45, execute exits-first at 09:30, retry eligible rows at 12:20, record a read-only provisional scan at 15:10, and build the next watchlist at 19:30. Managed exits cover gap/stop protection, partial targets, expiry, and daily thesis rules; rollover preserves risk geometry and waits for valid current spread quotes. Live fills use OCO GTT protection and reconciliation against Kite positions, orders, and GTTs. See the [Stock Futures cockpit](/futures).
 - **Aggressive Delta Profile & Strike Pre-Filtering:**
   - Configurable delta bands (Aggressive default vs. Defensive) with hard danger ceilings (`max_delta`).
   - Pre-filters candidate strikes in [multileg_strategy.py](file:///c:/Users/manve/VibeProjects/NSEBOT/src/engine/multileg_strategy.py) (`get_candidate_strikes`), discarding any strike breaching short delta danger ceilings before offering choices to the LLM.
@@ -29,12 +30,12 @@ Autonomous options trading system, real-time option-chain monitor, signal engine
 - **Weekend & Market Session Guardrails:**
   - Token expiry alerts in [live_trading.py](file:///c:/Users/manve/VibeProjects/NSEBOT/src/engine/live_trading.py) and fast exit checks bypass execution on weekends (`now_ist.weekday() >= 5`) and when markets are closed. Paper trades (`trade_mode = 'PAPER'`) and shadow positions are strictly decoupled from live broker alert counts.
   - Nightly Telegram database backup at 23:56 PM IST is restricted to Monday–Friday (`is_weekday = now_ist.weekday() < 5`) with a defensive function bypass in [gdrive_backup.py](file:///c:/Users/manve/VibeProjects/NSEBOT/src/utils/gdrive_backup.py) on Saturdays and Sundays.
-- **Fail-Closed Broker Authorization Gate:** All live Kite executions (entry, exit, adjustment, reconciliation) are strictly gated through [broker_gate.py](file:///c:/Users/manve/VibeProjects/NSEBOT/src/engine/broker_gate.py) (`authorize_broker_execution`), verifying shadow mode, broker disabled switches, pause flags, enabled symbol lists, and market hours. Paper trading remains fully operational even when broker mode is disabled.
+- **Fail-Closed Broker Authorization Gate:** Options live Kite executions and Stock Future live entries/exits are gated by their execution safety checks, including broker-disabled switches, pause/kill switches, symbol allowlists, market sessions, quote freshness, and broker synchronization. Paper execution remains independent of broker authorization.
 - **Pre-Flight Kite Basket Margin Check:** Before placing the first leg of any multi-leg live trade, [multileg_live_trading.py](file:///c:/Users/manve/VibeProjects/NSEBOT/src/engine/multileg_live_trading.py) resolves instruments and calls `kite.basket_order_margins()` with `consider_positions=True` to verify sufficient free margin; aborts with `BLOCKED_MARGIN` if required margin exceeds available.
 - **Fail-Closed Runtime Configuration:** Persisted in `data/runtime_config.json` via [runtime_config.py](file:///c:/Users/manve/VibeProjects/NSEBOT/config/runtime_config.py) with atomic file writes and fail-closed fallback defaults (`get_fail_closed_defaults`).
 - **Immutable Scan Snapshots:** Context frozen at scan time in [scan_snapshot.py](file:///c:/Users/manve/VibeProjects/NSEBOT/src/models/scan_snapshot.py) with SHA-256 data hashing and `MappingProxyType` immutability. Provenance tracked via `snapshot_id` across `paper_trades`, `live_trades`, and `multi_leg_trades`.
 - **Sequential Leg Execution & Atomic Rollback:** Multi-leg live orders verify fills sequentially via `confirm_order_fill()`. Upon partial rejection or broker failure, `_rollback_placed_legs()` instantly flattens all open positions.
-- **Swiss Modern Flat Architecture Dashboard:** High-performance FastAPI server ([dashboard_server.py](file:///c:/Users/manve/VibeProjects/NSEBOT/dashboard_server.py)) built on a glare-free solid 3-tier elevation system (`#090b0e`, `#10141a`, `#161c24`), 1px borders, tabular numeric typography, and standardized 32×32px theme toggle buttons serving 8 dedicated views:
+- **Swiss Modern Flat Architecture Dashboard:** High-performance FastAPI server ([dashboard_server.py](file:///c:/Users/manve/VibeProjects/NSEBOT/dashboard_server.py)) built on a glare-free solid 3-tier elevation system (`#090b0e`, `#10141a`, `#161c24`), 1px borders, tabular numeric typography, and standardized 32×32px theme toggle buttons serving 9 dedicated views:
   - Main Cockpit & Recent Intelligence (TradingView 24h news, ScanX heatmaps, combined sentiment)
   - Paper Trading Console (6 KPIs, collapsible equity curve with dynamic precision-aware Y-axis ticks, sub-second duration sanitization `—`, win rates, MTM P&L)
   - Live Broker Console (Zerodha Kite position reconciliation, GTT order tracking, flush 109px sticky header alignment)
@@ -42,6 +43,7 @@ Autonomous options trading system, real-time option-chain monitor, signal engine
   - Contributors Cockpit (Top heavyweights net impact, diverging delta bars, 5-scan velocity tracking, and institutional dossier)
   - Market Summary Memorandum (`/report`: Executive Derivatives Summary, AOI flow, Multi-zone PCR gauges, cross-index matrix)
   - Settings & Strategy Cockpit (Hot-reloadable runtime config and decision matrix)
+  - Stock Futures Portfolio & Execution (`/futures`)
   - Ops Agent & Scan Sentinel Diagnostics (Health checks, self-healing, anomaly rules)
 
 ---
@@ -126,6 +128,7 @@ Open in your browser:
 - **Contributors & Heavyweights:** [http://localhost:8080/contributors](http://localhost:8080/contributors)
 - **Market Summary Memorandum:** [http://localhost:8080/report](http://localhost:8080/report)
 - **Settings & Strategy Cockpit:** [http://localhost:8080/settings](http://localhost:8080/settings)
+- **Stock Futures Portfolio & Execution:** [http://localhost:8080/futures](http://localhost:8080/futures)
 - **Ops Agent Safety Monitor:** [http://localhost:8080/ops](http://localhost:8080/ops)
 
 ---
@@ -199,7 +202,8 @@ NSEBOT/
 │   ├── multileg_strategies.py   # Multi-leg strategy structures, caps & hedge cost ratios
 │   ├── runtime_config.py        # Fail-closed runtime settings loader
 │   ├── settings.py              # Environment variables & static configuration
-│   └── holidays.py              # 2026 Indian market holidays (NSE & MCX)
+│   ├── stockfut_loader.py       # Stock Future strategy configuration
+│   └── holidays.py              # Indian market holidays (NSE & MCX)
 ├── docs/
 │   └── autopsies/               # Automated EOD post-mortem reports
 ├── src/
@@ -208,6 +212,15 @@ NSEBOT/
 │   │   ├── chart_fetcher.py     # 1H and 3H candle aggregation
 │   │   ├── news_fetcher.py      # ICICIDirect, NewsAPI & TradingView news
 │   │   └── shoonya_fetcher.py   # Shoonya Noren API connector
+│   ├── stockfut/
+│   │   ├── jobs.py              # Scheduled Stock Future scans, entries, exits, and retries
+│   │   ├── universe.py          # Eligible single-stock futures contracts
+│   │   ├── setups.py            # Daily setup scoring, watchlists, and entry checks
+│   │   ├── exits.py             # Stock Future exit priority and decisions
+│   │   ├── executor.py          # Paper/live execution and GTT protection
+│   │   ├── reconcile.py         # Kite position, order, and GTT reconciliation
+│   │   ├── portfolio_risk.py    # Portfolio exposure and loss limits
+│   │   └── replay.py            # Historical Stock Future strategy replay
 │   ├── engine/
 │   │   ├── pipeline.py          # Central scan execution pipeline
 │   │   ├── decision_matrix.py   # Volatility bucketing, structure selection & delta bands
@@ -244,6 +257,7 @@ NSEBOT/
 │       ├── contributors.html    # Top heavyweights net movement & execution dossier
 │       ├── report.html          # Executive Market & Derivatives Summary
 │       ├── settings.html        # Settings, runtime config & decision matrix editor
+│       ├── futures.html         # Stock Futures portfolio & execution cockpit
 │       ├── ops.html             # Ops agent & Sentinel health monitor
 │       ├── theme.css            # Swiss Modern Flat design system
 │       └── ai_insights.css      # Quant insights & audit table styling

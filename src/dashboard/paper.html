@@ -3154,7 +3154,7 @@
                             <button class="eq-tf-btn active" id="ml-btn-grouped" onclick="toggleMultiLegGrouping(true)">📁 By Symbol</button>
                             <button class="eq-tf-btn" id="ml-btn-flat" onclick="toggleMultiLegGrouping(false)">📋 Flat</button>
                         </div>
-                        <div id="multi-leg-total-pnl-wrap" style="display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 6px; background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border); transition: all 0.2s ease;">
+                        <div id="multi-leg-total-pnl-wrap" title="Open book P&amp;L includes estimated transaction costs where available" style="display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 6px; background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border); transition: all 0.2s ease;">
                             <span style="color: var(--text-dim); text-transform: uppercase; font-size: 10px; letter-spacing: 0.5px;">Live Total P&amp;L:</span>
                             <span id="multi-leg-total-pnl-val" style="font-weight: 700; font-family: var(--mono);">—</span>
                         </div>
@@ -5280,7 +5280,7 @@
                         <td style="font-weight: 600;">₹${netPrem}</td>
                         <td style="font-weight: 600; color: var(--text-dim);">${marginReq}</td>
                         <td style="font-weight: 600;">${cmpVal}</td>
-                        <td class="${pnlClass}" style="font-weight: 700; font-size: 14px;">${pnlFormatted}</td>
+                        <td class="${pnlClass}" style="font-weight: 700; font-size: 14px;"${t.estimated_transaction_costs != null ? ` title="Includes ${signRs(t.estimated_transaction_costs)} in estimated transaction costs"` : ""}>${pnlFormatted}</td>
                         <td style="font-size: 11px; line-height: 1.4;">
                             <div>Ent: ${_esc(entTime)}</div>
                             <div class="dim">Ext: ${_esc(extTime)}</div>

@@ -293,6 +293,26 @@ def test_calculate_book_pnl_immutability():
     assert 'pnl' in enriched[0]
 
 
+def test_dashboard_open_book_pnl_includes_fees_and_zero_premium_exits(monkeypatch):
+    import dashboard_server as dashboard
+    from config.settings import LOT_SIZES
+
+    monkeypatch.setattr(dashboard, "_q", lambda sql, params: [])
+    legs = [
+        {"status": "CLOSED", "side": "SELL", "option_type": "CE", "entry_premium": 20, "exit_premium": 0, "lots": 1},
+        {"status": "OPEN", "side": "BUY", "option_type": "CE", "entry_premium": 5, "lots": 1},
+    ]
+    row = {"status": "OPEN", "symbol": "NIFTY", "is_multileg": True, "legs": legs}
+    lot_size = LOT_SIZES["NIFTY"]
+    expected, _ = calculate_book_pnl(legs, lot_size, "NIFTY", deduct_transaction_costs=True)
+
+    dashboard._enrich_open_trades_with_live_pnl([row])
+
+    assert row["legs"][0]["cmp"] == 0
+    assert row["gross_pnl_rupees"] == 20 * lot_size
+    assert row["pnl_rupees"] == expected
+
+
 def test_calculate_book_pnl_premium_fallbacks_and_costs():
     """Verify current_premium and entry_premium fallback paths for OPEN/CLOSED legs and transaction deduction."""
     # Stock futures costs (sell-side STT rate 0.05%)

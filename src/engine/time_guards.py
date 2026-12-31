@@ -180,6 +180,7 @@ def get_eia_schedule(dt: datetime | None = None) -> dict:
       release_hour: int
       release_minute: int
       hours_until: float
+      cache_invalid: bool, whether the EIA cache could not be read
       is_blackout: bool (±15 min of announcement)
       is_event_regime: bool (-15 min to +90 min of announcement)
       is_post_release: bool (today and dt >= scheduled_release_dt)
@@ -191,23 +192,28 @@ def get_eia_schedule(dt: datetime | None = None) -> dict:
 
     # 1. Check if Forex Factory cache has authoritative event datetime for this week
     ff_release_dt = None
+    cache_invalid = False
     try:
         from src.fetchers.eia_consensus_fetcher import _EIA_CACHE
-        if _EIA_CACHE and (_EIA_CACHE.get("release_datetime") or _EIA_CACHE.get("report_date")):
-            raw_iso = _EIA_CACHE.get("release_datetime")
-            if raw_iso and "T" in str(raw_iso):
+
+        cache = _EIA_CACHE or {}
+        raw_iso = cache.get("release_datetime")
+        raw_date = cache.get("report_date")
+        if raw_iso or raw_date:
+            if raw_iso and len(str(raw_iso)) != 10:
                 parsed = datetime.fromisoformat(str(raw_iso).replace("Z", "+00:00"))
                 if parsed.tzinfo is None:
                     parsed = US_EASTERN.localize(parsed)
                 candidate_dt = parsed.astimezone(IST)
             else:
-                c_date = datetime.strptime(_EIA_CACHE["report_date"], "%Y-%m-%d").date()
+                c_date = datetime.strptime(raw_iso or raw_date, "%Y-%m-%d").date()
                 h, m = get_eia_announcement_time(dt)
                 candidate_dt = IST.localize(datetime(c_date.year, c_date.month, c_date.day, h, m))
             if abs((candidate_dt.date() - dt.date()).days) <= 6 and dt <= candidate_dt + timedelta(hours=4):
                 ff_release_dt = candidate_dt
     except Exception:
-        pass
+        cache_invalid = True
+        log.warning("EIA release schedule cache could not be read; using calendar estimate", exc_info=True)
 
     if ff_release_dt is not None:
         release_dt = ff_release_dt
@@ -245,6 +251,7 @@ def get_eia_schedule(dt: datetime | None = None) -> dict:
         "release_hour": rel_h,
         "release_minute": rel_m,
         "hours_until": round(hours_until, 2),
+        "cache_invalid": cache_invalid,
         "is_blackout": is_blackout,
         "is_event_regime": is_event_regime,
         "is_post_release": is_post_release,
@@ -303,13 +310,11 @@ def is_trading_allowed_now(symbol: str, expiry_str: str | None = None, operation
 
         # ── Window -1: Macro Event Shock Circuit Breaker (Jev System-1) ───────
         if operation != "EXIT":
-            try:
-                from src.engine.event_shock import is_event_shock_active
-                shock_active, shock_reason = is_event_shock_active(sym)
-                if shock_active:
-                    return False, f"Event Shock Circuit Breaker: {shock_reason}"
-            except Exception:
-                pass
+            from src.engine.event_shock import is_event_shock_active
+
+            shock_active, shock_reason = is_event_shock_active(sym)
+            if shock_active:
+                return False, f"Event Shock Circuit Breaker: {shock_reason}"
 
         # ── Window 0a: National Exchange Holidays (NSE/BSE & MCX) ─────────────
         from config.holidays import is_market_holiday, get_holiday_reason
@@ -350,6 +355,8 @@ def is_trading_allowed_now(symbol: str, expiry_str: str | None = None, operation
         if operation != "EXIT":
             if sym in ("NATURALGAS", "NATGAS"):
                 eia_sched = get_eia_schedule(now)
+                if eia_sched.get("cache_invalid"):
+                    return False, "EIA release schedule unavailable (fail-closed)"
                 if eia_sched["is_blackout"]:
                     rel_day = eia_sched["release_day_name"][:3]
                     rel_h = eia_sched["release_hour"]
@@ -375,22 +382,21 @@ def is_trading_allowed_now(symbol: str, expiry_str: str | None = None, operation
 
         # ── Window 4: RBI announcement ±5 min (BANKNIFTY) ────────────────────
         if sym == "BANKNIFTY" and operation != "EXIT":
-            try:
-                from config.runtime_config import load_runtime_config
-                rconf = load_runtime_config()
-                rbi_time_str: str | None = rconf.get("rbi_announcement_time")
-                if rbi_time_str:
-                    rh, rm = map(int, rbi_time_str.strip().split(":"))
-                    rbi_min = rh * 60 + rm
-                    now_min = h * 60 + m
-                    if abs(now_min - rbi_min) <= 5:
-                        return (
-                            False,
-                            f"RBI announcement window "
-                            f"({rbi_time_str} IST ±5 min)",
-                        )
-            except Exception:
-                pass  # runtime-config failure → do not block
+            from config.runtime_config import load_runtime_config
+
+            rbi_time = load_runtime_config().get("rbi_announcement_time")
+            if rbi_time not in (None, ""):
+                try:
+                    if not isinstance(rbi_time, str):
+                        raise ValueError("Expected HH:MM text")
+                    rh, rm = map(int, rbi_time.strip().split(":"))
+                    if not (0 <= rh < 24 and 0 <= rm < 60):
+                        raise ValueError("Time out of range")
+                except ValueError:
+                    log.warning("Invalid RBI announcement time configuration")
+                    return False, "Invalid RBI announcement time (fail-closed)"
+                if abs((h * 60 + m) - (rh * 60 + rm)) <= 5:
+                    return False, f"RBI announcement window ({rbi_time} IST ±5 min)"
 
         # ── Window 5: Expiry day trading cutoff ──────────────────────────────
         if expiry_str:
