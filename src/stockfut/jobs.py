@@ -1433,7 +1433,8 @@ def _run_eod_scan_pipeline(
                 )
                 if prev_cash > 0 and prev_fut > 0:
                     basis_jump_pct = abs(basis - (prev_fut - prev_cash)) / cash_close * 100.0
-                    if basis_jump_pct > 0.75:
+                    # 2.0% catches genuinely broken ticks without nuking post-expiry rollover days
+                    if basis_jump_pct > 2.0:
                         if drop_reasons is not None:
                             drop_reasons[sym] = f"ANOMALOUS_BASIS_JUMP({basis_jump_pct:.2f}%)"
                         log.warning(
