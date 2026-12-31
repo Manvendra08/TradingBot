@@ -542,9 +542,12 @@ class ShoonyaFetcher(BaseFetcher):
         if res.get("stat") != "Ok":
             emsg = str(res.get("emsg") or "")
             if "INVALID_IP" in emsg:
+                today_str = datetime.now(IST).strftime("%Y-%m-%d")
+                self._session_invalidated_date = today_str
                 log.warning(
-                    "[shoonya] GenAcsTok failed with INVALID_IP: %s. Headless portal IP auto-update is disabled.",
+                    "[shoonya] GenAcsTok failed with INVALID_IP: %s. Headless portal IP auto-update is disabled; skipping further login attempts for %s.",
                     res,
+                    today_str,
                 )
                 return None
             else:

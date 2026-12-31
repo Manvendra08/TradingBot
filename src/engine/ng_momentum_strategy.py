@@ -19,7 +19,7 @@ def check_nymex_1h_trend() -> str:
     Returns "BULLISH" or "BEARISH" or "NEUTRAL".
     """
     try:
-        df = yf.download("NG=F", period="5d", interval="1h", progress=False)
+        df = yf.download("NG=F", period="1mo", interval="1h", progress=False)
         if len(df) < 21:
             return "NEUTRAL"
             

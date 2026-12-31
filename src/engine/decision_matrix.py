@@ -266,7 +266,7 @@ def nymex_trend(
 
     try:
         import yfinance as yf
-        df = yf.download(nymex_symbol, period="5d", interval="1h", progress=False)
+        df = yf.download(nymex_symbol, period="1mo", interval="1h", progress=False)
         if len(df) < 21:
             trend = "NEUTRAL"
         else:
