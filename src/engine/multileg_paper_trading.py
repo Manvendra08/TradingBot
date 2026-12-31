@@ -1169,9 +1169,36 @@ def _attempt_new_entry(
 ) -> dict | None:
     """Attempt to enter a new multi-leg book."""
     legit = (scan_context or {}).get("data_legitimacy") or {}
-    if (isinstance(legit, dict) and legit.get("is_0dte_cutoff")) or (scan_context or {}).get("is_0dte_cutoff"):
-        log.info("[multileg-paper] %s: 0DTE entry cutoff reached — new entries prohibited", symbol)
-        return {"action": "BLOCKED_0DTE_CUTOFF", "reason": "0DTE entry cutoff reached — new entries prohibited"}
+    _is_0dte_cut = (isinstance(legit, dict) and legit.get("is_0dte_cutoff")) or (scan_context or {}).get("is_0dte_cutoff")
+    _weekly_preselected = None
+    if _is_0dte_cut:
+        # On 0DTE cutoff, never enter expiring contracts — only allow deterministic weekly roll
+        # into pre-fetched next weekly expiry for NIFTY/SENSEX.
+        _nxt_exp = str((scan_context or {}).get("next_expiry") or "").strip()
+        _nxt_rows = list((scan_context or {}).get("next_expiry_option_rows") or [])
+        if _nxt_exp and _nxt_rows:
+            try:
+                from src.engine.multileg_strategy import build_weekly_income_condor_verdict
+                _nxt_ctx = {
+                    **(scan_context or {}),
+                    "expiry": _nxt_exp,
+                    "option_rows": _nxt_rows,
+                    "is_0dte_cutoff": False,
+                    "data_legitimacy": {**(legit if isinstance(legit, dict) else {}), "is_0dte_cutoff": False},
+                }
+                _wv, _we = build_weekly_income_condor_verdict(symbol, _nxt_ctx, open_books=open_books)
+                if _wv is not None and _we:
+                    _d = _dte_from_expiry(_we)
+                    _nxt_ctx["days_to_expiry"] = _d
+                    _nxt_ctx["dte"] = _d
+                    scan_context = _nxt_ctx
+                    _weekly_preselected = _wv
+                    _is_0dte_cut = False
+            except Exception as _werr:
+                log.debug("[multileg-paper] %s: weekly next-expiry condor check failed: %s", symbol, _werr)
+        if _is_0dte_cut:
+            log.info("[multileg-paper] %s: 0DTE entry cutoff reached — new entries prohibited", symbol)
+            return {"action": "BLOCKED_0DTE_CUTOFF", "reason": "0DTE entry cutoff reached — new entries prohibited"}
 
     # ── Safety Switch: Kill Switch and Trading Paused ───────────────────
     from config.runtime_config import load_runtime_config
@@ -1225,7 +1252,7 @@ def _attempt_new_entry(
     # ── 5a. LLM verdict ───────────────────────────────────────────────
     from src.engine.llm_enrichment import get_multileg_verdict
 
-    verdict = ai_verdict if (ai_verdict is not None and getattr(ai_verdict, "strategy_type", None)) else None
+    verdict = _weekly_preselected or (ai_verdict if (ai_verdict is not None and getattr(ai_verdict, "strategy_type", None)) else None)
     if verdict is None and isinstance(intel, dict) and intel.get("multileg_verdict"):
         verdict = intel.get("multileg_verdict")
 
@@ -1261,8 +1288,20 @@ def _attempt_new_entry(
     else:
         conf_floor = 70
 
-    # AI confidence can lower the deterministic engine confidence.
-    effective_confidence = min(max(0, engine_conf), max(0, llm_conf))
+    # For non-directional strategies (IRON_CONDOR, SHORT_STRANGLE, SHORT_STRADDLE),
+    # LLM's assessment of IV, chain quality, and expected move safety is authoritative
+    # because low directional engine conviction is expected in rangebound weeks.
+    # For directional spreads, blend when engine conviction >= 60% and LLM >= conf_floor;
+    # otherwise require min(llm_conf, engine_conf).
+    is_nondirectional = st_upper in ("IRON_CONDOR", "SHORT_STRANGLE", "SHORT_STRADDLE")
+    if is_nondirectional:
+        effective_confidence = llm_conf
+    elif engine_conf >= 60 and llm_conf >= conf_floor:
+        effective_confidence = int(round(0.35 * engine_conf + 0.65 * llm_conf))
+    elif engine_conf > 0 and llm_conf > 0:
+        effective_confidence = min(llm_conf, engine_conf)
+    else:
+        effective_confidence = llm_conf
 
     combined_text = f"{entry_rationale} {thesis}".lower()
     no_trade_phrases = (
@@ -1274,6 +1313,31 @@ def _attempt_new_entry(
         "broken/stale ce chain",
     )
     has_no_trade_flag = any(phrase in combined_text for phrase in no_trade_phrases)
+
+    if st_upper in ("NONE", "NO_TRADE", "NO_SIGNAL", "SKIP", "N/A", "") or not getattr(verdict, "legs", None) or has_no_trade_flag:
+        # Weekly NIFTY/SENSEX income condor fallback when LLM sits idle (never override data-integrity flags)
+        if not has_no_trade_flag and _weekly_preselected is None:
+            try:
+                from src.engine.multileg_strategy import build_weekly_income_condor_verdict
+                _wv, _we = build_weekly_income_condor_verdict(symbol, scan_context, open_books=open_books)
+                if _wv is not None and _we:
+                    verdict = _wv
+                    st_upper = "IRON_CONDOR"
+                    entry_rationale = str(verdict.entry_rationale or "")
+                    thesis = str(verdict.thesis or "")
+                    llm_conf = int(verdict.confidence or 75)
+                    effective_confidence = llm_conf
+                    if _we != str((scan_context or {}).get("expiry") or "").strip() and (scan_context or {}).get("next_expiry_option_rows"):
+                        _d = _dte_from_expiry(_we)
+                        scan_context = {
+                            **(scan_context or {}),
+                            "expiry": _we,
+                            "option_rows": list((scan_context or {}).get("next_expiry_option_rows") or []),
+                            "days_to_expiry": _d,
+                            "dte": _d,
+                        }
+            except Exception as _werr:
+                log.debug("[multileg-paper] %s: weekly income condor fallback error: %s", symbol, _werr)
 
     if st_upper in ("NONE", "NO_TRADE", "NO_SIGNAL", "SKIP", "N/A", "") or not getattr(verdict, "legs", None) or has_no_trade_flag:
         reason_msg = "LLM explicitly indicated no trade / data integrity issue" if has_no_trade_flag else f"LLM multileg verdict: {getattr(verdict, 'strategy_type', 'NO_TRADE')}"

@@ -1280,3 +1280,243 @@ def get_candidate_strikes(
         "PE": pe_candidates[:top_k],
     }
 
+
+def build_weekly_income_condor_verdict(
+    symbol: str,
+    scan_context: dict,
+    open_books: list[dict] | None = None,
+    *,
+    matrix_cfg: dict | None = None,
+) -> tuple[object | None, str | None]:
+    """Build a deterministic defined-risk weekly IRON_CONDOR verdict for NIFTY/SENSEX.
+
+    Acts strictly as a weekly-expiry income fallback when the LLM returns NO_TRADE / None.
+    Returns (LLMMultiLegVerdict | None, target_expiry | None).
+    All returned verdicts still flow through full validation, margin, risk, and broker gates.
+    """
+    from datetime import datetime
+    from config.decision_matrix_loader import load_decision_matrix
+    from config.multileg_strategies import MIN_WING_WIDTH_PCT, MIN_WING_WIDTH_POINTS
+    from config.settings import IST
+    from src.engine.multileg_llm_schema import LLMLeg, LLMMultiLegVerdict
+    from src.engine.trade_plan import get_option_premium
+
+    base_sym = str(symbol or "").upper().strip().split()[0]
+    if matrix_cfg is None:
+        matrix_cfg = load_decision_matrix()
+
+    weekly_cfg = (matrix_cfg.get("overrides") or {}).get("weekly_income_condor") or {}
+    if not weekly_cfg.get("enabled", False):
+        return None, None
+
+    allowed_syms = {str(s).upper().strip() for s in (weekly_cfg.get("symbols") or ["NIFTY", "SENSEX"])}
+    if base_sym not in allowed_syms:
+        return None, None
+
+    min_dte = int(weekly_cfg.get("min_dte", 2))
+    max_dte = int(weekly_cfg.get("max_dte", 7))
+    min_credit_ratio = float(weekly_cfg.get("min_credit_ratio", 0.18))
+    d_min = float(weekly_cfg.get("target_short_delta_min", 0.15))
+    d_max = float(weekly_cfg.get("target_short_delta_max", 0.25))
+    allow_next_on_0dte = bool(weekly_cfg.get("allow_next_expiry_on_0dte", True))
+
+    def _calc_dte(exp_str: str) -> int | None:
+        if not exp_str:
+            return None
+        try:
+            exp_dt = datetime.strptime(str(exp_str).strip()[:10], "%Y-%m-%d").date()
+            return (exp_dt - datetime.now(IST).date()).days
+        except ValueError:
+            return None
+
+    underlying = float((scan_context or {}).get("underlying") or 0.0)
+    if underlying <= 0:
+        return None, None
+
+    # Prefer current chain if within [min_dte, max_dte]; otherwise use pre-fetched next weekly expiry on 0-1 DTE.
+    candidates: list[tuple[str, list[dict], int]] = []
+    cur_exp = str((scan_context or {}).get("expiry") or "").strip()
+    cur_rows = list((scan_context or {}).get("option_rows") or [])
+    cur_dte = _calc_dte(cur_exp)
+    if cur_exp and cur_rows and cur_dte is not None and min_dte <= cur_dte <= max_dte:
+        candidates.append((cur_exp, cur_rows, cur_dte))
+
+    if allow_next_on_0dte:
+        nxt_exp = str((scan_context or {}).get("next_expiry") or "").strip()
+        nxt_rows = list((scan_context or {}).get("next_expiry_option_rows") or [])
+        nxt_dte = _calc_dte(nxt_exp)
+        if nxt_exp and nxt_rows and nxt_dte is not None and min_dte <= nxt_dte <= max_dte:
+            candidates.append((nxt_exp, nxt_rows, nxt_dte))
+
+    if not candidates:
+        return None, None
+
+    target_expiry, opt_rows, target_dte = candidates[0]
+
+    # Avoid duplicating an already open IRON_CONDOR on the same symbol and expiry.
+    for b in (open_books or []):
+        if str(b.get("status") or "OPEN").upper() != "OPEN":
+            continue
+        b_type = str(b.get("strategy_type") or b.get("structure") or "").upper().strip()
+        b_exp = str(b.get("expiry") or "").strip()[:10]
+        if b_type == "IRON_CONDOR" and (not b_exp or b_exp == target_expiry[:10]):
+            return None, None
+
+    # Derive ATM strike from chain if not aligned to target expiry.
+    atm_strike = float((scan_context or {}).get("atm_strike") or underlying)
+    strikes_available = sorted({float(r.get("strike") or 0.0) for r in opt_rows if float(r.get("strike") or 0.0) > 0})
+    if strikes_available:
+        atm_strike = min(strikes_available, key=lambda s: abs(s - underlying))
+
+    cands = get_candidate_strikes(
+        option_rows=opt_rows,
+        symbol=base_sym,
+        underlying=underlying,
+        atm_strike=atm_strike,
+        direction="NEUTRAL",
+        top_k=max(24, len(opt_rows)),
+    )
+
+    wings_cfg = matrix_cfg.get("wings") or {}
+    cfg_wing = float(wings_cfg.get(base_sym, 0.0) or 0.0)
+    min_w_pts = float(MIN_WING_WIDTH_POINTS.get(base_sym, MIN_WING_WIDTH_POINTS.get("DEFAULT", 50.0)))
+    min_w_pct = float(MIN_WING_WIDTH_PCT.get(base_sym, MIN_WING_WIDTH_PCT.get("DEFAULT", 0.005)))
+    target_wing = max(cfg_wing, min_w_pts, underlying * min_w_pct)
+
+    def _pick_short_and_wing(opt_type: str) -> tuple[dict, dict, float, float] | None:
+        pool = [c for c in (cands.get(opt_type) or []) if c.get("is_otm")]
+        if not pool:
+            return None
+        # Strict target delta band first; fallback to any liquid OTM strike <= 0.28 delta.
+        in_band = [c for c in pool if d_min <= abs(float(c.get("delta") or 0.0)) <= d_max]
+        target_mid = (d_min + d_max) / 2.0
+        if in_band:
+            short_pool = sorted(in_band, key=lambda c: (abs(abs(float(c.get("delta") or 0.0)) - target_mid), -float(c.get("score") or 0.0)))
+        else:
+            short_pool = [c for c in pool if 0.05 <= abs(float(c.get("delta") or 0.0)) <= 0.28]
+            short_pool.sort(key=lambda c: (abs(abs(float(c.get("delta") or 0.0)) - target_mid), -float(c.get("score") or 0.0)))
+
+        # Build wing lookup across ALL rows for this option type (not just candidate-filtered shorts,
+        # since far-OTM cheap wings may have low OI rank score).
+        all_side_rows = [
+            r for r in opt_rows
+            if str(r.get("option_type") or "").upper().strip() == opt_type
+            and float(r.get("strike") or 0.0) > 0
+            and float(r.get("ltp") or 0.0) > 0
+        ]
+
+        for short_c in short_pool[:5]:
+            s_strike = float(short_c["strike"])
+            s_prem = get_option_premium(
+                symbol=base_sym,
+                expiry=target_expiry,
+                strike=s_strike,
+                option_type=opt_type,
+                option_rows=opt_rows,
+                underlying_price=underlying,
+            )
+            if s_prem is None or s_prem <= 0:
+                continue
+
+            if opt_type == "CE":
+                wing_rows = [r for r in all_side_rows if float(r["strike"]) >= s_strike + target_wing]
+            else:
+                wing_rows = [r for r in all_side_rows if float(r["strike"]) <= s_strike - target_wing]
+
+            if not wing_rows:
+                # Allow slightly narrower wing down to eff_min_width if exact wing isn't listed
+                eff_min = max(min_w_pts, underlying * min_w_pct)
+                if opt_type == "CE":
+                    wing_rows = [r for r in all_side_rows if float(r["strike"]) >= s_strike + eff_min]
+                else:
+                    wing_rows = [r for r in all_side_rows if float(r["strike"]) <= s_strike - eff_min]
+
+            wing_rows.sort(key=lambda r: abs(abs(float(r["strike"]) - s_strike) - target_wing))
+            for w_row in wing_rows[:4]:
+                w_strike = float(w_row["strike"])
+                w_prem = get_option_premium(
+                    symbol=base_sym,
+                    expiry=target_expiry,
+                    strike=w_strike,
+                    option_type=opt_type,
+                    option_rows=opt_rows,
+                    underlying_price=underlying,
+                )
+                if w_prem is None or w_prem <= 0 or w_prem >= s_prem:
+                    continue
+                return short_c, w_row, float(s_prem), float(w_prem)
+        return None
+
+    ce_pair = _pick_short_and_wing("CE")
+    pe_pair = _pick_short_and_wing("PE")
+    if not ce_pair or not pe_pair:
+        log.info("[weekly-condor] %s (%s, DTE=%d): could not find valid CE/PE wing pair", base_sym, target_expiry, target_dte)
+        return None, None
+
+    ce_s, ce_w, ce_s_prem, ce_w_prem = ce_pair
+    pe_s, pe_w, pe_s_prem, pe_w_prem = pe_pair
+
+    ce_width = abs(float(ce_w["strike"]) - float(ce_s["strike"]))
+    pe_width = abs(float(pe_s["strike"]) - float(pe_w["strike"]))
+    max_width = max(ce_width, pe_width)
+    net_credit = round((ce_s_prem + pe_s_prem) - (ce_w_prem + pe_w_prem), 2)
+
+    if net_credit <= 0 or max_width <= 0:
+        return None, None
+
+    credit_ratio = net_credit / max_width
+    if credit_ratio < min_credit_ratio:
+        log.info(
+            "[weekly-condor] %s (%s, DTE=%d): credit ratio %.1f%% < min %.1f%% (credit=%.2f, width=%.0f) — skipping",
+            base_sym, target_expiry, target_dte, credit_ratio * 100.0, min_credit_ratio * 100.0, net_credit, max_width,
+        )
+        return None, None
+
+    legs = [
+        LLMLeg(side="SELL", option_type="CE", strike=float(ce_s["strike"]), premium=ce_s_prem, delta=-abs(float(ce_s.get("delta") or 0.20)), rationale=f"Weekly IC short CE ({target_dte} DTE)"),
+        LLMLeg(side="BUY", option_type="CE", strike=float(ce_w["strike"]), premium=ce_w_prem, delta=abs(float(ce_w.get("delta") or 0.08)), rationale=f"Weekly IC long CE wing ({ce_width:.0f} pts)"),
+        LLMLeg(side="SELL", option_type="PE", strike=float(pe_s["strike"]), premium=pe_s_prem, delta=abs(float(pe_s.get("delta") or 0.20)), rationale=f"Weekly IC short PE ({target_dte} DTE)"),
+        LLMLeg(side="BUY", option_type="PE", strike=float(pe_w["strike"]), premium=pe_w_prem, delta=-abs(float(pe_w.get("delta") or 0.08)), rationale=f"Weekly IC long PE wing ({pe_width:.0f} pts)"),
+    ]
+    net_delta = round(sum(l.delta for l in legs), 3)
+    max_loss = round(max(0.0, max_width - net_credit), 2)
+
+    verdict = LLMMultiLegVerdict(
+        strategy_type="IRON_CONDOR",
+        legs=legs,
+        net_premium=net_credit,
+        net_delta=net_delta,
+        net_theta=0.0,
+        net_vega=0.0,
+        max_profit=net_credit,
+        max_loss=max_loss,
+        breakeven_upper=round(float(ce_s["strike"]) + net_credit, 2),
+        breakeven_lower=round(float(pe_s["strike"]) - net_credit, 2),
+        entry_rationale=(
+            f"Deterministic weekly income IRON_CONDOR for {base_sym} {target_expiry} (DTE={target_dte}, "
+            f"credit=₹{net_credit:.2f}, ratio={credit_ratio*100:.1f}%)"
+        ),
+        confidence=75,
+        thesis=(
+            f"Weekly expiry income condor triggered on {base_sym} ({target_expiry}, {target_dte} DTE): "
+            f"short {float(pe_s['strike']):.0f} PE / {float(ce_s['strike']):.0f} CE hedged with "
+            f"{float(pe_w['strike']):.0f} PE / {float(ce_w['strike']):.0f} CE wings "
+            f"(net credit ₹{net_credit:.2f}, {credit_ratio*100:.1f}% of {max_width:.0f}-pt width)."
+        ),
+        profit_target_pct=0.40,
+        stop_loss_pct=1.0,
+        time_decay_exit_dte=0,
+        per_leg_exit_triggers="Defensive roll further OTM when |Δ| >= 0.32; exit book at |Δ| >= 0.48 or spot breach.",
+        book_level_exit_triggers="Target 40% credit (60% on expiry); hard stop at configured loss cap.",
+        adjustment_plan="Roll tested short leg further OTM inside long wing if |Δ| >= 0.32.",
+        model_name="weekly_income_deterministic",
+    )
+    log.info(
+        "[weekly-condor] %s (%s, DTE=%d): built IRON_CONDOR %s/%s PE & %s/%s CE (credit=₹%.2f, ratio=%.1f%%)",
+        base_sym, target_expiry, target_dte,
+        f"{float(pe_w['strike']):.0f}", f"{float(pe_s['strike']):.0f}",
+        f"{float(ce_s['strike']):.0f}", f"{float(ce_w['strike']):.0f}",
+        net_credit, credit_ratio * 100.0,
+    )
+    return verdict, target_expiry
+

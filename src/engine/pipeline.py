@@ -1199,6 +1199,20 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
     scan_context["data_legitimacy"] = legitimacy.to_dict()
     scan_context["is_0dte_cutoff"] = getattr(legitimacy, "is_0dte_cutoff", False)
 
+    # Expose already-scheduled next-expiry chain to multileg weekly income fallback
+    # (reused below during snapshot accumulation so no duplicate fetch occurs).
+    _nxt_fut = packet.get("next_expiry_future")
+    if _nxt_fut is not None:
+        try:
+            _nxt_res = _nxt_fut.result()
+            _nxt_oc = _nxt_res.data if (_nxt_res and getattr(_nxt_res, "ok", False)) else None
+            if _nxt_oc and _nxt_oc.get("strikes"):
+                packet["_next_expiry_oc"] = _nxt_oc
+                scan_context["next_expiry"] = _nxt_oc.get("expiry")
+                scan_context["next_expiry_option_rows"] = list(_nxt_oc.get("strikes") or [])
+        except Exception as _nxt_err:
+            log.debug("[pipeline] %s | next_expiry_future unavailable for weekly fallback: %s", symbol, _nxt_err)
+
     try:
         from src.engine.regime_detector import detect_market_regime
         detected_regime = detect_market_regime(symbol)
@@ -1986,8 +2000,10 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
             next_exp_future = packet.get("next_expiry_future")
             if next_exp_future:
                 try:
-                    next_oc_res = next_exp_future.result()
-                    next_oc = next_oc_res.data if (next_oc_res and next_oc_res.ok) else None
+                    next_oc = packet.get("_next_expiry_oc")
+                    if next_oc is None:
+                        next_oc_res = next_exp_future.result()
+                        next_oc = next_oc_res.data if (next_oc_res and next_oc_res.ok) else None
                     if next_oc and next_oc.get("strikes"):
                         next_rows = [{
                             "fetched_at": fetched_at,

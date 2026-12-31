@@ -433,12 +433,29 @@ class TestDualModeDecisionEngineAndConfidenceDecoupling:
             assert res.confidence == 45
 
     def test_multileg_paper_trading_blocks_ai_promotion_of_weak_engine(self):
-        """AI confidence cannot promote a weak engine signal."""
+        """Directional spreads still clamp weak engine signals; non-directional uses llm_conf."""
         from types import SimpleNamespace
         from unittest.mock import patch
         from src.engine.multileg_paper_trading import _attempt_new_entry
 
-        mock_verdict = SimpleNamespace(
+        dir_verdict = SimpleNamespace(
+            strategy_type="BULL_PUT_SPREAD",
+            legs=[
+                {"strike": 24300.0, "option_type": "PE", "side": "SELL", "premium": 80.0, "lots": 1, "delta": -0.25},
+                {"strike": 24100.0, "option_type": "PE", "side": "BUY", "premium": 30.0, "lots": 1, "delta": -0.10},
+            ],
+            confidence=78,
+            entry_rationale="Support holding",
+            thesis="Bullish spread attempt",
+            model_name="test-llm",
+            net_delta=0.15,
+            net_premium=50.0,
+            profit_target_pct=0.5,
+            stop_loss_pct=1.0,
+            time_decay_exit_dte=2,
+            adjustment_plan="Close on breach",
+        )
+        nondir_verdict = SimpleNamespace(
             strategy_type="SHORT_STRANGLE",
             legs=[
                 {"strike": 24800.0, "option_type": "CE", "side": "SELL", "premium": 90.0, "lots": 1, "delta": 0.20},
@@ -453,7 +470,7 @@ class TestDualModeDecisionEngineAndConfidenceDecoupling:
             profit_target_pct=0.5,
             stop_loss_pct=1.0,
             time_decay_exit_dte=2,
-            adjustment_plan="Roll tested side when delta exceeds 0.35",
+            adjustment_plan="Roll tested side when delta exceeds 0.32",
         )
 
         ctx = {
@@ -461,7 +478,9 @@ class TestDualModeDecisionEngineAndConfidenceDecoupling:
             "expiry": "2026-10-23",
             "option_rows": [
                 {"strike": 24800.0, "option_type": "CE", "ltp": 90.0, "oi": 5000, "bid": 89.0, "ask": 91.0},
+                {"strike": 24300.0, "option_type": "PE", "ltp": 80.0, "oi": 5000, "bid": 79.0, "ask": 81.0},
                 {"strike": 24200.0, "option_type": "PE", "ltp": 80.0, "oi": 5000, "bid": 79.0, "ask": 81.0},
+                {"strike": 24100.0, "option_type": "PE", "ltp": 30.0, "oi": 5000, "bid": 29.0, "ask": 31.0},
             ],
             "engine_confidence": 10,
         }
@@ -469,23 +488,36 @@ class TestDualModeDecisionEngineAndConfidenceDecoupling:
 
         # Mock downstream validation and DB calls to isolate confidence gate check
         with patch("src.models.schema.get_open_books_for_symbol", return_value=[]), \
-             patch("src.engine.multileg_validator.validate_multileg_trade") as mock_val, \
+             patch("src.engine.multileg_validator.validate_multileg_trade"), \
              patch("src.engine.multileg_strategy.validate_legs", return_value=(True, "")), \
              patch("src.engine.multileg_strategy.score_entry_quality", return_value=(80, ["Good setup"])), \
              patch("src.models.schema.insert_multileg_trade_atomically", return_value=999):
-            res = _attempt_new_entry(
+            res_dir = _attempt_new_entry(
                 "NIFTY",
                 ctx,
                 "test-digest",
                 intel,
-                ai_verdict=mock_verdict,
+                ai_verdict=dir_verdict,
                 ai_mode="advisory",
                 now_iso="2026-10-23T10:00:00+00:00",
                 open_books=[],
             )
-            assert res is not None
-            assert res.get("decision_stage") == "LLM_CONFIDENCE_GATE"
-            assert res.get("confidence") == 10
+            assert res_dir is not None
+            assert res_dir.get("decision_stage") == "LLM_CONFIDENCE_GATE"
+            assert res_dir.get("confidence") == 10
+
+            res_nondir = _attempt_new_entry(
+                "NIFTY",
+                ctx,
+                "test-digest",
+                intel,
+                ai_verdict=nondir_verdict,
+                ai_mode="advisory",
+                now_iso="2026-10-23T10:00:00+00:00",
+                open_books=[],
+            )
+            assert res_nondir is not None
+            assert res_nondir.get("decision_stage") != "LLM_CONFIDENCE_GATE"
 
 
 def _make_ng_ic_verdict():

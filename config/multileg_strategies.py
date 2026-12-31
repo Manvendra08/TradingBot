@@ -61,8 +61,8 @@ MIN_WING_WIDTH_POINTS = {
     "DEFAULT": 50.0,
 }
 
-# Minimum net credit collected as a fraction of wing width (e.g. 0.25 = collect at least 25% of spread width)
-MIN_CREDIT_TO_WIDTH_RATIO = 0.20
+# Minimum net credit collected as a fraction of wing width (e.g. 0.18 = collect at least 18% of spread width)
+MIN_CREDIT_TO_WIDTH_RATIO = 0.18
 
 # Maximum insurance cost: Long hedge legs cannot consume more than 60% of gross premium collected on short legs (55% for NATURALGAS).
 # Per-symbol overrides live in MAX_HEDGE_COST_RATIO_BY_SYMBOL.

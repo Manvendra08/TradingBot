@@ -77,6 +77,19 @@
       "min_days": 3,
       "max_days": 35
     },
+    "weekly_income_condor": {
+      "enabled": true,
+      "symbols": [
+        "NIFTY",
+        "SENSEX"
+      ],
+      "min_dte": 2,
+      "max_dte": 7,
+      "min_credit_ratio": 0.18,
+      "target_short_delta_min": 0.15,
+      "target_short_delta_max": 0.25,
+      "allow_next_expiry_on_0dte": true
+    },
     "min_credit": {
       "SHORT_STRANGLE": 15.0,
       "IRON_CONDOR": 8.0,
@@ -85,7 +98,7 @@
     },
     "blocked_structures": []
   },
-  "delta_profile": "defensive",
+  "delta_profile": "aggressive",
   "delta_bands": {
     "_doc": "Target delta bands and danger ceiling (hard reject) per structure/leg/asset class",
     "aggressive": {
@@ -217,7 +230,7 @@
     "_doc": "Net credit / wing width rules (net of transaction costs)",
     "min_credit_ratio_full_size": 0.3,
     "min_credit_ratio_half_size": 0.22,
-    "reject_below_ratio": 0.22
+    "reject_below_ratio": 0.18
   },
   "strike_rules": {
     "_doc": "Short strike positioning relative to OI walls",
@@ -256,6 +269,7 @@
     ],
     "tested_side": {
       "defined_risk_delta_trigger": 0.48,
+      "adjust_delta_trigger": 0.32,
       "naked_delta_trigger": 0.35,
       "candle_close_15m_breach": true
     },

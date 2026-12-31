@@ -644,15 +644,38 @@ def evaluate_exit_priority(
                 if book_risk is not None:
                     credit_rupees = book_risk.target_basis_rupees
 
+                action_type = str(ai_verdict.get("action")).upper()
                 has_qualifying_profit = (credit_rupees > 0 and current_pnl >= min_prof_pct * credit_rupees)
                 has_qualifying_loss = (sl_rupees > 0 and current_pnl <= -min_loss_ratio * sl_rupees)
 
-                if has_qualifying_profit or has_qualifying_loss:
-                    action_type = str(ai_verdict.get("action")).upper()
+                # Defensive roll (ADJUST) may trigger earlier on a tested short-leg delta
+                # so the paper engine can roll further OTM before hitting the full-book close stop.
+                has_defensive_roll_trigger = False
+                roll_trigger_detail = ""
+                if action_type == "ADJUST":
+                    tested_cfg = exits_cfg.get("tested_side", {})
+                    adj_delta_trig = float(tested_cfg.get("adjust_delta_trigger", 0.32))
+                    for leg in legs:
+                        if str(leg.get("side") or leg.get("action") or "").upper().strip() != "SELL":
+                            continue
+                        l_strike = float(leg.get("strike") or 0.0)
+                        l_opt = str(leg.get("option_type") or "").upper().strip()
+                        l_exp = str(leg.get("expiry") or book_expiry).strip()
+                        l_delta = _live_leg_delta(l_strike, l_opt, l_exp, leg.get("delta"))
+                        is_near_money = True
+                        if underlying > 0 and l_strike > 0:
+                            is_near_money = (underlying >= l_strike * 0.96) if l_opt == "CE" else (underlying <= l_strike * 1.04)
+                        if l_delta >= adj_delta_trig and is_near_money:
+                            has_defensive_roll_trigger = True
+                            roll_trigger_detail = f"short {l_opt} {l_strike:.1f} |Δ|={l_delta:.2f} >= {adj_delta_trig:.2f}"
+                            break
+
+                if has_qualifying_profit or has_qualifying_loss or has_defensive_roll_trigger:
+                    detail_suffix = f" ({roll_trigger_detail})" if (has_defensive_roll_trigger and not (has_qualifying_profit or has_qualifying_loss)) else ""
                     return ExitDecision(
                         should_exit=True,
                         exit_reason="AI_TIGHTEN",
-                        details=f"AI {action_type} authorized: PnL ₹{current_pnl:.0f} qualified under AI authority gates",
+                        details=f"AI {action_type} authorized: PnL ₹{current_pnl:.0f} qualified under AI authority gates{detail_suffix}",
                         priority=rank,
                         ordered_legs=ordered_legs,
                         action=action_type,

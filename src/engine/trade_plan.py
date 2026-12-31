@@ -108,7 +108,7 @@ def calculate_buy_sl_target(
     """
     atr = get_atr(ctx, preferred_tf)
     sym = symbol or (ctx.get("symbol") if ctx else None)
-    cfg = load_decision_matrix(sym)
+    cfg = load_decision_matrix()
     fut_cfg = cfg.get("stops_targets", {}).get("futures", {})
     sl_atr_mult = float(fut_cfg.get("sl_atr_mult", 1.5))
     target_atr_mult = float(fut_cfg.get("target_atr_mult", 2.0))
@@ -190,7 +190,7 @@ def calculate_sell_sl_target(
     """
     atr = get_atr(ctx, preferred_tf)
     sym = symbol or (ctx.get("symbol") if ctx else None)
-    cfg = load_decision_matrix(sym)
+    cfg = load_decision_matrix()
     fut_cfg = cfg.get("stops_targets", {}).get("futures", {})
     sl_atr_mult = float(fut_cfg.get("sl_atr_mult", 1.5))
     target_atr_mult = float(fut_cfg.get("target_atr_mult", 2.0))
@@ -247,7 +247,7 @@ def calculate_breakeven_level(
     symbol: str | None = None,
 ) -> float:
     """Calculate the breakeven trigger level for futures/underlying positions based on decision matrix config."""
-    cfg = load_decision_matrix(symbol)
+    cfg = load_decision_matrix()
     be_mult = float(cfg.get("stops_targets", {}).get("futures", {}).get("breakeven_atr_mult", 1.0))
     if str(side).upper() in ("BUY", "LONG"):
         return round(entry_underlying + be_mult * atr, 2)
@@ -267,7 +267,7 @@ def calculate_trailing_sl(
     Trail stop-loss by trail_atr_mult once price moves beyond breakeven trigger.
     Enforces a ratchet mechanism: SL only moves in direction of profit, never loosens.
     """
-    cfg = load_decision_matrix(symbol)
+    cfg = load_decision_matrix()
     fut_cfg = cfg.get("stops_targets", {}).get("futures", {})
     be_mult = float(fut_cfg.get("breakeven_atr_mult", 1.0))
     trail_mult = float(fut_cfg.get("trail_atr_mult", 1.0))
@@ -302,7 +302,7 @@ def calculate_option_book_stop_target(
     - Iron Condor / Strangle (undefined risk or wings > width): credit multiple stop (1.0x, or 1.5x monthly).
     - Target: 40% of max credit (60% on expiry day).
     """
-    cfg = load_decision_matrix(symbol)
+    cfg = load_decision_matrix()
     opt_cfg = cfg.get("stops_targets", {}).get("options", {})
     st_upper = str(strategy_type or "").upper()
     is_credit_spread = st_upper in ("BEAR_CALL_SPREAD", "BULL_PUT_SPREAD", "SPREAD")

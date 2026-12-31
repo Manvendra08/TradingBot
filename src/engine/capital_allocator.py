@@ -397,7 +397,7 @@ def calculate_multileg_lots(
     0 lots -> NO_TRADE
     """
     from config.decision_matrix_loader import load_decision_matrix
-    dm_cfg = load_decision_matrix(symbol)
+    dm_cfg = load_decision_matrix()
     stops_targets = dm_cfg.get("stops_targets", {})
     from config.runtime_config import get_capital_cap_pct, get_total_capital
     cap_val = stops_targets.get("capital_cap_pct")

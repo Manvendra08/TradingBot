@@ -101,7 +101,7 @@ def mcx_option_liquidity_ok(symbol: str, atm_strike: float, ctx: dict) -> bool:
         log.debug("%s: MCX liquidity check — ATM CE or PE row missing, falling back to FUT", symbol)
         return False
 
-    dm_cfg = load_decision_matrix(symbol)
+    dm_cfg = load_decision_matrix()
     ce_ok, ce_reason = is_mcx_strike_liquid(ce_row, cfg=dm_cfg)
     pe_ok, pe_reason = is_mcx_strike_liquid(pe_row, cfg=dm_cfg)
 

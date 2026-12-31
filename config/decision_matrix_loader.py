@@ -75,6 +75,16 @@ DEFAULTS: dict[str, Any] = {
             "min_days": 3,
             "max_days": 35,
         },
+        "weekly_income_condor": {
+            "enabled": True,
+            "symbols": ["NIFTY", "SENSEX"],
+            "min_dte": 2,
+            "max_dte": 7,
+            "min_credit_ratio": 0.18,
+            "target_short_delta_min": 0.15,
+            "target_short_delta_max": 0.25,
+            "allow_next_expiry_on_0dte": True,
+        },
         "min_credit": {
             "SHORT_STRANGLE": 15.0,
             "IRON_CONDOR": 8.0,
@@ -83,7 +93,7 @@ DEFAULTS: dict[str, Any] = {
         },
         "blocked_structures": [],
     },
-    "delta_profile": "defensive",
+    "delta_profile": "aggressive",
     "delta_bands": {
         "aggressive": {
             "indices": {
@@ -132,7 +142,7 @@ DEFAULTS: dict[str, Any] = {
     "credit_rules": {
         "min_credit_ratio_full_size": 0.30,
         "min_credit_ratio_half_size": 0.22,
-        "reject_below_ratio": 0.22,
+        "reject_below_ratio": 0.18,
     },
     "strike_rules": {
         "beyond_oi_wall": True,
@@ -168,6 +178,7 @@ DEFAULTS: dict[str, Any] = {
         ],
         "tested_side": {
             "defined_risk_delta_trigger": 0.48,
+            "adjust_delta_trigger": 0.32,
             "naked_delta_trigger": 0.35,
             "candle_close_15m_breach": True,
         },
