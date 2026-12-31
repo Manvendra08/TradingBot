@@ -38,9 +38,9 @@ def paper(tmp_path, monkeypatch):
 
     settings = {
         "strategies": {"CPS": {"enabled": True, "symbols": {"SENSEX": True}}},
-        "symbol_execution_targets": {"SENSEX": "paper"},
+        "symbol_execution_targets": {symbol: "paper" for symbol in runtime_config.CPS_SYMBOLS},
         "live_broker_disabled": True, "live_shadow_mode": True, "trading_paused": True,
-        "live_max_daily_loss_rupees": 20000,
+        "live_max_daily_loss_rupees": 200000,
     }
     monkeypatch.setattr(schema, "DB_PATH", tmp_path / "cps.db")
     with schema.get_conn() as conn:
@@ -53,11 +53,13 @@ def paper(tmp_path, monkeypatch):
     monkeypatch.setattr(cps, "_broker", Mock(side_effect=AssertionError("Paper attempted to access Kite")))
     monkeypatch.setattr(cps, "_authorized", Mock(side_effect=AssertionError("Paper attempted Live authorization")))
 
-    def scan(minute: int, rows: list[dict], spot: float = 80000, regime: str = "RANGE") -> cps.Cycle:
+    def scan(
+        minute: int, rows: list[dict], spot: float = 80000, regime: str = "RANGE", symbol: str = "SENSEX",
+    ) -> cps.Cycle:
         Clock.current = OPEN + timedelta(minutes=minute)
         cps._run_cycle({"current_expiry": EXPIRY, "current_expiry_option_rows": rows,
-                        "underlying_price": spot, "market_regime": regime}, Clock.current)
-        cycle = cps._load_cycle(SESSION)
+                        "underlying_price": spot, "market_regime": regime}, Clock.current, symbol=symbol)
+        cycle = cps._load_cycle(SESSION, symbol)
         assert cycle
         return cycle
 
@@ -71,8 +73,70 @@ def test_defaults_and_symbol_routing(paper):
     assert strategy_registry.get_strategy_execution_mode("CPS", "NIFTY") == "off"
     config["symbol_execution_modes"] = {"SENSEX": "broker"}
     assert strategy_registry.get_strategy_execution_mode("CPS", "SENSEX") == "off"
-    with pytest.raises(ValueError, match="SENSEX only"):
-        runtime_config.get_cps_settings({"strategies": {"CPS": {"symbols": {"NIFTY": True}}}})
+    with pytest.raises(ValueError, match="supported option symbol"):
+        runtime_config.get_cps_settings({"strategies": {"CPS": {"symbols": {"STOCKFUT": True}}}})
+    with pytest.raises(ValueError, match="must be boolean"):
+        runtime_config.get_cps_settings({"strategies": {"CPS": {"symbols": {"NIFTY": "true"}}}})
+
+
+@pytest.mark.parametrize("symbol", runtime_config.CPS_SYMBOLS)
+def test_symbol_paper_fill_uses_its_own_strikes_and_lot_size(paper, symbol):
+    config, scan = paper
+    config["symbols"] = {symbol: True}
+    step = symbol_classes.get_strike_step(symbol)
+    spot = 100 * step
+    width = 6 * step
+    short_ce, short_pe = spot + 2 * step, spot - 2 * step
+    rows = [
+        quote("CE", short_ce, width * .49, width * .51, .175),
+        quote("CE", short_ce + width, width * .09, width * .10),
+        quote("PE", short_pe, width * .49, width * .51, -.175),
+        quote("PE", short_pe - width, width * .09, width * .10),
+    ]
+    scan(0, rows, spot=spot, symbol=symbol)
+    rows[2]["bid"] = width * .80
+    rows[2]["ask"] = width * .81
+    cycle = scan(2, rows, spot=spot, symbol=symbol)
+    assert cycle.symbol == symbol
+    assert cycle.mode == "paper"
+    assert [fill["quantity"] for fill in cycle.state["fills"]] == [cps.LOT_SIZES[symbol], -cps.LOT_SIZES[symbol]]
+    assert [fill["order"]["contract"]["strike"] for fill in cycle.state["fills"]] == [short_pe - width, short_pe]
+    assert cps.latest_status()["cycles"][0]["symbol"] == symbol
+
+
+def test_symbols_have_independent_cycles_and_live_route_is_off(paper, monkeypatch):
+    config, scan = paper
+    scan(0, chain())
+    config["symbols"] = {"SENSEX": False, "FINNIFTY": True, "CRUDEOIL": True}
+    config["symbol_execution_modes"] = {"CRUDEOIL": "broker"}
+    runtime = strategy_registry.load_runtime_config()
+    runtime["symbol_execution_targets"].update({"FINNIFTY": "paper", "CRUDEOIL": "both"})
+    rows = [quote("CE", 80500, 139, 141, .175), quote("CE", 80800, 38, 40),
+            quote("PE", 79500, 139, 141, -.175), quote("PE", 79200, 38, 40)]
+    scan(0, rows, symbol="FINNIFTY")
+    assert cps._load_cycle(SESSION, "SENSEX").state["armed"]["CE"]["short"] == 80500
+    assert set(cps.scan_symbols(runtime)) == {"SENSEX", "FINNIFTY"}
+    assert strategy_registry.get_strategy_execution_mode("CPS", "CRUDEOIL") == "off"
+    cps._run_cycle({"market_regime": "RANGE"}, OPEN, symbol="CRUDEOIL")
+    assert cps._load_cycle(SESSION, "CRUDEOIL") is None
+
+
+def test_scheduler_dispatches_opted_in_cps_symbols_outside_watchlist(paper, monkeypatch):
+    from src.engine.pipeline import get_eligible_symbols
+    from src.scheduler import job_runner
+
+    config, _ = paper
+    config["symbols"] = {"FINNIFTY": True, "CRUDEOIL": True}
+    runtime = strategy_registry.load_runtime_config()
+    monkeypatch.setattr(runtime_config, "load_runtime_config", lambda: runtime)
+    monkeypatch.setattr(job_runner, "load_runtime_config", lambda: runtime)
+    dispatch = Mock()
+    monkeypatch.setattr(job_runner, "run_pipeline", dispatch)
+
+    assert job_runner._guarded_run("NSE_INDEX", force=True)
+    assert "FINNIFTY" in get_eligible_symbols(dispatch.call_args.kwargs["symbols"])
+    assert job_runner._guarded_run("MCX_COMMODITY", force=True)
+    assert "CRUDEOIL" in get_eligible_symbols(dispatch.call_args.kwargs["symbols"])
 
 
 @pytest.mark.parametrize("mode, expected_strike, expected_limit", [

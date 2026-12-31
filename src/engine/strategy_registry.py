@@ -31,7 +31,7 @@ _CREDIT_STRUCTURES = frozenset({"BULL_PUT_SPREAD", "BEAR_CALL_SPREAD", "IRON_CON
 def focused_entry_allowed(sid: str, symbol: str, config: dict, structure: str | None = None) -> bool:
     """Restrict new entries to the configured core and bounded event strategy."""
     if sid.upper() == "CPS":
-        return symbol.upper() == "SENSEX" and get_cps_settings(config)[0]
+        return get_cps_execution_mode(config, symbol.upper()) == "paper"
     if not config.get("focused_strategy_entries", True):
         return True
     sid = sid.upper()
@@ -62,15 +62,19 @@ def _symbol_enabled_for_strategy(strat_conf: dict, sid: str, symbol: str) -> boo
     return True
 
 
+def get_cps_execution_mode(config: dict, symbol: str) -> str:
+    """Allow only the Paper route while CPS Live entries are suspended."""
+    enabled, mode, _, _ = get_cps_settings(config, symbol)
+    if not enabled or mode != "paper":
+        return "off"
+    return "paper" if get_symbol_execution_target(symbol, config) in ("paper", "both") else "off"
+
+
 def get_strategy_execution_mode(sid: str, symbol: str | None = None) -> str:
     """Returns effective execution mode ('both', 'paper', 'broker', or 'off') for a strategy (and optional symbol)."""
     config = load_runtime_config()
     if sid == "CPS":
-        enabled, mode, _, _ = get_cps_settings(config)
-        if not enabled or (symbol and symbol.upper() != "SENSEX"):
-            return "off"
-        target = get_symbol_execution_target("SENSEX", config)
-        return mode if target in ("both", mode) else "off"
+        return get_cps_execution_mode(config, (symbol or "SENSEX").upper())
     strategies = config.get("strategies", DEFAULT_STRATEGIES)
     strat_conf = strategies.get(sid, {})
     strat_mode = _normalize_exec_mode(strat_conf.get("execution_mode", "both"))
@@ -136,6 +140,7 @@ def active_strategies_for(symbol: str, target: Optional[str] = None) -> list[str
     if get_symbol_execution_target(symbol, config) == "off":
         return []
     strategies = config.get("strategies", DEFAULT_STRATEGIES)
+    cps_active = get_cps_execution_mode(config, symbol) == "paper" and target in (None, "paper")
 
     def _matches_target(sid: str) -> bool:
         if target == "paper":
@@ -177,12 +182,12 @@ def active_strategies_for(symbol: str, target: Optional[str] = None) -> list[str
 
         if target:
             active_ng = [s for s in active_ng if _matches_target(s)]
+        if cps_active:
+            active_ng.append("CPS")
 
         return active_ng
 
-    active = []
-    if symbol == "SENSEX" and get_strategy_execution_mode("CPS", symbol) != "off" and _matches_target("CPS"):
-        active.append("CPS")
+    active = ["CPS"] if cps_active else []
     for sid in ["CORE", "TIMEFRAME", "TFSS", "MULTILEG"]:
         strat_conf = strategies.get(sid, {})
         if not strat_conf.get("enabled", False):

@@ -1955,7 +1955,7 @@
                     <div class="switch-group" style="margin-bottom:16px; padding:12px 14px; border:1px solid var(--border); border-radius:8px; background:var(--surface-2, transparent);">
                         <div class="switch-label">
                             <span>Focused Strategy Entries Only</span>
-                            <span class="switch-sub">When ON, overrides this table to allow new entries only for <strong>STOCKFUT</strong>, <strong>NATURALGAS / NG_EVENT</strong>, and credit spreads / Iron Condor / Jade Lizard on <strong>NIFTY</strong> &amp; <strong>SENSEX</strong>. Keep OFF to follow this table exactly.</span>
+                            <span class="switch-sub">When ON, allows new entries for <strong>STOCKFUT</strong>, <strong>NATURALGAS / NG_EVENT</strong>, and credit spreads / Iron Condor / Jade Lizard on <strong>NIFTY</strong> &amp; <strong>SENSEX</strong>. Conditional Premium Strangle follows its own controls.</span>
                         </div>
                         <label class="switch">
                             <input type="checkbox" id="sett-focused-strategy-entries" />
@@ -1973,12 +1973,28 @@
                                     <th style="padding:10px 12px; text-align:center;">CORE</th>
                                     <th style="padding:10px 12px; text-align:center;">Timeframe</th>
                                     <th style="padding:10px 12px; text-align:center;">NG Parity</th>
+                                    <th scope="col" style="padding:10px 12px; text-align:center; min-width:170px;">Conditional Premium Strangle</th>
                                 </tr>
                             </thead>
                             <tbody id="cockpit-routing-tbody">
                                 <!-- Dynamically populated by JS -->
                             </tbody>
                         </table>
+                    </div>
+                    <div style="margin-top:16px;">
+                        <div style="display:flex; flex-wrap:wrap; gap:16px; align-items:center; font-size:12px;">
+                            <label>Conditional Premium Strangle pending leg
+                                <select id="strat-CPS-pending-mode" onchange="checkDirty()">
+                                    <option value="static">Static</option>
+                                    <option value="dynamic">Dynamic</option>
+                                </select>
+                            </label>
+                            <label><input type="checkbox" id="strat-CPS-rolls" onchange="checkDirty()"> Same-expiry rolls</label>
+                        </div>
+                        <p style="font-size:12px; color:var(--text-dim); margin:10px 0 0;">
+                            The symbol's Execution Target must allow Paper for CPS entries. Live entries are disabled. Open positions keep their original mode for exits.
+                        </p>
+                        <div id="strat-CPS-status" role="status" style="font-size:12px; margin-top:8px;"></div>
                     </div>
                 </div>
             </div>
@@ -2243,38 +2259,15 @@
                 </div>
 
                 <div class="card" style="margin-bottom:24px" id="strategy-card-CPS">
-                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:16px">
+                    <div style="display:flex; justify-content:space-between; align-items:center;">
                         <div>
                             <div class="card-title" style="margin-bottom:2px">Conditional Premium Strangle</div>
-                            <div style="font-size:11px; color:var(--text-dim)">Hedged SENSEX entries at 150% of the armed premium</div>
                         </div>
                         <label class="switch">
-                            <input type="checkbox" id="strat-CPS-enabled" aria-label="Enable Conditional Premium Strangle" onchange="onStrategyToggle('CPS')">
+                            <input type="checkbox" id="strat-CPS-enabled" aria-label="Enable Conditional Premium Strangle globally" onchange="checkDirty()">
                             <span class="slider"></span>
                         </label>
                     </div>
-                    <div id="strat-CPS-body" class="dormant">
-                        <div style="display:flex; flex-wrap:wrap; gap:16px; align-items:center">
-                            <label><input type="checkbox" id="strat-CPS-sensex" checked onchange="checkDirty()"> SENSEX</label>
-                            <label>Execution for SENSEX
-                                <select id="strat-CPS-sensex-mode" onchange="checkDirty()">
-                                    <option value="paper">Paper</option>
-                                    <option value="broker">Live</option>
-                                </select>
-                            </label>
-                            <label>Pending opposite leg
-                                <select id="strat-CPS-pending-mode" onchange="checkDirty()">
-                                    <option value="static">Static</option>
-                                    <option value="dynamic">Dynamic</option>
-                                </select>
-                            </label>
-                            <label><input type="checkbox" id="strat-CPS-rolls" onchange="checkDirty()"> Same-expiry rolls</label>
-                        </div>
-                        <p style="font-size:12px; color:var(--text-dim); margin:12px 0 0">
-                            Execution follows the SENSEX routing above. Live entries require the broker and expectancy gates to pass. Open positions keep their original mode for exits.
-                        </p>
-                    </div>
-                    <div id="strat-CPS-status" role="status" style="font-size:12px; margin-top:12px"></div>
                 </div>
 
                 <!-- STOCKFUT Strategy -->
@@ -3071,6 +3064,7 @@
         }
 
         const ROUTING_SYMBOLS = ["NIFTY", "BANKNIFTY", "SENSEX", "FINNIFTY", "NATURALGAS", "CRUDEOIL", "STOCKFUT"];
+        const CPS_OPTION_SYMBOLS = ROUTING_SYMBOLS.filter(sym => sym !== "STOCKFUT");
         const COCKPIT_STRATEGIES = ["MULTILEG", "TFSS", "CORE", "TIMEFRAME", "NG_PARITY"];
         let _savedSymbolTargets = {};
 
@@ -3105,6 +3099,7 @@
         function renderCockpitRoutingTable(cfg, strategies) {
             const tbody = document.getElementById("cockpit-routing-tbody");
             if (!tbody) return;
+            const cps = strategies?.CPS || {};
             tbody.innerHTML = ROUTING_SYMBOLS.map(sym => {
                 const target = deriveSymbolTarget(sym, cfg);
                 const label = sym === "STOCKFUT" ? "STOCK FUTURES" : sym;
@@ -3123,6 +3118,19 @@
                             style="width:16px; height:16px; cursor:pointer; accent-color:var(--accent);">
                     </td>`;
                 }).join("");
+                const cpsEnabled = cps.symbols?.[sym] ?? (sym === "SENSEX");
+                const cpsLive = cps.symbol_execution_modes?.[sym] === "broker";
+                const cpsCell = CPS_OPTION_SYMBOLS.includes(sym) ? `<td style="padding:8px 12px; text-align:center;">
+                    <label>
+                        <input type="checkbox" id="cockpit-strat-${sym}-CPS" ${cpsEnabled ? "checked" : ""}
+                            aria-label="Enable Conditional Premium Strangle for ${sym}" onchange="checkDirty()">
+                        Enabled
+                    </label>
+                    <select id="cockpit-cps-mode-${sym}" aria-label="Conditional Premium Strangle execution for ${sym}" onchange="checkDirty()">
+                        <option value="paper" ${cpsLive ? "" : "selected"}>Paper</option>
+                        <option value="broker" ${cpsLive ? "selected" : ""} disabled>Live (disabled)</option>
+                    </select>
+                </td>` : `<td style="padding:10px 12px; text-align:center; color:var(--text-dim);">Unavailable</td>`;
                 return `<tr style="border-bottom:1px solid var(--border);">
                     <td style="padding:10px 12px; font-weight:700;">${label}</td>
                     <td style="padding:8px 12px;">
@@ -3134,6 +3142,7 @@
                         </select>
                     </td>
                     ${stratCells}
+                    ${cpsCell}
                 </tr>`;
             }).join("");
         }
@@ -3254,11 +3263,8 @@
             set("strat-TFSS-persist-win", p.persistence_window, 5);
             const cps = strategies.CPS || {};
             document.getElementById("strat-CPS-enabled").checked = cps.enabled === true;
-            document.getElementById("strat-CPS-sensex").checked = cps.symbols?.SENSEX !== false;
-            document.getElementById("strat-CPS-sensex-mode").value = cps.symbol_execution_modes?.SENSEX === "broker" ? "broker" : "paper";
             document.getElementById("strat-CPS-pending-mode").value = cps.pending_mode === "dynamic" ? "dynamic" : "static";
             document.getElementById("strat-CPS-rolls").checked = cps.same_expiry_rolls === true;
-            onStrategyToggle("CPS");
         }
 
         async function refreshCpsStatus() {
@@ -3266,16 +3272,21 @@
             try {
                 const response = await fetch("/api/settings/cps-status");
                 if (!response.ok) throw new Error("Status unavailable");
-                const state = await response.json();
-                if (!state.session_date) {
+                const data = await response.json();
+                const cycles = data.cycles ?? (data.session_date ? [{ ...data, symbol: "SENSEX" }] : []);
+                if (!cycles.length) {
                     target.textContent = "No strategy cycle recorded";
                     return;
                 }
-                const pending = Object.entries(state.armed).map(([side, entry]) =>
-                    `${side} ${entry.short} at ${entry.limit.toFixed(2)}`).join(", ");
-                const mode = state.mode === "broker" ? "Live" : "Paper";
-                target.textContent = `${state.session_date} · ${mode} · ${state.status} · ${state.open_legs} open legs · ${state.reason}` +
-                    (pending ? ` · Pending ${pending}` : "") + (state.reconciling_order ? " · Awaiting Kite order reconciliation" : "");
+                target.replaceChildren(...cycles.map(state => {
+                    const line = document.createElement("div");
+                    const pending = Object.entries(state.armed).map(([side, entry]) =>
+                        `${side} ${entry.short} at ${entry.limit.toFixed(2)}`).join(", ");
+                    const mode = state.mode === "broker" ? "Live" : "Paper";
+                    line.textContent = `${state.symbol} · ${state.session_date} · ${mode} · ${state.status} · ${state.open_legs} open legs · ${state.reason}` +
+                        (pending ? ` · Pending ${pending}` : "") + (state.reconciling_order ? " · Awaiting Kite order reconciliation" : "");
+                    return line;
+                }));
             } catch {
                 target.textContent = "Strategy status unavailable";
             }
@@ -3293,8 +3304,10 @@
             });
             out.CPS = {
                 enabled: document.getElementById("strat-CPS-enabled").checked,
-                symbols: { SENSEX: document.getElementById("strat-CPS-sensex").checked },
-                symbol_execution_modes: { SENSEX: document.getElementById("strat-CPS-sensex-mode").value },
+                symbols: Object.fromEntries(CPS_OPTION_SYMBOLS.map(sym =>
+                    [sym, document.getElementById(`cockpit-strat-${sym}-CPS`)?.checked ?? (sym === "SENSEX")])),
+                symbol_execution_modes: Object.fromEntries(CPS_OPTION_SYMBOLS.map(sym =>
+                    [sym, document.getElementById(`cockpit-cps-mode-${sym}`)?.value ?? "paper"])),
                 pending_mode: document.getElementById("strat-CPS-pending-mode").value,
                 same_expiry_rolls: document.getElementById("strat-CPS-rolls").checked,
             };

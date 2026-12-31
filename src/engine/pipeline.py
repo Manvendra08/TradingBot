@@ -23,6 +23,7 @@ import pytz
 
 from config.settings import WATCH_SYMBOLS, get_symbol_thresholds, LLM_ENRICHMENT_ASYNC, MAX_ANOMALIES_PER_SYMBOL, ANOMALY_MIN_SEVERITY
 from config.settings import DISABLE_LLM_ENRICHMENT as _DISABLE_LLM_ENV
+from config.runtime_config import CPS_SYMBOLS
 from src.alerts.dedup import is_duplicate, record_alert, should_send_zero_signal
 from src.alerts.digest import build_digest, synthesize_market_insight, format_options_insight
 # Enforces edge_health check pipeline integration rule
@@ -207,7 +208,7 @@ def _prefetch_symbol_data(symbol: str, fetched_at: str) -> dict:
     packet = {"symbol": symbol, "fetched_at": fetched_at, "start_time": time.time()}
     oc = run_with_deadline("option_chain", lambda: fetch_option_chain(symbol))
     packet["option_chain_result"] = oc
-    if symbol == "SENSEX":
+    if symbol in CPS_SYMBOLS:
         packet["cps_chain_at"] = datetime.now(timezone.utc)
     if not oc.ok or not oc.data:
         return packet
@@ -283,12 +284,12 @@ def _prefetch_symbol_data(symbol: str, fetched_at: str) -> dict:
 
 def get_eligible_symbols(symbols: list[str] | None = None, is_test: bool = False) -> list[str]:
     """Check eligible symbols list to be scanned.
-    Drawn from runtime_config (union of paper_enabled_symbols and live_enabled_broker_symbols,
-    or WATCH_SYMBOLS fallback) and strictly filtered by WATCH_SYMBOLS.
+    Use the regular watchlist plus configured CPS routes and active CPS cycles.
     """
     if symbols is not None and is_test:
         return list(symbols)
     from config.runtime_config import get_symbol_execution_target, load_runtime_config
+    from src.engine.conditional_premium_strangle import scan_symbols as cps_scan_symbols
     cfg = load_runtime_config()
     paper_symbols = set(cfg.get("paper_enabled_symbols") or [])
     live_symbols = set(cfg.get("live_enabled_broker_symbols") or [])
@@ -299,18 +300,10 @@ def get_eligible_symbols(symbols: list[str] | None = None, is_test: bool = False
     configured_eligible = paper_symbols | live_symbols | target_symbols
     if not configured_eligible:
         configured_eligible = set(WATCH_SYMBOLS)
-    if "SENSEX" not in configured_eligible:
-        from src.engine.conditional_premium_strangle import has_active_cycle
-
-        try:
-            if has_active_cycle():
-                configured_eligible.add("SENSEX")
-        except Exception:
-            log.exception("Could not check for active Conditional Premium Strangle exposure")
-
     eligible_universe = [s for s in WATCH_SYMBOLS if s in configured_eligible]
     if not eligible_universe:
         eligible_universe = list(WATCH_SYMBOLS)
+    eligible_universe = list(dict.fromkeys([*eligible_universe, *cps_scan_symbols(cfg)]))
 
     if symbols is not None:
         return [s for s in symbols if s in eligible_universe]
@@ -1231,10 +1224,20 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
     except Exception:
         log.debug("%s: regime detection failed gracefully", symbol)
 
-    if symbol == "SENSEX" and not is_test:
+    if symbol in CPS_SYMBOLS and not is_test:
         from src.engine.conditional_premium_strangle import run_cycle
 
-        run_cycle(scan_context, packet.get("cps_chain_at") or fetched_at)
+        cps_context = {
+            **scan_context, "underlying_price": current_expiry_oc_data.get("underlying_price"),
+            "oc_data": current_expiry_oc_data,
+            "market_regime": "" if is_fallback else scan_context.get("market_regime"),
+        }
+        run_cycle(cps_context, packet.get("cps_chain_at") or fetched_at, symbol=symbol)
+        if symbol not in WATCH_SYMBOLS:
+            # CPS-only scans still supply history to the regime detector.
+            intel = generate_intelligence_structured(symbol, alerts, scan_context=scan_context)
+            save_scan_summary(symbol, scan_context, alerts, intel, "", fetched_at, is_fallback=is_fallback)
+            return
 
     exp_str = scan_context.get("expiry") or current_expiry_str
     if exp_str:

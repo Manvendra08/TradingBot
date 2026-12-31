@@ -10,6 +10,7 @@ RUNTIME_CONFIG_PATH = DATA_DIR / "runtime_config.json"
 ALLOWED_SCAN_FREQUENCIES = [5, 10, 15, 30, 60, 180, 1440]
 MIN_SCAN_FREQUENCY = ALLOWED_SCAN_FREQUENCIES[0]
 MAX_SCAN_FREQUENCY = ALLOWED_SCAN_FREQUENCIES[-1]
+CPS_SYMBOLS = ("NIFTY", "BANKNIFTY", "SENSEX", "FINNIFTY", "NATURALGAS", "CRUDEOIL")
 
 # Symbols shown in broker/paper lot controls (Settings → Cockpit)
 TRADE_CONTROL_SYMBOLS = [
@@ -151,26 +152,27 @@ def validate_config_dict(config: dict) -> None:
                 raise ValueError(f"Invalid symbol_execution_targets[{sym!r}]: {mode!r}")
 
 
-def get_cps_settings(config: dict) -> tuple[bool, str, str, bool]:
-    """Return SENSEX activation, route, pending mode and same-expiry rolls."""
-    strategies = config.get("strategies") or {}
-    raw = strategies.get("CPS", {})
+def get_cps_settings(config: dict, symbol: str = "SENSEX") -> tuple[bool, str, str, bool]:
+    """Validate CPS settings and return the requested symbol's activation and route."""
+    strategies = config.get("strategies")
+    raw = strategies.get("CPS", {}) if isinstance(strategies, dict) else {}
     if not isinstance(raw, dict):
         raise ValueError("CPS settings must be an object")
     symbols = raw.get("symbols", {})
     routes = raw.get("symbol_execution_modes", {})
     if not isinstance(symbols, dict) or not isinstance(routes, dict):
         raise ValueError("CPS symbols and routes must be objects")
-    if (symbols.keys() | routes.keys()) - {"SENSEX"}:
-        raise ValueError("CPS currently supports SENSEX only")
-    enabled, active = raw.get("enabled", False), symbols.get("SENSEX", True)
+    if (symbols.keys() | routes.keys()) - set(CPS_SYMBOLS):
+        raise ValueError("CPS settings require a supported option symbol")
+    enabled = raw.get("enabled", False)
     rolls = raw.get("same_expiry_rolls", False)
-    if any(type(flag) is not bool for flag in (enabled, active, rolls)):
+    if any(type(flag) is not bool for flag in (enabled, rolls, *symbols.values())):
         raise ValueError("CPS enable, symbol and roll settings must be boolean")
-    route = routes.get("SENSEX", "paper")
     pending = raw.get("pending_mode", "static")
-    if route not in ("paper", "broker") or pending not in ("static", "dynamic"):
+    if any(route not in ("paper", "broker") for route in routes.values()) or pending not in ("static", "dynamic"):
         raise ValueError("CPS requires Paper or Live and Static or Dynamic")
+    active = symbol in CPS_SYMBOLS and symbols.get(symbol, symbol == "SENSEX")
+    route = routes.get(symbol, "paper")
     return enabled and active, route, pending, rolls
 
 

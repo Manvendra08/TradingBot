@@ -1,4 +1,4 @@
-"""Standalone intraday SENSEX strategy with broker-confirmed, hedge-first fills."""
+"""Standalone intraday option strategy with hedge-first fills."""
 from __future__ import annotations
 
 import json
@@ -10,20 +10,20 @@ from datetime import date, datetime, time, timedelta
 from typing import Any, TypedDict
 from uuid import uuid4
 
-from config.runtime_config import get_cps_settings, load_runtime_config
+from config.runtime_config import CPS_SYMBOLS, get_cps_settings, load_runtime_config
 from config.settings import IST, LOT_SIZES, MAX_DAILY_LOSS_RUPEES
-from src.engine.strategy_registry import get_strategy_execution_mode
+from config.symbol_classes import get_kite_exchange, get_strike_step
+from src.engine.strategy_registry import get_cps_execution_mode
 from src.models.schema import get_conn
 
 log = logging.getLogger(__name__)
 SYMBOL = "SENSEX"
-EXCHANGE = "BFO"
-WIDTH = 600
+WIDTH = 6 * get_strike_step(SYMBOL)
 MIN_NET_CREDIT_FRACTION = 0.22
 LAST_ENTRY = time(14, 40)
 FLATTEN_AT = time(15, 10)
 TERMINAL = {"COMPLETE", "CANCELLED", "REJECTED"}
-_LOCK = threading.Lock()
+_LOCKS = {symbol: threading.Lock() for symbol in CPS_SYMBOLS}
 
 
 class Contract(TypedDict):
@@ -96,6 +96,11 @@ class Cycle:
     realised: float
     state: State
     status: str = "ACTIVE"
+    symbol: str = SYMBOL
+
+    @property
+    def width(self) -> int:
+        return 6 * get_strike_step(self.symbol)
 
     def save(self) -> None:
         with get_conn() as conn:
@@ -104,49 +109,59 @@ class Cycle:
                    SET state_json=?, status=?, realised_pnl=?, updated_at=?, version=version+1
                    WHERE session_date=? AND symbol=? AND version=?""",
                 (json.dumps(self.state, allow_nan=False), self.status, self.realised,
-                 datetime.now(IST).isoformat(), self.session, SYMBOL, self.version),
+                 datetime.now(IST).isoformat(), self.session, self.symbol, self.version),
             )
             if updated.rowcount != 1:
                 raise RuntimeError("CPS state changed in another process")
         self.version += 1
 
 
-def _load_cycle(today: str) -> Cycle | None:
+def _load_cycle(today: str, symbol: str = SYMBOL) -> Cycle | None:
     with get_conn(read_only=True) as conn:
         row = conn.execute(
             """SELECT * FROM conditional_premium_cycles WHERE symbol=?
                AND (status='ACTIVE' OR session_date=?)
-               ORDER BY (status='ACTIVE') DESC, session_date LIMIT 1""", (SYMBOL, today),
+               ORDER BY (status='ACTIVE') DESC, session_date LIMIT 1""", (symbol, today),
         ).fetchone()
     if row:
         return Cycle(row["session_date"], row["expiry"], row["mode"], row["version"],
-                     row["realised_pnl"], json.loads(row["state_json"]), row["status"])
+                     row["realised_pnl"], json.loads(row["state_json"]), row["status"], row["symbol"])
     return None
 
 
-def has_active_cycle() -> bool:
-    with get_conn(read_only=True) as conn:
-        return conn.execute(
-            "SELECT 1 FROM conditional_premium_cycles WHERE symbol=? AND status='ACTIVE'", (SYMBOL,),
-        ).fetchone() is not None
+def scan_symbols(config: dict) -> list[str]:
+    """Include Paper routes and active cycles that still need quotes."""
+    try:
+        with get_conn(read_only=True) as conn:
+            active = {row["symbol"] for row in conn.execute(
+                "SELECT DISTINCT symbol FROM conditional_premium_cycles WHERE status='ACTIVE'"
+            )}
+    except Exception:
+        log.exception("Could not read active CPS cycles")
+        active = set()
+    return [symbol for symbol in CPS_SYMBOLS
+            if symbol in active or get_cps_execution_mode(config, symbol) == "paper"]
 
 
 def latest_status() -> dict[str, Any]:
+    cycles = []
     with get_conn(read_only=True) as conn:
-        row = conn.execute(
-            """SELECT * FROM conditional_premium_cycles WHERE symbol=?
-               ORDER BY (status='ACTIVE') DESC, session_date DESC LIMIT 1""", (SYMBOL,),
-        ).fetchone()
-    if not row:
-        return {}
-    state: State = json.loads(row["state_json"])
-    return {
-        "session_date": row["session_date"], "expiry": row["expiry"],
-        "status": row["status"], "mode": row["mode"], "reason": state["reason"],
-        "armed": state["armed"], "open_legs": len(state["positions"]),
-        "reconciling_order": state["intent"] is not None,
-        "realised_pnl": round(row["realised_pnl"], 2),
-    }
+        for symbol in CPS_SYMBOLS:
+            row = conn.execute(
+                """SELECT * FROM conditional_premium_cycles WHERE symbol=?
+                   ORDER BY (status='ACTIVE') DESC, session_date DESC LIMIT 1""", (symbol,),
+            ).fetchone()
+            if row:
+                state: State = json.loads(row["state_json"])
+                cycles.append({
+                    "symbol": symbol, "session_date": row["session_date"], "expiry": row["expiry"],
+                    "status": row["status"], "mode": row["mode"], "reason": state["reason"],
+                    "armed": state["armed"], "open_legs": len(state["positions"]),
+                    "reconciling_order": state["intent"] is not None,
+                    "realised_pnl": round(row["realised_pnl"], 2),
+                })
+    sensex_status = next((cycle for cycle in cycles if cycle["symbol"] == SYMBOL), {})
+    return {**sensex_status, "cycles": cycles}
 
 
 def _positive(value: object) -> float:
@@ -168,14 +183,14 @@ def _delta(quote: dict[str, Any]) -> float:
 Chain = dict[tuple[str, float], dict[str, Any]]
 
 
-def _wing(side: str, strike: float) -> float:
-    return strike + WIDTH if side == "CE" else strike - WIDTH
+def _wing(side: str, strike: float, width: int = WIDTH) -> float:
+    return strike + width if side == "CE" else strike - width
 
 
-def _select(chain: Chain, side: str, spot: float, outward_of: float | None = None) -> float | None:
+def _select(chain: Chain, side: str, spot: float, outward_of: float | None = None, *, width: int = WIDTH) -> float | None:
     eligible = []
     for (right, strike), quote in chain.items():
-        hedge = chain.get((side, _wing(side, strike)), {})
+        hedge = chain.get((side, _wing(side, strike, width)), {})
         delta = _delta(quote)
         direction = 1 if side == "CE" else -1
         if (right == side and (strike - spot) * direction > 0
@@ -190,10 +205,11 @@ def _pending(chain: Chain, side: str, strike: float) -> Pending:
     return {"short": strike, "limit": _positive(chain[(side, strike)].get("ltp")) * 1.5}
 
 
-def _start(today: str, expiry: str, mode: str, spot: float, scan: str, chain: Chain) -> Cycle | None:
+def _start(today: str, expiry: str, mode: str, spot: float, scan: str, chain: Chain, symbol: str = SYMBOL) -> Cycle | None:
     armed: dict[str, Pending] = {}
+    width = 6 * get_strike_step(symbol)
     for side in ("CE", "PE"):
-        strike = _select(chain, side, spot)
+        strike = _select(chain, side, spot, width=width)
         if strike is None:
             return None
         armed[side] = _pending(chain, side, strike)
@@ -208,19 +224,21 @@ def _start(today: str, expiry: str, mode: str, spot: float, scan: str, chain: Ch
             """INSERT OR IGNORE INTO conditional_premium_cycles
                (session_date, symbol, mode, expiry, status, updated_at, state_json)
                VALUES (?, ?, ?, ?, 'ACTIVE', ?, ?)""",
-            (today, SYMBOL, mode, expiry, scan, json.dumps(state, allow_nan=False)),
+            (today, symbol, mode, expiry, scan, json.dumps(state, allow_nan=False)),
         ).rowcount
-    return Cycle(today, expiry, mode, 0, 0.0, state) if inserted else None
+    return Cycle(today, expiry, mode, 0, 0.0, state, symbol=symbol) if inserted else None
 
 
 def _contract(cycle: Cycle, side: str, strike: float) -> Contract:
     if cycle.mode == "paper":
+        from src.engine.trade_plan import TICK_SIZES
+
         return {"side": side, "strike": strike, "name": f"{side}:{strike:g}",
-                "token": 0, "lot": LOT_SIZES[SYMBOL], "tick": 0.05}
+                "token": 0, "lot": LOT_SIZES[cycle.symbol], "tick": TICK_SIZES.get(cycle.symbol, 0.05)}
     from src.engine.symbol_resolver import resolve_instrument
 
-    data = resolve_instrument(SYMBOL, cycle.expiry, strike, side) or {}
-    if (data.get("name") != SYMBOL or data.get("expiry") != cycle.expiry or data.get("strike") != strike
+    data = resolve_instrument(cycle.symbol, cycle.expiry, strike, side) or {}
+    if (data.get("name") != cycle.symbol or data.get("expiry") != cycle.expiry or data.get("strike") != strike
             or data.get("instrument_type") != side or not data.get("tradingsymbol")
             or not _positive(data.get("instrument_token")) or not _positive(data.get("lot_size"))
             or not _positive(data.get("tick_size"))):
@@ -231,7 +249,7 @@ def _contract(cycle: Cycle, side: str, strike: float) -> Contract:
 
 def _spread(cycle: Cycle, side: str, strike: float, limit: float) -> list[Order]:
     short = _contract(cycle, side, strike)
-    hedge = _contract(cycle, side, _wing(side, strike))
+    hedge = _contract(cycle, side, _wing(side, strike, cycle.width))
     if short["lot"] != hedge["lot"]:
         raise RuntimeError("CPS lot sizes differ within the same expiry")
     minimum = round(math.ceil(limit / short["tick"] - 1e-9) * short["tick"], 8)
@@ -335,7 +353,7 @@ def _reconcile(kite: Any, cycle: Cycle, now: datetime) -> bool:
     quantity = abs(order["quantity"])
     broker_id = str(record.get("order_id") or "")
     if (not broker_id or (intent["order_id"] and broker_id != intent["order_id"])
-            or record.get("tag") != intent["tag"] or record.get("exchange") != EXCHANGE
+            or record.get("tag") != intent["tag"] or record.get("exchange") != get_kite_exchange(cycle.symbol)
             or record.get("tradingsymbol") != order["contract"]["name"] or record.get("product") != "NRML"
             or record.get("transaction_type") != ("BUY" if order["quantity"] > 0 else "SELL")
             or int(record.get("quantity") or 0) != quantity):
@@ -359,28 +377,29 @@ def _check_inventory(kite: Any, cycle: Cycle, orders: list[Order]) -> None:
     expected = {name: p["quantity"] for name, p in cycle.state["positions"].items()}
     touched = {o["contract"]["name"] for o in orders} | expected.keys()
     actual = {name: 0 for name in touched}
+    exchange = get_kite_exchange(cycle.symbol)
     for position in net:
         name = position.get("tradingsymbol")
-        if position.get("exchange") == EXCHANGE and name in touched:
+        if position.get("exchange") == exchange and name in touched:
             quantity = int(position["quantity"])
             if quantity and position.get("product") != "NRML":
                 raise RuntimeError(f"CPS found another product position on {name}")
             actual[name] += quantity
     if any(actual[name] != expected.get(name, 0) for name in touched):
         raise RuntimeError("CPS Kite inventory differs from the recorded strategy positions")
-    if any(record.get("exchange") == EXCHANGE and record.get("tradingsymbol") in touched
+    if any(record.get("exchange") == exchange and record.get("tradingsymbol") in touched
            and record.get("status") not in TERMINAL for record in _broker_orders(kite)):
         raise RuntimeError("CPS found a working broker order on a strategy contract")
 
 
-def _prices(kite: Any, orders: list[Order], now: datetime, chain: Chain) -> list[float]:
+def _prices(kite: Any, orders: list[Order], now: datetime, chain: Chain, symbol: str) -> list[float]:
     if kite is None:
         return [_positive(chain.get((o["contract"]["side"], o["contract"]["strike"]), {}).get(
             "ask" if o["quantity"] > 0 else "bid")) for o in orders]
     from src.engine.direct_kite_book_exit import closing_prices
 
     legs = [{
-        "exchange": EXCHANGE, "tradingsymbol": o["contract"]["name"], "instrument_token": o["contract"]["token"],
+        "exchange": get_kite_exchange(symbol), "tradingsymbol": o["contract"]["name"], "instrument_token": o["contract"]["token"],
         "side": "SELL" if o["quantity"] > 0 else "BUY", "quantity": abs(o["quantity"]), "exit_filled": 0,
     } for o in orders]
     if len({leg["tradingsymbol"] for leg in legs}) < len(legs):
@@ -389,21 +408,21 @@ def _prices(kite: Any, orders: list[Order], now: datetime, chain: Chain) -> list
     return [prices[o["contract"]["name"]] for o in orders]
 
 
-def _authorized(expiry: str, entry: bool) -> None:
+def _authorized(expiry: str, entry: bool, symbol: str) -> None:
     from src.engine.broker_gate import authorize_broker_execution
 
-    if entry and get_strategy_execution_mode("CPS", SYMBOL) != "broker":
+    if entry:
         raise RuntimeError("CPS Live entry disabled")
     auth = authorize_broker_execution(
-        SYMBOL, "ENTRY" if entry else "EXIT", {"expiry": expiry, "strategy": "CPS"},
+        symbol, "EXIT", {"expiry": expiry, "strategy": "CPS"},
         require_kill_switch_read=True,
     )
     if not auth.is_authorized or auth.is_shadow:
         raise RuntimeError(auth.reason)
 
 
-def _order_args(order: Order, price: float) -> dict[str, Any]:
-    return {"exchange": EXCHANGE, "tradingsymbol": order["contract"]["name"],
+def _order_args(order: Order, price: float, symbol: str) -> dict[str, Any]:
+    return {"exchange": get_kite_exchange(symbol), "tradingsymbol": order["contract"]["name"],
             "transaction_type": "BUY" if order["quantity"] > 0 else "SELL",
             "quantity": abs(order["quantity"]), "variety": "regular", "product": "NRML",
             "order_type": "LIMIT", "price": price}
@@ -422,9 +441,9 @@ def _advance(cycle: Cycle, kite: Any, now: datetime, chain: Chain, allow_entry: 
     while state["queue"]:
         order = state["queue"][0]
         if kite is not None:
-            _authorized(cycle.expiry, order["entry"])
+            _authorized(cycle.expiry, order["entry"], cycle.symbol)
             _check_inventory(kite, cycle, [order])
-        price = _prices(kite, [order], datetime.now(IST), chain)[0]
+        price = _prices(kite, [order], datetime.now(IST), chain, cycle.symbol)[0]
         if not price or price < order["minimum"] or (order["maximum"] and price > order["maximum"]):
             if order["entry"]:
                 _fill(cycle, order, 0, 0.0, now)
@@ -439,7 +458,7 @@ def _advance(cycle: Cycle, kite: Any, now: datetime, chain: Chain, allow_entry: 
             tag = "CPS" + uuid4().hex[:17]
             state["intent"] = {"order": order, "tag": tag, "order_id": ""}
             cycle.save()
-            order_id = kite.place_order(**_order_args(order, price), validity="IOC", tag=tag)
+            order_id = kite.place_order(**_order_args(order, price, cycle.symbol), validity="IOC", tag=tag)
             if order_id:
                 state["intent"]["order_id"] = str(order_id)
                 cycle.save()
@@ -456,23 +475,24 @@ def _preflight(
     cycle: Cycle, kite: Any, plan: list[Order], now: datetime, chain: Chain, risk_limit: float,
 ) -> bool:
     if kite is not None:
-        _authorized(cycle.expiry, True)
+        _authorized(cycle.expiry, True, cycle.symbol)
         _check_inventory(kite, cycle, plan)
-    prices = _prices(kite, plan, now, chain)
+    prices = _prices(kite, plan, now, chain, cycle.symbol)
     if any(not price or price < order["minimum"] for order, price in zip(plan, prices)):
         return False
     hedge, short = plan[-2:]
     credit = (short["minimum"] or prices[-1]) - prices[-2]
-    if not WIDTH * MIN_NET_CREDIT_FRACTION <= credit < WIDTH:
+    width = abs(short["contract"]["strike"] - hedge["contract"]["strike"])
+    if not width * MIN_NET_CREDIT_FRACTION <= credit < width:
         return False
     closing_pnl = sum(
         o["quantity"] * (cycle.state["positions"][o["contract"]["name"]]["average"] - price)
         for o, price in zip(plan[:-2], prices[:-2])
     )
-    if WIDTH * hedge["contract"]["lot"] - credit * hedge["contract"]["lot"] - cycle.realised - closing_pnl > risk_limit:
+    if (width - credit) * hedge["contract"]["lot"] - cycle.realised - closing_pnl > risk_limit:
         return False
     if kite is not None:
-        basket = [_order_args(o, o["minimum"] or p) for o, p in zip(plan, prices)]
+        basket = [_order_args(o, o["minimum"] or p, cycle.symbol) for o, p in zip(plan, prices)]
         margins = kite.basket_order_margins(basket, consider_positions=True)
         amounts = [_positive(margins.get(phase, {}).get("total")) for phase in ("initial", "final")]
         available = _positive(kite.margins("equity").get("net"))
@@ -497,7 +517,7 @@ def _evaluate(
             cycle.save()
             _advance(cycle, kite, now, chain, False)
             return
-        prices = _prices(kite, closing, now, chain)
+        prices = _prices(kite, closing, now, chain, cycle.symbol)
         if any(not price for price in prices):
             return
         pnl = cycle.realised + sum(
@@ -521,7 +541,7 @@ def _evaluate(
             delta = _delta(quote)
             if order["quantity"] <= 0 or side in state["rolled"] or delta < 0.35:
                 continue
-            replacement = _select(chain, side, spot, outward_of=strike)
+            replacement = _select(chain, side, spot, outward_of=strike, width=cycle.width)
             if replacement is None:
                 continue
             plan = _closing_orders(cycle, side) + _spread(cycle, side, replacement, 0.0)
@@ -537,9 +557,10 @@ def _evaluate(
         return
     first = state["first_fill_at"]
     if (first and state["armed"] and pending_mode == "dynamic" and not state["moved_pending"]
-            and abs(spot - state["anchor"]) >= 200 and (now - datetime.fromisoformat(first)).total_seconds() >= 900):
+            and abs(spot - state["anchor"]) >= 2 * get_strike_step(cycle.symbol)
+            and (now - datetime.fromisoformat(first)).total_seconds() >= 900):
         side = next(iter(state["armed"]))
-        strike = _select(chain, side, spot)
+        strike = _select(chain, side, spot, width=cycle.width)
         if strike is not None and strike != state["armed"][side]["short"]:
             state["armed"][side] = _pending(chain, side, strike)
             state["moved_pending"] = True
@@ -564,30 +585,33 @@ def _evaluate(
             return  # Reassess both sides on the next scan.
 
 
-def run_cycle(context: dict[str, Any] | None = None, fetched_at: str | datetime | None = None) -> None:
+def run_cycle(
+    context: dict[str, Any] | None = None, fetched_at: str | datetime | None = None, *, symbol: str = SYMBOL,
+) -> None:
     """Process a fresh scan, or manage existing Live risk with current broker quotes."""
-    if not _LOCK.acquire(blocking=False):
+    lock = _LOCKS.get(symbol)
+    if lock is None or not lock.acquire(blocking=False):
         return
     try:
-        _run_cycle(context or {}, fetched_at)
+        _run_cycle(context or {}, fetched_at, symbol=symbol)
     except Exception as error:
-        log.warning("CPS SENSEX did not advance: %s", error)
+        log.warning("CPS %s did not advance: %s", symbol, error)
     finally:
-        _LOCK.release()
+        lock.release()
 
 
-def _run_cycle(context: dict[str, Any], fetched_at: str | datetime | None) -> None:
+def _run_cycle(context: dict[str, Any], fetched_at: str | datetime | None, *, symbol: str = SYMBOL) -> None:
     from config.symbol_classes import is_market_open
     from src.engine.time_guards import is_trading_allowed_now
 
     now = datetime.now(IST)
-    if not is_market_open(SYMBOL, now):
+    if symbol not in CPS_SYMBOLS or not is_market_open(symbol, now):
         return
     today = now.date().isoformat()
     config = load_runtime_config()
-    enabled, _, pending_mode, rolls = get_cps_settings(config)
-    route = get_strategy_execution_mode("CPS", SYMBOL) if enabled else "off"
-    cycle = _load_cycle(today)
+    _, _, pending_mode, rolls = get_cps_settings(config, symbol)
+    route = get_cps_execution_mode(config, symbol)
+    cycle = _load_cycle(today, symbol)
     if (cycle is None and (route == "off" or fetched_at is None)) or (cycle and cycle.status == "CLOSED"):
         return
 
@@ -603,17 +627,15 @@ def _run_cycle(context: dict[str, Any], fetched_at: str | datetime | None) -> No
         if row.get("expiry") in (None, "", expiry)
     } if fresh and same_expiry else {}
     can_enter = bool(
-        chain and spot and (route == "paper" or not config.get("trading_paused", True)) and route != "off"
+        chain and spot and route == "paper"
         and now.time() < LAST_ENTRY and date.fromisoformat(expiry) > now.date()
-        and is_trading_allowed_now(SYMBOL, expiry)[0]
+        and is_trading_allowed_now(symbol, expiry)[0]
     )
     regime = str(context.get("market_regime") or "")
     range_entry = can_enter and regime == "RANGE"
     if cycle is None:
         if range_entry:
-            if route == "broker":
-                _authorized(expiry, True)
-            _start(today, expiry, route, spot, scan, chain)
+            _start(today, expiry, route, spot, scan, chain, symbol)
         return
 
     state = cycle.state
@@ -643,7 +665,7 @@ def _run_cycle(context: dict[str, Any], fetched_at: str | datetime | None) -> No
     kite = _broker(cycle) if cycle.mode == "broker" else None
     if state["intent"] or state["queue"] or state["flatten"]:
         resume_entry = bool(
-            route == cycle.mode and (route == "paper" or not config.get("trading_paused", True)) and state["plan_until"]
+            route == cycle.mode == "paper" and state["plan_until"]
             and now < datetime.fromisoformat(state["plan_until"]) and now.time() < LAST_ENTRY
         )
         _advance(cycle, kite, now, chain, resume_entry)

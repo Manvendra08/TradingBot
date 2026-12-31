@@ -30,6 +30,7 @@ from config.runtime_config import (
     get_scan_frequency_mcx,
     get_scan_frequency_minutes,
     get_scan_frequency_nse,
+    load_runtime_config,
 )
 from config.settings import FETCH_INTERVAL_MINUTES, WATCH_SYMBOLS
 from config.symbol_classes import get_symbol_class, is_market_open, market_window, MARKET_WINDOWS
@@ -1243,9 +1244,12 @@ def _guarded_run(class_key: str | None = None, force: bool = False) -> bool:
             log.warning("[scheduler] Scan lock active for %s (%s) — skipping duplicate concurrent scan", ck, today_date)
             return False
     try:
+        from src.engine.conditional_premium_strangle import scan_symbols as cps_scan_symbols
+
+        scan_universe = dict.fromkeys([*WATCH_SYMBOLS, *cps_scan_symbols(load_runtime_config())])
         symbols_to_check = [
             s
-            for s in WATCH_SYMBOLS
+            for s in scan_universe
             if (class_key is None or get_symbol_class(s) == class_key)
         ]
         if force:
