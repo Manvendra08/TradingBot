@@ -139,6 +139,9 @@ def validate_config_dict(config: dict) -> None:
         ids = config["direct_kite_standalone_exit_trade_ids"]
         if not isinstance(ids, list) or any(type(trade_id) is not int or trade_id <= 0 for trade_id in ids):
             raise ValueError("direct_kite_standalone_exit_trade_ids must be a list of positive trade IDs")
+    strategies = config.get("strategies")
+    if isinstance(strategies, dict) and "CPS" in strategies:
+        get_cps_settings(config)
     if "symbol_execution_targets" in config:
         targets = config["symbol_execution_targets"]
         if not isinstance(targets, dict):
@@ -146,6 +149,29 @@ def validate_config_dict(config: dict) -> None:
         for sym, mode in targets.items():
             if str(mode).lower().strip() not in VALID_SYMBOL_EXECUTION_TARGETS:
                 raise ValueError(f"Invalid symbol_execution_targets[{sym!r}]: {mode!r}")
+
+
+def get_cps_settings(config: dict) -> tuple[bool, str, str, bool]:
+    """Return SENSEX activation, route, pending mode and same-expiry rolls."""
+    strategies = config.get("strategies") or {}
+    raw = strategies.get("CPS", {})
+    if not isinstance(raw, dict):
+        raise ValueError("CPS settings must be an object")
+    symbols = raw.get("symbols", {})
+    routes = raw.get("symbol_execution_modes", {})
+    if not isinstance(symbols, dict) or not isinstance(routes, dict):
+        raise ValueError("CPS symbols and routes must be objects")
+    if (symbols.keys() | routes.keys()) - {"SENSEX"}:
+        raise ValueError("CPS currently supports SENSEX only")
+    enabled, active = raw.get("enabled", False), symbols.get("SENSEX", True)
+    rolls = raw.get("same_expiry_rolls", False)
+    if any(type(flag) is not bool for flag in (enabled, active, rolls)):
+        raise ValueError("CPS enable, symbol and roll settings must be boolean")
+    route = routes.get("SENSEX", "paper")
+    pending = raw.get("pending_mode", "static")
+    if route not in ("paper", "broker") or pending not in ("static", "dynamic"):
+        raise ValueError("CPS requires Paper or Live and Static or Dynamic")
+    return enabled and active, route, pending, rolls
 
 
 def load_runtime_config() -> dict:

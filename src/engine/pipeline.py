@@ -207,6 +207,8 @@ def _prefetch_symbol_data(symbol: str, fetched_at: str) -> dict:
     packet = {"symbol": symbol, "fetched_at": fetched_at, "start_time": time.time()}
     oc = run_with_deadline("option_chain", lambda: fetch_option_chain(symbol))
     packet["option_chain_result"] = oc
+    if symbol == "SENSEX":
+        packet["cps_chain_at"] = datetime.now(timezone.utc)
     if not oc.ok or not oc.data:
         return packet
 
@@ -297,6 +299,14 @@ def get_eligible_symbols(symbols: list[str] | None = None, is_test: bool = False
     configured_eligible = paper_symbols | live_symbols | target_symbols
     if not configured_eligible:
         configured_eligible = set(WATCH_SYMBOLS)
+    if "SENSEX" not in configured_eligible:
+        from src.engine.conditional_premium_strangle import has_active_cycle
+
+        try:
+            if has_active_cycle():
+                configured_eligible.add("SENSEX")
+        except Exception:
+            log.exception("Could not check for active Conditional Premium Strangle exposure")
 
     eligible_universe = [s for s in WATCH_SYMBOLS if s in configured_eligible]
     if not eligible_universe:
@@ -1220,6 +1230,11 @@ def _process_prefetched_symbol(packet: dict, is_test: bool = False) -> None:
         scan_context["regime"] = detected_regime
     except Exception:
         log.debug("%s: regime detection failed gracefully", symbol)
+
+    if symbol == "SENSEX" and not is_test:
+        from src.engine.conditional_premium_strangle import run_cycle
+
+        run_cycle(scan_context, packet.get("cps_chain_at") or fetched_at)
 
     exp_str = scan_context.get("expiry") or current_expiry_str
     if exp_str:

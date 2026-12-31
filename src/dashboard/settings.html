@@ -2242,6 +2242,41 @@
                     </div>
                 </div>
 
+                <div class="card" style="margin-bottom:24px" id="strategy-card-CPS">
+                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:16px">
+                        <div>
+                            <div class="card-title" style="margin-bottom:2px">Conditional Premium Strangle</div>
+                            <div style="font-size:11px; color:var(--text-dim)">Hedged SENSEX entries at 150% of the armed premium</div>
+                        </div>
+                        <label class="switch">
+                            <input type="checkbox" id="strat-CPS-enabled" aria-label="Enable Conditional Premium Strangle" onchange="onStrategyToggle('CPS')">
+                            <span class="slider"></span>
+                        </label>
+                    </div>
+                    <div id="strat-CPS-body" class="dormant">
+                        <div style="display:flex; flex-wrap:wrap; gap:16px; align-items:center">
+                            <label><input type="checkbox" id="strat-CPS-sensex" checked onchange="checkDirty()"> SENSEX</label>
+                            <label>Execution for SENSEX
+                                <select id="strat-CPS-sensex-mode" onchange="checkDirty()">
+                                    <option value="paper">Paper</option>
+                                    <option value="broker">Live</option>
+                                </select>
+                            </label>
+                            <label>Pending opposite leg
+                                <select id="strat-CPS-pending-mode" onchange="checkDirty()">
+                                    <option value="static">Static</option>
+                                    <option value="dynamic">Dynamic</option>
+                                </select>
+                            </label>
+                            <label><input type="checkbox" id="strat-CPS-rolls" onchange="checkDirty()"> Same-expiry rolls</label>
+                        </div>
+                        <p style="font-size:12px; color:var(--text-dim); margin:12px 0 0">
+                            Execution follows the SENSEX routing above. Live entries require the broker and expectancy gates to pass. Open positions keep their original mode for exits.
+                        </p>
+                    </div>
+                    <div id="strat-CPS-status" role="status" style="font-size:12px; margin-top:12px"></div>
+                </div>
+
                 <!-- STOCKFUT Strategy -->
                 <div class="card" style="margin-bottom:24px" id="strategy-card-STOCKFUT">
                     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:16px">
@@ -3217,6 +3252,33 @@
             set("strat-TFSS-atr-window", p.atr_trailing_window, 10);
             set("strat-TFSS-persist-req", p.persistence_scans_required, 3);
             set("strat-TFSS-persist-win", p.persistence_window, 5);
+            const cps = strategies.CPS || {};
+            document.getElementById("strat-CPS-enabled").checked = cps.enabled === true;
+            document.getElementById("strat-CPS-sensex").checked = cps.symbols?.SENSEX !== false;
+            document.getElementById("strat-CPS-sensex-mode").value = cps.symbol_execution_modes?.SENSEX === "broker" ? "broker" : "paper";
+            document.getElementById("strat-CPS-pending-mode").value = cps.pending_mode === "dynamic" ? "dynamic" : "static";
+            document.getElementById("strat-CPS-rolls").checked = cps.same_expiry_rolls === true;
+            onStrategyToggle("CPS");
+        }
+
+        async function refreshCpsStatus() {
+            const target = document.getElementById("strat-CPS-status");
+            try {
+                const response = await fetch("/api/settings/cps-status");
+                if (!response.ok) throw new Error("Status unavailable");
+                const state = await response.json();
+                if (!state.session_date) {
+                    target.textContent = "No strategy cycle recorded";
+                    return;
+                }
+                const pending = Object.entries(state.armed).map(([side, entry]) =>
+                    `${side} ${entry.short} at ${entry.limit.toFixed(2)}`).join(", ");
+                const mode = state.mode === "broker" ? "Live" : "Paper";
+                target.textContent = `${state.session_date} · ${mode} · ${state.status} · ${state.open_legs} open legs · ${state.reason}` +
+                    (pending ? ` · Pending ${pending}` : "") + (state.reconciling_order ? " · Awaiting Kite order reconciliation" : "");
+            } catch {
+                target.textContent = "Strategy status unavailable";
+            }
         }
 
         function collectStrategySettings() {
@@ -3229,6 +3291,13 @@
                     symbols: collectStrategySymbols(sid),
                 };
             });
+            out.CPS = {
+                enabled: document.getElementById("strat-CPS-enabled").checked,
+                symbols: { SENSEX: document.getElementById("strat-CPS-sensex").checked },
+                symbol_execution_modes: { SENSEX: document.getElementById("strat-CPS-sensex-mode").value },
+                pending_mode: document.getElementById("strat-CPS-pending-mode").value,
+                same_expiry_rolls: document.getElementById("strat-CPS-rolls").checked,
+            };
             // TFSS extra params
             out["TFSS"].params = {
                 delta_entry_band: [parseFloat(document.getElementById("strat-TFSS-delta-min")?.value || 0.16), parseFloat(document.getElementById("strat-TFSS-delta-max")?.value || 0.20)],
@@ -3744,6 +3813,7 @@
                         },
                     };
                     loadStrategySettings(_savedStrategies);
+                    refreshCpsStatus();
                     fetchDecisionMatrix();
 
                     const shadowCheckbox =
@@ -4207,6 +4277,7 @@
                     _clearTradingPauseOnSave = false;
                     _savedStrategies = updated.strategies;
                     _savedSymbolTargets = updated.symbol_execution_targets;
+                    refreshCpsStatus();
                     updateSafetyZoneUI(
                         document.getElementById("sett-shadow-mode").checked,
                         document.getElementById("sett-broker-disabled")?.checked || false,

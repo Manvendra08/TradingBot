@@ -90,6 +90,17 @@ def authorize_broker_execution(
                     is_authorized=False, is_shadow=False, symbol=symbol, operation=operation,
                     reason="Underlying reserved by a confirmed Direct Kite book", config_snapshot=config,
                 )
+            if (operation == "ENTRY" and symbol == "SENSEX"
+                    and (scan_context or {}).get("strategy") != "CPS"
+                    and conn.execute("SELECT 1 FROM sqlite_master WHERE name='conditional_premium_cycles'").fetchone()
+                    and conn.execute(
+                        """SELECT 1 FROM conditional_premium_cycles
+                           WHERE symbol=? AND mode='broker' AND status='ACTIVE'""", (symbol,),
+                    ).fetchone()):
+                return ExecutionAuthorization(
+                    is_authorized=False, is_shadow=False, symbol=symbol, operation=operation,
+                    reason="SENSEX reserved by an active Conditional Premium Strangle", config_snapshot=config,
+                )
     except Exception as e:
         log.warning("[broker-gate] Could not check broker_configs kill_switch: %s", e)
         if not is_protective_op or require_kill_switch_read:
@@ -239,7 +250,13 @@ def authorize_broker_execution(
                 ).fetchone()
                 stockfut_realized = float(r3["total"]) if r3 else 0.0
 
-                total_realized_loss = single_realized + multileg_realized + stockfut_realized
+                cps_realised = 0.0
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE name='conditional_premium_cycles'").fetchone():
+                    cps_realised = float(conn.execute(
+                        """SELECT COALESCE(SUM(realised_pnl), 0) AS total FROM conditional_premium_cycles
+                           WHERE mode='broker' AND session_date=?""", (now_ist.date().isoformat(),),
+                    ).fetchone()["total"])
+                total_realized_loss = single_realized + multileg_realized + stockfut_realized + cps_realised
 
                 if total_realized_loss <= -abs(max_daily_loss):
                     log.critical(

@@ -10,7 +10,7 @@ from typing import Callable, Optional
 import logging
 from datetime import datetime
 import pytz
-from config.runtime_config import get_symbol_execution_target, load_runtime_config
+from config.runtime_config import get_cps_settings, get_symbol_execution_target, load_runtime_config
 
 log = logging.getLogger(__name__)
 
@@ -22,6 +22,7 @@ DEFAULT_STRATEGIES = {
     "TFSS": { "enabled": False, "execution_mode": "both", "ai_mode": "advisory", "symbols": {} },
     "NG_PARITY": { "enabled": True, "execution_mode": "both", "ai_mode": "boost_only", "symbols": {} },
     "STOCKFUT": { "enabled": True, "execution_mode": "both", "ai_mode": "advisory", "symbols": {} },
+    "CPS": {"enabled": False, "symbols": {"SENSEX": True}, "symbol_execution_modes": {"SENSEX": "paper"}},
 }
 
 _CREDIT_STRUCTURES = frozenset({"BULL_PUT_SPREAD", "BEAR_CALL_SPREAD", "IRON_CONDOR", "JADE_LIZARD"})
@@ -29,6 +30,8 @@ _CREDIT_STRUCTURES = frozenset({"BULL_PUT_SPREAD", "BEAR_CALL_SPREAD", "IRON_CON
 
 def focused_entry_allowed(sid: str, symbol: str, config: dict, structure: str | None = None) -> bool:
     """Restrict new entries to the configured core and bounded event strategy."""
+    if sid.upper() == "CPS":
+        return symbol.upper() == "SENSEX" and get_cps_settings(config)[0]
     if not config.get("focused_strategy_entries", True):
         return True
     sid = sid.upper()
@@ -62,6 +65,12 @@ def _symbol_enabled_for_strategy(strat_conf: dict, sid: str, symbol: str) -> boo
 def get_strategy_execution_mode(sid: str, symbol: str | None = None) -> str:
     """Returns effective execution mode ('both', 'paper', 'broker', or 'off') for a strategy (and optional symbol)."""
     config = load_runtime_config()
+    if sid == "CPS":
+        enabled, mode, _, _ = get_cps_settings(config)
+        if not enabled or (symbol and symbol.upper() != "SENSEX"):
+            return "off"
+        target = get_symbol_execution_target("SENSEX", config)
+        return mode if target in ("both", mode) else "off"
     strategies = config.get("strategies", DEFAULT_STRATEGIES)
     strat_conf = strategies.get(sid, {})
     strat_mode = _normalize_exec_mode(strat_conf.get("execution_mode", "both"))
@@ -172,6 +181,8 @@ def active_strategies_for(symbol: str, target: Optional[str] = None) -> list[str
         return active_ng
 
     active = []
+    if symbol == "SENSEX" and get_strategy_execution_mode("CPS", symbol) != "off" and _matches_target("CPS"):
+        active.append("CPS")
     for sid in ["CORE", "TIMEFRAME", "TFSS", "MULTILEG"]:
         strat_conf = strategies.get(sid, {})
         if not strat_conf.get("enabled", False):

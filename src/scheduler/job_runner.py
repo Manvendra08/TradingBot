@@ -2135,6 +2135,7 @@ def start_scheduler(immediate: bool = False):
     _last_eia_retry_ts = 0.0
     _last_ff_warm_ts = 0.0
     last_ng_exit_check = 0.0
+    last_cps_check = 0.0
     _sent_market_closed_date = None
     _last_holiday_sync_date = None
     _last_weather_fetch_times: dict[str, float] = {}  # hour_key → last_ts
@@ -2892,6 +2893,13 @@ def start_scheduler(immediate: bool = False):
                 threading.Thread(
                     target=_run_autopsy, daemon=True, name="autopsy-writer"
                 ).start()
+
+            # Reconcile IOC orders and check CPS stops even without a fresh option-chain scan.
+            if time.time() - last_cps_check >= 30:
+                last_cps_check = time.time()
+                from src.engine.conditional_premium_strangle import run_cycle
+
+                threading.Thread(target=run_cycle, daemon=True, name="cps-position-check").start()
 
             # 7. Live Positions & Natural Gas Exit Check Loop (Runs every 900 seconds)
             if time.time() - last_ng_exit_check >= 900:

@@ -1093,6 +1093,18 @@ _MIGRATIONS = [
         updated_at TEXT NOT NULL,
         PRIMARY KEY (book, symbol)
     )"""),
+    ("M190_create_conditional_premium_cycles", """CREATE TABLE IF NOT EXISTS conditional_premium_cycles (
+        session_date TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        mode TEXT NOT NULL CHECK (mode IN ('paper', 'broker')),
+        expiry TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('ACTIVE', 'CLOSED')),
+        version INTEGER NOT NULL DEFAULT 0,
+        realised_pnl REAL NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        state_json TEXT NOT NULL,
+        PRIMARY KEY (session_date, symbol)
+    )"""),
 ]
 
 

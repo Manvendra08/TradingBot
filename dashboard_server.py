@@ -3024,8 +3024,18 @@ async def post_settings(data: dict):
 
     # Partial-merge persist: replacing the whole file would silently DROP every
     # key absent from the request body (irreversible settings wipe).
-    update_runtime_config(data)
+    try:
+        update_runtime_config(data)
+    except (TypeError, ValueError) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
     return {"status": "SUCCESS", "message": "Runtime settings updated successfully"}
+
+
+@app.get("/api/settings/cps-status", dependencies=[Depends(authenticate)])
+def get_cps_status():
+    from src.engine.conditional_premium_strangle import latest_status
+
+    return latest_status()
 
 
 @app.get("/api/decision_matrix", dependencies=[Depends(authenticate)])
