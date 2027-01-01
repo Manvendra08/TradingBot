@@ -2559,11 +2559,11 @@ def _attempt_new_live_entry(
                     sl_trigger = round(real_entry_premium * (1.0 + leg_sl_pct), 2)
                     sl_limit = round(sl_trigger * 1.05, 2)
 
-                    target_pct = min(max(float(getattr(verdict, "profit_target_pct", 0.6) or 0.6), 0.2), 0.8)
                     t_size = float(resolved.get("tick_size") or 0.05)
-                    target_trigger = max(round(real_entry_premium * (1.0 - target_pct), 2), t_size)
-                    target_limit = max(round(target_trigger * 0.98, 2), t_size)
 
+                    # SL-only single-trigger GTT on multi-leg short legs: never place per-leg
+                    # profit-target OCO GTTs that leg out of one side of an Iron Condor / spread.
+                    # Book-level profit target is closed together by exit_evaluator.
                     gtt_order_id = place_kite_gtt(
                         kite=kite,
                         symbol=symbol,
@@ -2571,19 +2571,18 @@ def _attempt_new_live_entry(
                         tradingsymbol=resolved["tradingsymbol"],
                         transaction_type="BUY",
                         quantity=quantity,
-                        trigger_values=[target_trigger, sl_trigger],
-                        limit_prices=[target_limit, sl_limit],
+                        trigger_values=[sl_trigger],
+                        limit_prices=[sl_limit],
                         last_price=real_entry_premium,
                         shadow_mode=shadow_mode,
                         tick_size=t_size,
                     )
                     log.info(
-                        "[multileg-live] %s: leg %d GTT stop-loss placed — GTT ID: %s (SL: ₹%.2f, Target: ₹%.2f)",
+                        "[multileg-live] %s: leg %d SL-only GTT placed — GTT ID: %s (SL: ₹%.2f; target managed at book level)",
                         symbol,
                         i + 1,
                         gtt_order_id,
                         sl_trigger,
-                        target_trigger,
                     )
                 except Exception as gtt_exc:
                     log.error(
