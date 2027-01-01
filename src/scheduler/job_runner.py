@@ -2368,6 +2368,13 @@ def start_scheduler(immediate: bool = False):
         target=_friday_exit_watchdog, daemon=True, name="friday-exit-watchdog"
     ).start()
 
+    cps_monitor_stop = threading.Event()
+    try:
+        from src.engine.cps_monitor import start_monitor
+        start_monitor(cps_monitor_stop)
+    except Exception:
+        log.exception("[scheduler] Failed to start CPS quote monitor")
+
     try:
         while True:
             now_ts = time.time()
@@ -3053,4 +3060,6 @@ def start_scheduler(immediate: bool = False):
                 log.info("[scheduler] Stock Futures APScheduler shut down")
         except Exception:
             pass
-        log.info("Scheduler stopped")
+    finally:
+        cps_monitor_stop.set()
+    log.info("Scheduler stopped")

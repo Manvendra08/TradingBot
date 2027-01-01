@@ -19,7 +19,8 @@ from src.models.schema import get_conn
 log = logging.getLogger(__name__)
 SYMBOL = "SENSEX"
 WIDTH = 6 * get_strike_step(SYMBOL)
-MIN_NET_CREDIT_FRACTION = 0.22
+MIN_NET_CREDIT_FRACTION = 0.30
+FIRST_ENTRY = time(9, 20)
 LAST_ENTRY = time(14, 40)
 FLATTEN_AT = time(15, 10)
 TERMINAL = {"COMPLETE", "CANCELLED", "REJECTED"}
@@ -195,9 +196,9 @@ def _select(chain: Chain, side: str, spot: float, outward_of: float | None = Non
         direction = 1 if side == "CE" else -1
         if (right == side and (strike - spot) * direction > 0
                 and (outward_of is None or (strike - outward_of) * direction > 0)
-                and 0.15 <= delta <= 0.20 and _positive(quote.get("ltp"))
+                and 0.25 <= delta <= 0.30 and _positive(quote.get("ltp"))
                 and _positive(quote.get("bid")) and _positive(hedge.get("ask"))):
-            eligible.append((abs(delta - 0.175), strike))
+            eligible.append((abs(delta - 0.275), strike))
     return min(eligible)[1] if eligible else None
 
 
@@ -440,6 +441,12 @@ def _advance(cycle: Cycle, kite: Any, now: datetime, chain: Chain, allow_entry: 
         cycle.save()
     while state["queue"]:
         order = state["queue"][0]
+        if order["entry"] and order["quantity"] < 0:
+            contract = order["contract"]
+            delta = _delta(chain.get((contract["side"], contract["strike"]), {}))
+            if not 0.25 <= delta <= 0.30:
+                _fill(cycle, order, 0, 0.0, now)
+                break
         if kite is not None:
             _authorized(cycle.expiry, order["entry"], cycle.symbol)
             _check_inventory(kite, cycle, [order])
@@ -526,7 +533,7 @@ def _evaluate(
         )
         credit = sum(state["credits"].values())
         if credit and (pnl <= -min(risk_limit, 0.5 * credit)
-                       or pnl >= credit * (0.4 if len(state["credits"]) == 2 else 0.5)):
+                       or pnl >= credit * (0.4 if len(state["credits"]) == 2 else 0.35)):
             _flatten(cycle, "Strategy stop or profit target")
             cycle.save()
             _advance(cycle, kite, now, chain, False)
@@ -571,7 +578,7 @@ def _evaluate(
         strike, minimum = pending["short"], pending["limit"]
         quote = chain.get((side, strike), {})
         delta = _delta(quote)
-        if (_positive(quote.get("bid")) < minimum or not 0 < delta <= 0.32
+        if (_positive(quote.get("bid")) < minimum or not 0.25 <= delta <= 0.30
                 or (side == "CE" and strike <= spot) or (side == "PE" and strike >= spot)):
             continue
         plan = _spread(cycle, side, strike, minimum)
@@ -625,11 +632,11 @@ def _run_cycle(context: dict[str, Any], fetched_at: str | datetime | None, *, sy
         (str(row.get("option_type")), _positive(row.get("strike"))): row
         for row in context.get("current_expiry_option_rows", [])
         if row.get("expiry") in (None, "", expiry)
-    } if fresh and same_expiry else {}
+    } if fresh and same_expiry and context.get("cps_fresh_monitor") is True else {}
     can_enter = bool(
         chain and spot and route == "paper"
-        and now.time() < LAST_ENTRY and date.fromisoformat(expiry) > now.date()
-        and is_trading_allowed_now(symbol, expiry)[0]
+        and FIRST_ENTRY <= now.time() < LAST_ENTRY and date.fromisoformat(expiry) > now.date()
+        and is_trading_allowed_now(symbol, expiry, skip_opening_noise=True)[0]
     )
     regime = str(context.get("market_regime") or "")
     range_entry = can_enter and regime == "RANGE"
@@ -665,7 +672,7 @@ def _run_cycle(context: dict[str, Any], fetched_at: str | datetime | None, *, sy
     kite = _broker(cycle) if cycle.mode == "broker" else None
     if state["intent"] or state["queue"] or state["flatten"]:
         resume_entry = bool(
-            route == cycle.mode == "paper" and state["plan_until"]
+            can_enter and route == cycle.mode == "paper" and state["plan_until"]
             and now < datetime.fromisoformat(state["plan_until"]) and now.time() < LAST_ENTRY
         )
         _advance(cycle, kite, now, chain, resume_entry)

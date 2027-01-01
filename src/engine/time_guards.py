@@ -290,7 +290,7 @@ def _parse_expiry_date(expiry_str: str | None) -> "date | None":
     return None
 
 
-def is_trading_allowed_now(symbol: str, expiry_str: str | None = None, operation: str = "ENTRY") -> tuple[bool, str]:
+def is_trading_allowed_now(symbol: str, expiry_str: str | None = None, operation: str = "ENTRY", *, skip_opening_noise: bool = False) -> tuple[bool, str]:
     """Return ``(allowed, reason)``.
 
     ``allowed=True``  — no guard is active; action may proceed.
@@ -331,7 +331,7 @@ def is_trading_allowed_now(symbol: str, expiry_str: str | None = None, operation
                 return False, "CME early close — no NYMEX price discovery after 17:30 IST"
 
         # ── Window 1: Opening auction noise (NSE/BSE 09:15–09:30, MCX 09:00–09:15 IST) ───
-        if operation != "EXIT":
+        if operation != "EXIT" and not skip_opening_noise:
             if not is_mcx and (h, m) >= (9, 15) and (h, m) < (9, 30):
                 return False, "Opening auction noise window (09:15–09:30 IST)"
             if is_mcx and (h, m) >= (9, 0) and (h, m) < (9, 15):
