@@ -1105,6 +1105,33 @@ _MIGRATIONS = [
         state_json TEXT NOT NULL,
         PRIMARY KEY (session_date, symbol)
     )"""),
+    ("M191_stockfut_watchlist_token", "ALTER TABLE stockfut_watchlist ADD COLUMN instrument_token INTEGER"),
+    ("M192_stockfut_rejections", """CREATE TABLE IF NOT EXISTS stockfut_rejections (
+        id INTEGER PRIMARY KEY,
+        watchlist_id INTEGER NOT NULL,
+        window TEXT NOT NULL,
+        rejected_at TEXT NOT NULL,
+        status TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        track_until TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        UNIQUE (watchlist_id, window)
+    )"""),
+    ("M193_stockfut_audit_daily", """CREATE TABLE IF NOT EXISTS stockfut_audit_daily (
+        tradingsymbol TEXT NOT NULL,
+        expiry TEXT NOT NULL,
+        session_date TEXT NOT NULL,
+        instrument_token INTEGER NOT NULL,
+        low REAL NOT NULL,
+        high REAL NOT NULL,
+        PRIMARY KEY (tradingsymbol, expiry, session_date)
+    )"""),
+    ("M194_stockfut_audit_evidence", """CREATE TABLE IF NOT EXISTS stockfut_audit_evidence (
+        rejection_id INTEGER NOT NULL REFERENCES stockfut_rejections(id),
+        session_date TEXT NOT NULL,
+        evidence_json TEXT NOT NULL,
+        PRIMARY KEY (rejection_id, session_date)
+    )"""),
 ]
 
 
@@ -3448,6 +3475,7 @@ def execute_multi_leg_adjustment(
     exit_premium: float,
     new_leg: dict,
     new_net_premium: float | None = None,
+    close_exit_order_id: str | None = None,
 ) -> bool:
     """Atomically roll/adjust a leg in a multi-leg book in a single WAL transaction."""
     from datetime import datetime, timezone
@@ -3473,15 +3501,22 @@ def execute_multi_leg_adjustment(
         trade_dict = dict(trade)
 
         # 1. Close tested leg (verify rowcount so missing/already-closed leg aborts atomically)
-        close_cur = conn.execute(
-            "UPDATE multi_leg_legs SET status='CLOSED', closed_at=?, exit_premium=?, exit_reason=? WHERE id=? AND trade_id=? AND status='OPEN'",
-            (now_iso, float(exit_premium), f"AI_ADJUST_ROLL_TO_{new_leg.get('strike')}_{new_leg.get('option_type')}", close_leg_id, trade_id)
-        )
+        close_reason = f"AI_ADJUST_ROLL_TO_{new_leg.get('strike')}_{new_leg.get('option_type')}"
+        if close_exit_order_id is not None:
+            close_cur = conn.execute(
+                "UPDATE multi_leg_legs SET status='CLOSED', closed_at=?, exit_premium=?, exit_reason=?, exit_order_id=? WHERE id=? AND trade_id=? AND status='OPEN'",
+                (now_iso, float(exit_premium), close_reason, str(close_exit_order_id), close_leg_id, trade_id)
+            )
+        else:
+            close_cur = conn.execute(
+                "UPDATE multi_leg_legs SET status='CLOSED', closed_at=?, exit_premium=?, exit_reason=? WHERE id=? AND trade_id=? AND status='OPEN'",
+                (now_iso, float(exit_premium), close_reason, close_leg_id, trade_id)
+            )
         if close_cur.rowcount == 0:
             log.warning("execute_multi_leg_adjustment: target leg %s not open for book %s", close_leg_id, book_id)
             return False
 
-        # 2. Insert new replacement leg with full metadata
+        # 2. Insert new replacement leg with full metadata (including gtt_order_id for live SL tracking)
         new_leg_dict["trade_id"] = trade_id
         new_leg_dict.setdefault("exit_premium", 0.0)
         new_leg_dict.setdefault("theta", 0.0)
@@ -3491,6 +3526,7 @@ def execute_multi_leg_adjustment(
         new_leg_dict.setdefault("closed_at", None)
         new_leg_dict.setdefault("exit_reason", None)
         new_leg_dict.setdefault("broker_order_id", None)
+        new_leg_dict.setdefault("gtt_order_id", None)
         new_leg_dict.setdefault("book_id", book_id)
         new_leg_dict.setdefault("expiry", trade_dict.get("expiry"))
         new_leg_dict.setdefault("current_premium", new_leg_dict.get("entry_premium"))
@@ -3502,11 +3538,11 @@ def execute_multi_leg_adjustment(
             INSERT INTO multi_leg_legs
                 (trade_id, side, lots, strike, option_type, entry_premium, exit_premium,
                  delta, theta, vega, iv, rationale, status, closed_at, exit_reason, broker_order_id,
-                 book_id, expiry, trade_mode, current_premium, snapshot_id)
+                 gtt_order_id, book_id, expiry, trade_mode, current_premium, snapshot_id)
             VALUES
                 (:trade_id, :side, :lots, :strike, :option_type, :entry_premium, :exit_premium,
                  :delta, :theta, :vega, :iv, :rationale, :status, :closed_at, :exit_reason, :broker_order_id,
-                 :book_id, :expiry, :trade_mode, :current_premium, :snapshot_id)
+                 :gtt_order_id, :book_id, :expiry, :trade_mode, :current_premium, :snapshot_id)
         """
         conn.execute(leg_sql, new_leg_dict)
 
@@ -4503,7 +4539,8 @@ def insert_stockfut_watchlist(row: dict) -> int:
                         snapshot_id = ?,
                         status = ?,
                         atr = ?,
-                        regime = ?
+                        regime = ?,
+                        instrument_token = ?
                     WHERE id = ?
                     """,
                     (
@@ -4524,6 +4561,7 @@ def insert_stockfut_watchlist(row: dict) -> int:
                         row.get("status", "ARMED"),
                         float(row["atr"]) if row.get("atr") else None,
                         row.get("regime", "NEUTRAL"),
+                        row.get("instrument_token"),
                         row_id,
                     ),
                 )
@@ -4534,8 +4572,8 @@ def insert_stockfut_watchlist(row: dict) -> int:
                 INSERT INTO stockfut_watchlist (
                     scan_date, scan_time, symbol, tradingsymbol, expiry,
                     side, bias, score, planned_entry, sl, t1, t2, lots,
-                    lot_size, r_multiple, status, skip_reason, snapshot_id, atr, regime
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    lot_size, r_multiple, status, skip_reason, snapshot_id, atr, regime, instrument_token
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     row["scan_date"],
@@ -4558,6 +4596,7 @@ def insert_stockfut_watchlist(row: dict) -> int:
                     row.get("snapshot_id"),
                     float(row["atr"]) if row.get("atr") else None,
                     row.get("regime", "NEUTRAL"),
+                    row.get("instrument_token"),
                 ),
             )
             return int(cursor.lastrowid)
@@ -4632,13 +4671,26 @@ def get_stockfut_watchlist_history(limit: int = 100, status_filter: str | None =
         return [dict(r) for r in rows]
 
 
-def update_stockfut_watchlist_status(watchlist_id: int, status: str, skip_reason: str | None = None) -> None:
-    """Update the status of a watchlist row."""
+def update_stockfut_watchlist_status(
+    watchlist_id: int, status: str, skip_reason: str | None = None, *, rejection: dict | None = None
+) -> None:
+    """Update a watchlist row and journal its rejection in the same transaction."""
     with get_conn() as conn:
-        conn.execute(
+        cursor = conn.execute(
             "UPDATE stockfut_watchlist SET status = ?, skip_reason = ? WHERE id = ?",
             (status, skip_reason, watchlist_id),
         )
+        if rejection is not None and cursor.rowcount:
+            conn.execute(
+                """
+                INSERT INTO stockfut_rejections
+                    (watchlist_id, window, rejected_at, status, reason, track_until, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(watchlist_id, window) DO NOTHING
+                """,
+                (watchlist_id, rejection["window"], rejection["rejected_at"], status,
+                 rejection["reason"], rejection["track_until"], json.dumps(rejection["payload"], default=str)),
+            )
 
 
 def log_stockfut_decision(kind: str, symbol: str, payload: dict, snapshot_id: str | None = None) -> None:

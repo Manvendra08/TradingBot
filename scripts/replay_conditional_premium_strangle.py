@@ -15,6 +15,7 @@ from typing import Any
 from unittest.mock import patch
 
 from config import holidays
+from config.runtime_config import CPS_SYMBOLS
 from config.settings import IST
 from src.engine import conditional_premium_strangle as cps
 from src.engine import event_shock, regime_detector, strategy_registry, time_guards
@@ -33,11 +34,11 @@ def _live_forbidden(*_args: Any, **_kwargs: Any) -> None:
     raise AssertionError("Paper replay reached a Live execution path")
 
 
-def _snapshots(source: sqlite3.Connection) -> list[tuple[datetime, dict[str, Any]]]:
+def _snapshots(source: sqlite3.Connection, symbol: str) -> list[tuple[datetime, dict[str, Any]]]:
     rows = source.execute(
         """SELECT fetched_at, expiry, strike, option_type, ltp, delta, bid, ask, underlying_price
            FROM option_chain_snapshots WHERE symbol=?
-           ORDER BY fetched_at, expiry, strike, option_type, id""", (cps.SYMBOL,),
+           ORDER BY fetched_at, expiry, strike, option_type, id""", (symbol,),
     )
     result = []
     for fetched_at, records in groupby(rows, key=lambda row: row["fetched_at"]):
@@ -53,9 +54,9 @@ def _snapshots(source: sqlite3.Connection) -> list[tuple[datetime, dict[str, Any
         selected = [dict(row) for row in contracts if row["expiry"] == expiry]
         spots = {float(row["underlying_price"]) for row in selected if cps._positive(row["underlying_price"])}
         if len(spots) != 1:
-            raise ValueError(f"Missing or conflicting SENSEX spot at {fetched_at}")
+            raise ValueError(f"Missing or conflicting {symbol} spot at {fetched_at}")
         if len(selected) != len({(row["option_type"], row["strike"]) for row in selected}):
-            raise ValueError(f"Duplicate option quotes at {fetched_at}")
+            raise ValueError(f"Duplicate {symbol} option quotes at {fetched_at}")
         result.append((stamp, {"current_expiry": expiry, "current_expiry_option_rows": selected,
                                "underlying_price": spots.pop()}))
     result.sort(key=lambda item: item[0])
@@ -63,12 +64,12 @@ def _snapshots(source: sqlite3.Connection) -> list[tuple[datetime, dict[str, Any
 
 
 def _asof_regimes(
-    source: sqlite3.Connection, snapshots: list[tuple[datetime, dict[str, Any]]],
+    source: sqlite3.Connection, snapshots: list[tuple[datetime, dict[str, Any]]], symbol: str,
 ) -> dict[datetime, str]:
     prior = sorted((
         (datetime.fromisoformat(row["fetched_at"]), tuple(row)) for row in source.execute(
             """SELECT fetched_at, verdict_label, underlying, confidence FROM scan_summaries
-               WHERE symbol=? AND (is_fallback IS NULL OR is_fallback=0)""", (cps.SYMBOL,),
+               WHERE symbol=? AND (is_fallback IS NULL OR is_fallback=0)""", (symbol,),
         )
     ), key=lambda item: item[0])
     result: dict[datetime, str] = {}
@@ -89,24 +90,25 @@ def _asof_regimes(
                 while cursor < len(prior) and prior[cursor][0] < stamp:
                     _, (raw_at, label, spot, confidence) = prior[cursor]
                     history.execute("INSERT INTO scan_summaries VALUES (?, ?, ?, ?, ?, 0)",
-                                    (raw_at, label, spot, confidence, cps.SYMBOL))
+                                    (raw_at, label, spot, confidence, symbol))
                     cursor += 1
                 ReplayClock.current = stamp
-                result[stamp] = regime_detector.detect_market_regime(cps.SYMBOL)
+                result[stamp] = regime_detector.detect_market_regime(symbol)
     return result
 
 
 def _variant(
     snapshots: list[tuple[datetime, dict[str, Any]]], regimes: dict[datetime, str],
     pending_mode: str, rolls: bool, loss_limit: float, min_credit_fraction: float,
+    symbol: str,
 ) -> dict[str, Any]:
     config = {
         "strategies": {"CPS": {
-            "enabled": True, "symbols": {cps.SYMBOL: True},
-            "symbol_execution_modes": {cps.SYMBOL: "paper"},
+            "enabled": True, "symbols": {symbol: True},
+            "symbol_execution_modes": {symbol: "paper"},
             "pending_mode": pending_mode, "same_expiry_rolls": rolls,
         }},
-        "symbol_execution_targets": {cps.SYMBOL: "paper"},
+        "symbol_execution_targets": {symbol: "paper"},
         "live_broker_disabled": True, "live_shadow_mode": True, "trading_paused": True,
         "live_max_daily_loss_rupees": loss_limit,
     }
@@ -139,7 +141,7 @@ def _variant(
             for stamp, context in snapshots:
                 ReplayClock.current = stamp
                 session = stamp.date().isoformat()
-                prev = cps._load_cycle(session)
+                prev = cps._load_cycle(session, symbol)
                 if prev and prev.status == "ACTIVE" and stamp.time() < cps.LAST_ENTRY:
                     for side, limit in prev.state["armed"].items():
                         for row in context["current_expiry_option_rows"]:
@@ -148,17 +150,17 @@ def _variant(
                             ):
                                 ratios = peak_trigger.setdefault(session, {})
                                 ratios[side] = max(ratios.get(side, 0), cps._positive(row["bid"]) / limit["limit"])
-                cps._run_cycle({**context, "market_regime": regimes[stamp]}, stamp)
+                cps._run_cycle({**context, "market_regime": regimes[stamp]}, stamp, symbol=symbol)
                 if prev is None:
-                    started = cps._load_cycle(session)
+                    started = cps._load_cycle(session, symbol)
                     if started:
                         arming[session] = {"at": stamp.isoformat(), "limits": started.state["armed"]}
         results = []
-        for row in journal.execute("SELECT * FROM conditional_premium_cycles ORDER BY session_date"):
+        for row in journal.execute("SELECT * FROM conditional_premium_cycles ORDER BY symbol, session_date"):
             state = json.loads(row["state_json"])
             session = row["session_date"]
             results.append({
-                "session": session, "expiry": row["expiry"], "status": row["status"],
+                "symbol": symbol, "session": session, "expiry": row["expiry"], "status": row["status"],
                 "arming": arming.get(session), "end_reason": state["reason"],
                 "entry_sides": sorted({fill["order"]["contract"]["side"] for fill in state["fills"]
                                        if fill["order"]["entry"] and fill["quantity"] < 0}),
@@ -168,7 +170,32 @@ def _variant(
                                               for side, ratio in peak_trigger.get(session, {}).items()},
                 "realised_gross_rupees": round(row["realised_pnl"], 2),
             })
-    return {"pending_mode": pending_mode, "same_expiry_rolls": rolls, "sessions": results}
+    return {"symbol": symbol, "pending_mode": pending_mode, "same_expiry_rolls": rolls, "sessions": results}
+
+
+def _symbol_replay(
+    source: sqlite3.Connection, symbol: str, args: argparse.Namespace,
+) -> dict[str, Any]:
+    snapshots = _snapshots(source, symbol)
+    if not snapshots:
+        return {"symbol": symbol, "available": False, "reason": "No usable option snapshots"}
+    regimes = _asof_regimes(source, snapshots, symbol)
+    gaps = [(right - left).total_seconds() / 60
+            for (left, _), (right, _) in zip(snapshots, snapshots[1:]) if left.date() == right.date()]
+    return {
+        "symbol": symbol, "available": True,
+        "snapshot_groups": len(snapshots),
+        "snapshot_rows": sum(len(ctx["current_expiry_option_rows"]) for _, ctx in snapshots),
+        "sessions": dict(Counter(stamp.date().isoformat() for stamp, _ in snapshots)),
+        "first_timestamp_ist": snapshots[0][0].isoformat(),
+        "last_timestamp_ist": snapshots[-1][0].isoformat(),
+        "median_intraday_gap_minutes": round(median(gaps), 2) if gaps else None,
+        "max_intraday_gap_minutes": round(max(gaps), 2) if gaps else None,
+        "regime_counts": dict(Counter(regimes.values())),
+        "variants": [_variant(snapshots, regimes, pending, rolls, args.loss_limit,
+                              args.min_credit_fraction, symbol)
+                     for pending in ("static", "dynamic") for rolls in (False, True)],
+    }
 
 
 def main() -> None:
@@ -179,6 +206,7 @@ def main() -> None:
     parser.add_argument("--min-credit-fraction", type=float, default=cps.MIN_NET_CREDIT_FRACTION,
                         help="Minimum net credit as a fraction of wing width")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--symbols", nargs="+", choices=CPS_SYMBOLS, default=list(CPS_SYMBOLS))
     args = parser.parse_args()
     source_path = args.db.resolve()
     if args.output and args.output.resolve() == source_path:
@@ -189,23 +217,9 @@ def main() -> None:
         parser.error("--min-credit-fraction must be greater than zero and less than one")
     with closing(sqlite3.connect(source_path.as_uri() + "?mode=ro", uri=True)) as source:
         source.row_factory = sqlite3.Row
-        snapshots = _snapshots(source)
-        if not snapshots:
-            parser.error("No usable SENSEX snapshot timestamps in the supplied database")
-        with patch.object(regime_detector, "datetime", ReplayClock):
-            regimes = _asof_regimes(source, snapshots)
-    gaps = [(right - left).total_seconds() / 60
-            for (left, _), (right, _) in zip(snapshots, snapshots[1:]) if left.date() == right.date()]
+        per_symbol = [_symbol_replay(source, symbol, args) for symbol in args.symbols]
     result = {
         "source": str(source_path), "execution": "paper", "live_disabled": True,
-        "snapshot_groups": len(snapshots),
-        "snapshot_rows": sum(len(ctx["current_expiry_option_rows"]) for _, ctx in snapshots),
-        "sessions": dict(Counter(stamp.date().isoformat() for stamp, _ in snapshots)),
-        "first_timestamp_ist": snapshots[0][0].isoformat(),
-        "last_timestamp_ist": snapshots[-1][0].isoformat(),
-        "median_intraday_gap_minutes": round(median(gaps), 2) if gaps else None,
-        "max_intraday_gap_minutes": round(max(gaps), 2) if gaps else None,
-        "regime_counts": dict(Counter(regimes.values())),
         "loss_limit_rupees": args.loss_limit,
         "min_credit_fraction": args.min_credit_fraction,
         "assumptions": [
@@ -215,8 +229,7 @@ def main() -> None:
             "Simulated short fills at the limit require the observed bid to meet it. Other fills use the observed bid or ask without depth.",
             "Reported realised P&L is gross of fees; unresolved positions are listed separately.",
         ],
-        "variants": [_variant(snapshots, regimes, pending, rolls, args.loss_limit, args.min_credit_fraction)
-                     for pending in ("static", "dynamic") for rolls in (False, True)],
+        "symbols": per_symbol,
     }
     encoded = json.dumps(result, indent=2, allow_nan=False)
     if args.output:

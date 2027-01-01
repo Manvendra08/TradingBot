@@ -5797,6 +5797,20 @@ async def get_futures_watchlist(date: str = ""):
     return {"scan_date": date_str, "count": len(watchlist), "watchlist": watchlist}
 
 
+@app.get("/api/futures/watchlist/rejection-audit")
+def get_futures_rejection_audit(limit: int = 20, watchlist_id: int | None = None):
+    """Read rejection evidence for exact contracts.
+
+    Daily ranges cover the whole session. Touch timestamps are one-minute bar starts.
+    Entry touches use range containment, and stop and target touches use directional thresholds.
+    These observations do not establish an executable fill.
+    """
+    from src.stockfut.rejection_audit import rejection_history
+
+    events = rejection_history(limit, watchlist_id)
+    return {"count": len(events), "rejections": events}
+
+
 @app.get("/api/futures/watchlist/history")
 async def get_futures_watchlist_history(status: str = "ALL", limit: int = 100):
     """Historical EOD ARMED watchlist across all scan dates with rejection pattern breakdown."""

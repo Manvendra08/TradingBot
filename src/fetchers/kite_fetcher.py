@@ -413,6 +413,7 @@ class KiteDataClient:
                 ask_qty = int(sells[0]["quantity"]) if sells and sells[0].get("quantity") else 0
 
                 results[contract_sym] = {
+                    "instrument_token": q.get("instrument_token"),
                     "price": round(ltp, 2),
                     "oi": int(q.get("oi") or 0),
                     "volume": int(q.get("volume") or 0),

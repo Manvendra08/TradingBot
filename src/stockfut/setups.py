@@ -934,6 +934,7 @@ def build_watchlist(
 
     # Persist to database
     if persist:
+        tokens = {(contract.tradingsymbol, contract.expiry): contract.token for contract in universe}
         for row in top_watchlist:
             try:
                 insert_stockfut_watchlist({
@@ -957,6 +958,7 @@ def build_watchlist(
                     "snapshot_id": row.snapshot_id,
                     "atr": row.atr,
                     "regime": row.regime,
+                    "instrument_token": tokens.get((row.tradingsymbol, row.expiry)) or None,
                 })
             except Exception as e:
                 log.warning("Failed persisting watchlist row for %s: %s", row.symbol, e)

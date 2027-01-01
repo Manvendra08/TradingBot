@@ -58,6 +58,7 @@ from src.stockfut.features import (
 )
 from src.stockfut.levels import build_zones, prior_thesis_level
 from src.stockfut.portfolio_risk import check_entry
+from src.stockfut.rejection_audit import archive_rejected_stockfut, rejection_record
 from src.stockfut.reconcile import (
     ReconcileReport,
     StockfutReconciler,
@@ -764,7 +765,13 @@ def _run_morning_execution_locked() -> None:
                 deferred_refresh.append((r_dict, row, atr))
                 return
             next_status = "RETRY" if is_retryable_skip(open_reason) else "SKIPPED"
-            update_stockfut_watchlist_status(r_dict["id"], status=next_status, skip_reason=open_reason)
+            update_stockfut_watchlist_status(
+                r_dict["id"], status=next_status, skip_reason=open_reason,
+                rejection=rejection_record(
+                    r_dict, row, "0930", open_reason, live_quotes, raw_quote=q_raw,
+                    rollover=rollover_map.get(row.symbol.upper()),
+                ),
+            )
             suffix = " (RETRY @ 12:20)" if next_status == "RETRY" else ""
             rejections.append({"symbol": row.symbol, "reason": f"{open_reason}{suffix}"})
             return
@@ -794,7 +801,13 @@ def _run_morning_execution_locked() -> None:
                 combined_reason = f"PAPER: {paper_reason} | LIVE: {live_reason}"
             retry_candidate = is_retryable_skip(paper_reason) or is_retryable_skip(live_reason)
             next_status = "RETRY" if retry_candidate else "SKIPPED"
-            update_stockfut_watchlist_status(r_dict["id"], status=next_status, skip_reason=combined_reason)
+            update_stockfut_watchlist_status(
+                r_dict["id"], status=next_status, skip_reason=combined_reason,
+                rejection=rejection_record(
+                    r_dict, row, "0930", combined_reason, live_quotes, raw_quote=q_raw, entry_quote=quote,
+                    rollover=rollover_map.get(row.symbol.upper()),
+                ),
+            )
             suffix = " (RETRY @ 12:20)" if next_status == "RETRY" else ""
             rejections.append({"symbol": row.symbol, "reason": f"{combined_reason}{suffix}"})
 
@@ -803,7 +816,13 @@ def _run_morning_execution_locked() -> None:
         row, roll_skip = _apply_rollover_to_row(row, rollover_map, live_quotes, cfg, equity)
         if roll_skip:
             next_status = "RETRY" if is_retryable_skip(roll_skip) else "SKIPPED"
-            update_stockfut_watchlist_status(r_dict["id"], status=next_status, skip_reason=roll_skip)
+            update_stockfut_watchlist_status(
+                r_dict["id"], status=next_status, skip_reason=roll_skip,
+                rejection=rejection_record(
+                    r_dict, row, "0930", roll_skip, live_quotes,
+                    rollover=rollover_map.get(row.symbol.upper()), rollover_failed=True,
+                ),
+            )
             suffix = " (RETRY @ 12:20)" if next_status == "RETRY" else ""
             rejections.append({"symbol": row.symbol, "reason": f"{roll_skip}{suffix}"})
             continue
@@ -811,7 +830,13 @@ def _run_morning_execution_locked() -> None:
         paper_already = (not paper_on) or (sym_upper in ctx["open_paper_symbols"])
         live_already = (not live_on) or (sym_upper in ctx["open_live_symbols"])
         if paper_already and live_already:
-            update_stockfut_watchlist_status(r_dict["id"], status="SKIPPED", skip_reason="ALREADY_OPEN")
+            update_stockfut_watchlist_status(
+                r_dict["id"], status="SKIPPED", skip_reason="ALREADY_OPEN",
+                rejection=rejection_record(
+                    r_dict, row, "0930", "ALREADY_OPEN", live_quotes,
+                    rollover=rollover_map.get(row.symbol.upper()),
+                ),
+            )
             rejections.append({"symbol": row.symbol, "reason": "ALREADY_OPEN"})
             continue
 
@@ -1178,7 +1203,13 @@ def _run_midday_retry_locked() -> None:
         prev_skip = r_dict.get("skip_reason")
         if roll_skip:
             combined = _combine_skip_reason(prev_skip, roll_skip)
-            update_stockfut_watchlist_status(r_dict["id"], status="EXPIRED", skip_reason=combined)
+            update_stockfut_watchlist_status(
+                r_dict["id"], status="EXPIRED", skip_reason=combined,
+                rejection=rejection_record(
+                    r_dict, row, "1220", roll_skip, live_quotes,
+                    rollover=rollover_map.get(row.symbol.upper()), rollover_failed=True,
+                ),
+            )
             rejections.append({"symbol": row.symbol, "reason": combined})
             continue
         sym_upper = row.symbol.upper()
@@ -1186,7 +1217,13 @@ def _run_midday_retry_locked() -> None:
         live_already = (not live_on) or (sym_upper in ctx["open_live_symbols"])
         if paper_already and live_already:
             combined = _combine_skip_reason(prev_skip, "ALREADY_OPEN")
-            update_stockfut_watchlist_status(r_dict["id"], status="EXPIRED", skip_reason=combined)
+            update_stockfut_watchlist_status(
+                r_dict["id"], status="EXPIRED", skip_reason=combined,
+                rejection=rejection_record(
+                    r_dict, row, "1220", "ALREADY_OPEN", live_quotes,
+                    rollover=rollover_map.get(row.symbol.upper()),
+                ),
+            )
             rejections.append({"symbol": row.symbol, "reason": combined})
             continue
 
@@ -1213,7 +1250,13 @@ def _run_midday_retry_locked() -> None:
         ) if quote else (False, mid_reason)
         if not passed_mid:
             combined = _combine_skip_reason(prev_skip, mid_reason)
-            update_stockfut_watchlist_status(r_dict["id"], status="EXPIRED", skip_reason=combined)
+            update_stockfut_watchlist_status(
+                r_dict["id"], status="EXPIRED", skip_reason=combined,
+                rejection=rejection_record(
+                    r_dict, row, "1220", mid_reason, live_quotes,
+                    rollover=rollover_map.get(row.symbol.upper()),
+                ),
+            )
             rejections.append({"symbol": row.symbol, "reason": combined})
             continue
 
@@ -1258,7 +1301,13 @@ def _run_midday_retry_locked() -> None:
             if paper_reason and live_reason and paper_reason != live_reason:
                 curr_reason = f"PAPER: {paper_reason} | LIVE: {live_reason}"
             combined = _combine_skip_reason(prev_skip, curr_reason)
-            update_stockfut_watchlist_status(r_dict["id"], status="EXPIRED", skip_reason=combined)
+            update_stockfut_watchlist_status(
+                r_dict["id"], status="EXPIRED", skip_reason=combined,
+                rejection=rejection_record(
+                    r_dict, row, "1220", curr_reason, live_quotes,
+                    rollover=rollover_map.get(row.symbol.upper()), entry_quote=quote,
+                ),
+            )
             rejections.append({"symbol": row.symbol, "reason": combined})
 
     try:
@@ -1790,6 +1839,18 @@ def register_stockfut_jobs(scheduler: Any) -> None:
         day_of_week="mon-fri",
         id="stockfut_eod_scan_evening",
         replace_existing=True,
+    )
+
+    # Capture expiry-day candles while the exact contract remains in Kite's master.
+    scheduler.add_job(
+        archive_rejected_stockfut,
+        "cron",
+        hour="16,21",
+        minute=20,
+        timezone=IST,
+        id="stockfut_rejection_archive",
+        replace_existing=True,
+        max_instances=1,
     )
 
     # Check the first continuous quotes after the pre-open auction.

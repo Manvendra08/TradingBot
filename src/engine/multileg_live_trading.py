@@ -898,32 +898,46 @@ def _monitor_open_books_live(
                         from config.runtime_config import load_runtime_config
                         exit_advisor_enabled = load_runtime_config().get("live_ai_exit_advisor_enabled", True)
                         if exit_advisor_enabled and adjustment_details and adjustment_count < 3:
-                            from src.engine.risk_engine import check_live_risk_limits
-                            risk_ok, risk_reason = check_live_risk_limits(symbol, scan_context=scan_context)
-                            if not risk_ok:
-                                log.warning(
-                                    "[multileg-live] %s: book %s — AI ADJUST blocked by risk limits: %s",
-                                    symbol,
-                                    book_id,
-                                    risk_reason,
+                            # Gate ADJUST through AI_TIGHTEN authority check (parity with paper)
+                            adj_auth_dec = evaluate_exit_priority(
+                                book=book,
+                                legs=legs,
+                                market_state=market_state,
+                                cfg=matrix_cfg,
+                                now_ist=datetime.now(IST),
+                                ai_verdict=advice,
+                            )
+                            if not (adj_auth_dec.should_exit and adj_auth_dec.exit_reason == "AI_TIGHTEN"):
+                                log.info(
+                                    "[multileg-live] %s: book %s — AI ADJUST rejected by ai_authority gate (PnL=₹%.0f): %s",
+                                    symbol, book_id, total_pnl, reasoning,
                                 )
                             else:
-                                # ponytail: live leg-rolls are advisory — a roll is 2 broker orders
-                                # needing its own fill/rollback protocol. Alert the operator instead
-                                # of burning the adjustment budget on a no-op.
-                                log.info(
-                                    "[multileg-live] %s: book %s — AI recommends ADJUST (manual action required): %s | %s",
-                                    symbol,
-                                    book_id,
-                                    adjustment_details,
-                                    reasoning,
-                                )
-                                _alert(
-                                    f"adjust:{book_id}",
-                                    f"🛠 **[MULTILEG LIVE]** `{symbol}` book `{book_id}` — AI suggests ADJUST: "
-                                    f"{adjustment_details}\nReason: {reasoning}",
-                                    every_s=3600,
-                                )
+                                from src.engine.risk_engine import check_live_risk_limits
+                                risk_ok, risk_reason = check_live_risk_limits(symbol, scan_context=scan_context)
+                                if not risk_ok:
+                                    log.warning(
+                                        "[multileg-live] %s: book %s — AI ADJUST blocked by risk limits: %s",
+                                        symbol, book_id, risk_reason,
+                                    )
+                                else:
+                                    roll_res = _execute_live_leg_roll(
+                                        symbol=symbol,
+                                        book=book,
+                                        legs=legs,
+                                        adjustment_details=adjustment_details,
+                                        scan_context=scan_context,
+                                        reasoning=reasoning,
+                                        now_iso=now_iso,
+                                        stop_loss_pct=stop_loss_pct,
+                                    )
+                                    if roll_res.get("rolled"):
+                                        ai_advice_seen["action"] = "ADJUSTED"
+                                        legs = roll_res["legs"]
+                                        net_premium = roll_res["net_premium"]
+                                        adjustment_count += 1
+                                        book["adjustment_count"] = adjustment_count
+                                        book["net_premium"] = net_premium
                         elif not exit_advisor_enabled and adjustment_details and adjustment_count < 3:
                             log.info(
                                 "[multileg-live] %s: book %s — AI recommends ADJUST (advisory only; AI Exit Advisor disabled): %s",
@@ -1015,6 +1029,477 @@ def _update_live_book_pnl(
             pass
 
     return total_pnl
+
+
+def _execute_live_leg_roll(
+    *,
+    symbol: str,
+    book: dict,
+    legs: list[dict],
+    adjustment_details: dict,
+    scan_context: dict | None,
+    reasoning: str,
+    now_iso: str,
+    stop_loss_pct: float,
+) -> dict:
+    """Execute a safe close-first 2-order defensive roll for a short live/shadow leg.
+
+    Invariants:
+    - Never creates naked short exposure (old SELL leg must confirm COMPLETE before new SELL leg).
+    - Never rolls closer ITM, inverts a long wing, or duplicates an open strike in the book.
+    - Respects broker_gate (operation='ADJUSTMENT') and book leg origin (_is_real_broker_leg).
+    - Cancels old active GTT before closing; attaches SL-only single-trigger GTT to replacement leg.
+    - Persists gtt_order_id + exit_order_id atomically via execute_multi_leg_adjustment().
+    """
+    import uuid
+    from config.settings import LOT_SIZES
+    from config.symbol_classes import get_kite_exchange
+    from src.engine.broker_gate import authorize_broker_execution
+    from src.engine.multileg_pnl import _resolve_leg_current_premium
+    from src.engine.symbol_resolver import resolve_instrument
+    from src.engine.trade_plan import get_option_premium
+    from src.models.schema import close_leg, execute_multi_leg_adjustment, get_conn
+
+    book_id = str(book.get("book_id") or "")
+    expiry = str(book.get("expiry") or (legs[0].get("expiry") if legs else "") or "").strip()
+    entry_underlying = float(book.get("entry_underlying") or 0.0)
+    curr_und = float((scan_context or {}).get("underlying") or entry_underlying)
+    opt_rows = list((scan_context or {}).get("option_rows") or [])
+    base_sym = symbol.upper().split()[0] if symbol else ""
+    lot_size = LOT_SIZES.get(symbol, LOT_SIZES.get(base_sym, 1))
+    adjustment_count = int(book.get("adjustment_count") or 0)
+
+    close_strike = float(adjustment_details.get("close_strike") or 0.0)
+    close_opt = str(adjustment_details.get("close_option_type") or "").upper().strip()
+    new_strike = float(adjustment_details.get("new_strike") or 0.0)
+    new_opt = str(adjustment_details.get("new_option_type") or close_opt).upper().strip()
+    adj_rationale = str(adjustment_details.get("rationale") or reasoning)
+
+    # 1. Match target leg strictly among OPEN legs
+    target_leg = None
+    for l in legs:
+        if abs(float(l.get("strike") or 0.0) - close_strike) < 0.01 and str(l.get("option_type") or "").upper().strip() == close_opt:
+            target_leg = l
+            break
+    if not target_leg and close_opt:
+        same_opt_legs = [l for l in legs if str(l.get("option_type") or "").upper().strip() == close_opt and str(l.get("side") or "").upper().strip() == "SELL"]
+        if len(same_opt_legs) == 1:
+            target_leg = same_opt_legs[0]
+
+    if not target_leg or not target_leg.get("id"):
+        log.warning("[multileg-live] %s: book %s — AI roll aborted (target leg %.1f %s not found)", symbol, book_id, close_strike, close_opt)
+        return {"rolled": False, "reason": "TARGET_LEG_NOT_FOUND"}
+
+    target_side = str(target_leg.get("side") or "SELL").upper().strip()
+    target_stk = float(target_leg.get("strike") or 0.0)
+    target_opt = str(target_leg.get("option_type") or close_opt).upper().strip()
+    target_lots = int(target_leg.get("lots") or 1)
+    leg_expiry = str(target_leg.get("expiry") or expiry).strip()
+    target_leg_id = int(target_leg["id"])
+
+    # Only allow rolling short option legs on the same option type
+    if target_side != "SELL" or new_opt not in ("CE", "PE") or new_opt != target_opt or new_strike <= 0:
+        log.warning(
+            "[multileg-live] %s: book %s — AI roll rejected (only same-type short leg rolls allowed: %s %.1f %s -> %.1f %s)",
+            symbol, book_id, target_side, target_stk, target_opt, new_strike, new_opt,
+        )
+        return {"rolled": False, "reason": "INVALID_ROLL_TYPE"}
+
+    # Reject duplicate open strike on the same side/option_type
+    for l in legs:
+        if l.get("id") != target_leg.get("id") and str(l.get("option_type") or "").upper().strip() == new_opt and abs(float(l.get("strike") or 0.0) - new_strike) < 0.01:
+            log.warning("[multileg-live] %s: book %s — AI roll rejected (strike %.1f %s already open in book)", symbol, book_id, new_strike, new_opt)
+            return {"rolled": False, "reason": "DUPLICATE_STRIKE"}
+
+    # Strict OTM direction + no long-wing inversion
+    if new_opt == "PE":
+        if new_strike >= target_stk:
+            log.warning("[multileg-live] %s: book %s — AI roll rejected (Put roll must move further OTM: %.1f >= %.1f)", symbol, book_id, new_strike, target_stk)
+            return {"rolled": False, "reason": "NOT_FURTHER_OTM"}
+        pe_wings = [float(l.get("strike") or 0.0) for l in legs if str(l.get("option_type") or "").upper().strip() == "PE" and str(l.get("side") or "").upper().strip() == "BUY"]
+        if pe_wings and new_strike <= max(pe_wings):
+            log.warning("[multileg-live] %s: book %s — AI roll rejected (Put roll would breach/invert wing: %.1f <= %.1f)", symbol, book_id, new_strike, max(pe_wings))
+            return {"rolled": False, "reason": "WING_INVERSION"}
+    else:
+        if new_strike <= target_stk:
+            log.warning("[multileg-live] %s: book %s — AI roll rejected (Call roll must move further OTM: %.1f <= %.1f)", symbol, book_id, new_strike, target_stk)
+            return {"rolled": False, "reason": "NOT_FURTHER_OTM"}
+        ce_wings = [float(l.get("strike") or 0.0) for l in legs if str(l.get("option_type") or "").upper().strip() == "CE" and str(l.get("side") or "").upper().strip() == "BUY"]
+        if ce_wings and new_strike >= min(ce_wings):
+            log.warning("[multileg-live] %s: book %s — AI roll rejected (Call roll would breach/invert wing: %.1f >= %.1f)", symbol, book_id, new_strike, min(ce_wings))
+            return {"rolled": False, "reason": "WING_INVERSION"}
+
+    # 2. Resolve live premiums & delta for replacement leg
+    new_prem = get_option_premium(
+        symbol=symbol, expiry=leg_expiry, strike=new_strike, option_type=new_opt,
+        option_rows=opt_rows, underlying_price=curr_und,
+    ) or 0.0
+    if new_prem <= 0:
+        for row in opt_rows:
+            r_exp = str(row.get("expiry") or "").strip()
+            if leg_expiry and r_exp and r_exp != leg_expiry:
+                continue
+            if abs(float(row.get("strike") or 0.0) - new_strike) < 0.01 and str(row.get("option_type") or "").upper().strip() == new_opt:
+                new_prem = float(row.get("ltp") or 0.0)
+                break
+    if new_prem <= 0:
+        log.warning("[multileg-live] %s: book %s — AI roll aborted (no valid premium for %.1f %s)", symbol, book_id, new_strike, new_opt)
+        return {"rolled": False, "reason": "NO_NEW_PREMIUM"}
+
+    new_delta_val = 0.20 if new_opt == "CE" else -0.20
+    for row in opt_rows:
+        r_exp = str(row.get("expiry") or "").strip()
+        if leg_expiry and r_exp and r_exp != leg_expiry:
+            continue
+        if abs(float(row.get("strike") or 0.0) - new_strike) < 0.01 and str(row.get("option_type") or "").upper().strip() == new_opt:
+            if row.get("delta") is not None:
+                _rd = abs(float(row["delta"]))
+                new_delta_val = -_rd if new_opt == "CE" else _rd
+            break
+
+    close_est_prem = _resolve_leg_current_premium(symbol, target_leg, scan_context, book)
+    is_real_leg = _is_real_broker_leg(target_leg)
+
+    # 3. Broker Gate check (fail-closed)
+    auth = authorize_broker_execution(symbol, operation="ADJUSTMENT", scan_context=scan_context)
+    if is_real_leg and (not auth.is_authorized or auth.is_shadow):
+        log.warning(
+            "[multileg-live] %s: book %s — AI ADJUST blocked by broker gate (%s, is_shadow=%s)",
+            symbol, book_id, auth.reason, auth.is_shadow,
+        )
+        _alert(
+            f"adjust-blocked:{book_id}",
+            f"⚠️ **[MULTILEG LIVE]** `{symbol}` book `{book_id}` — AI ADJUST `{target_stk:.0f}->{new_strike:.0f} {new_opt}` "
+            f"blocked by broker gate: {auth.reason}",
+            every_s=3600,
+        )
+        return {"rolled": False, "reason": f"BROKER_GATE:{auth.reason}"}
+
+    # ── Shadow leg path (DB-only atomic roll) ─────────────────────────
+    if not is_real_leg:
+        new_leg_dict = {
+            "book_id": book_id,
+            "expiry": leg_expiry,
+            "trade_mode": str(book.get("trade_mode") or "SHADOW").upper(),
+            "side": "SELL",
+            "lots": target_lots,
+            "strike": new_strike,
+            "option_type": new_opt,
+            "entry_premium": float(new_prem),
+            "current_premium": float(new_prem),
+            "exit_premium": 0.0,
+            "delta": new_delta_val,
+            "theta": 0.0,
+            "vega": 0.0,
+            "iv": 0.0,
+            "rationale": adj_rationale,
+            "status": "OPEN",
+            "closed_at": None,
+            "exit_reason": None,
+            "broker_order_id": f"sh-roll-{uuid.uuid4().hex[:8]}",
+            "gtt_order_id": None,
+        }
+        rem_legs = [l for l in legs if l.get("id") != target_leg.get("id")] + [new_leg_dict]
+        new_net_prem = round(
+            sum(float(l.get("entry_premium") or 0.0) for l in rem_legs if str(l.get("side") or "SELL").upper() == "SELL")
+            - sum(float(l.get("entry_premium") or 0.0) for l in rem_legs if str(l.get("side") or "SELL").upper() == "BUY"),
+            2,
+        )
+        ok = execute_multi_leg_adjustment(
+            book_id=book_id,
+            close_leg_id=target_leg_id,
+            exit_premium=close_est_prem,
+            new_leg=new_leg_dict,
+            new_net_premium=new_net_prem,
+        )
+        if not ok:
+            return {"rolled": False, "reason": "DB_ROLL_FAILED"}
+        log.info(
+            "[multileg-live] %s: SHADOW book %s — rolled %s %.1f @ %.2f -> %.1f @ %.2f (adj #%d)",
+            symbol, book_id, new_opt, target_stk, close_est_prem, new_strike, new_prem, adjustment_count + 1,
+        )
+        return {"rolled": True, "legs": rem_legs, "net_premium": new_net_prem}
+
+    # ── Real Kite broker path (pre-flight -> cancel GTT -> BUY close -> SELL open -> SL-only GTT -> DB) ──
+    from src.engine.live_trading import (
+        cancel_kite_gtt,
+        confirm_order_fill,
+        get_kite_client,
+        get_order_execution_details,
+        place_kite_gtt,
+        place_kite_order,
+    )
+
+    try:
+        kite = get_kite_client()
+    except Exception as k_err:
+        log.error("[multileg-live] %s: could not get Kite client for live roll: %s", symbol, k_err)
+        kite = None
+    if kite is None:
+        return {"rolled": False, "reason": "NO_KITE_CLIENT"}
+
+    # Pre-resolve BOTH legs before mutating anything at broker
+    old_resolved = resolve_instrument(symbol=symbol, expiry=leg_expiry, strike=target_stk, option_type=target_opt)
+    new_resolved = resolve_instrument(symbol=symbol, expiry=leg_expiry, strike=new_strike, option_type=new_opt)
+    if not old_resolved or not old_resolved.get("tradingsymbol") or not new_resolved or not new_resolved.get("tradingsymbol"):
+        log.warning(
+            "[multileg-live] %s: book %s — AI roll aborted (instrument resolve failed: old=%s new=%s)",
+            symbol, book_id, bool(old_resolved), bool(new_resolved),
+        )
+        return {"rolled": False, "reason": "INSTRUMENT_RESOLVE_FAILED"}
+
+    exchange = get_kite_exchange(symbol)
+    quantity = target_lots * lot_size
+    old_gtt_id = target_leg.get("gtt_order_id")
+    old_gtt_state = "INACTIVE"
+
+    if old_gtt_id:
+        try:
+            old_gtt_state, gtt_fill_price = _check_gtt_state(kite, old_gtt_id)
+        except Exception as gtt_err:
+            log.error("[multileg-live] %s: roll aborted — cannot verify GTT %s state: %s", symbol, old_gtt_id, gtt_err)
+            return {"rolled": False, "reason": "GTT_CHECK_FAILED"}
+        if old_gtt_state == "FILLED":
+            px = gtt_fill_price if gtt_fill_price > 0 else close_est_prem
+            close_leg(target_leg_id, now_iso, px, f"AI_ADJUST_ABORTED_GTT_{old_gtt_id}_FILLED")
+            log.warning("[multileg-live] %s: roll aborted — old GTT %s already filled @ ₹%.2f; leg closed in DB", symbol, old_gtt_id, px)
+            return {"rolled": False, "reason": "OLD_GTT_ALREADY_FILLED"}
+
+    if _broker_position_is_flat(kite, old_resolved["tradingsymbol"]):
+        close_leg(target_leg_id, now_iso, close_est_prem, f"AI_ADJUST_ABORTED_ALREADY_FLAT")
+        log.warning("[multileg-live] %s: roll aborted — %s already flat at broker; leg closed in DB", symbol, old_resolved["tradingsymbol"])
+        return {"rolled": False, "reason": "OLD_LEG_ALREADY_FLAT"}
+
+    # Pre-flight post-roll basket margin check (BUY old + SELL new)
+    try:
+        margin_params = [
+            {"exchange": exchange, "tradingsymbol": old_resolved["tradingsymbol"], "transaction_type": "BUY", "variety": "regular", "product": "NRML", "order_type": "MARKET", "quantity": quantity, "price": 0},
+            {"exchange": exchange, "tradingsymbol": new_resolved["tradingsymbol"], "transaction_type": "SELL", "variety": "regular", "product": "NRML", "order_type": "MARKET", "quantity": quantity, "price": 0},
+        ]
+        bm = kite.basket_order_margins(margin_params, consider_positions=True)
+        req_margin = float(((bm or {}).get("initial") or {}).get("total") or 0.0)
+        margins = kite.margins() or {}
+        eq = margins.get("equity") or margins.get("commodity") or {}
+        avail = float((eq.get("available") or {}).get("live_balance") or eq.get("net") or 0.0)
+        if req_margin > 0 and avail > 0 and req_margin > avail:
+            log.warning(
+                "[multileg-live] %s: book %s — AI roll blocked by pre-flight margin (required ₹%.0f > available ₹%.0f)",
+                symbol, book_id, req_margin, avail,
+            )
+            return {"rolled": False, "reason": "BLOCKED_MARGIN"}
+    except Exception as m_err:
+        log.warning("[multileg-live] %s: pre-flight roll margin check unavailable (%s) — aborting roll fail-closed", symbol, m_err)
+        return {"rolled": False, "reason": "MARGIN_CHECK_FAILED"}
+
+    # Step A: Cancel old protective GTT BEFORE closing old short leg (prevents double-fill race)
+    if old_gtt_id and old_gtt_state == "ACTIVE":
+        if not cancel_kite_gtt(kite, old_gtt_id, shadow_mode=False):
+            log.error("[multileg-live] %s: failed to cancel old GTT %s — aborting roll", symbol, old_gtt_id)
+            return {"rolled": False, "reason": "OLD_GTT_CANCEL_FAILED"}
+
+    def _restore_old_sl_gtt() -> None:
+        if not old_gtt_id or old_gtt_state != "ACTIVE":
+            return
+        try:
+            old_entry = float(target_leg.get("entry_premium") or close_est_prem or 0.0)
+            if old_entry <= 0:
+                return
+            sl_p = min(max(float(stop_loss_pct or 1.0), 0.4), 1.5)
+            sl_trig = round(old_entry * (1.0 + sl_p), 2)
+            sl_lim = round(sl_trig * 1.05, 2)
+            restored_id = place_kite_gtt(
+                kite=kite, symbol=symbol, exchange=exchange,
+                tradingsymbol=old_resolved["tradingsymbol"], transaction_type="BUY",
+                quantity=quantity, trigger_values=[sl_trig], limit_prices=[sl_lim],
+                last_price=close_est_prem or old_entry, shadow_mode=False,
+                tick_size=float(old_resolved.get("tick_size") or 0.05),
+            )
+            if restored_id:
+                with get_conn() as _c:
+                    _c.execute("UPDATE multi_leg_legs SET gtt_order_id=? WHERE id=?", (str(restored_id), target_leg_id))
+        except Exception as re_err:
+            log.error("[multileg-live] %s: failed restoring old SL GTT after aborted roll: %s", symbol, re_err)
+
+    # Step B: Close old short leg (BUY) and verify COMPLETE
+    try:
+        close_oid = place_kite_order(
+            kite, symbol, exchange, old_resolved["tradingsymbol"], "BUY", quantity,
+            shadow_mode=False, expected_price=close_est_prem,
+            tick_size=float(old_resolved.get("tick_size") or 0.05),
+            dte=_dte_from_expiry(leg_expiry), marketable=True,
+        )
+    except Exception as c_err:
+        log.error("[multileg-live] %s: roll close order FAILED for leg %d: %s", symbol, target_leg_id, c_err)
+        _restore_old_sl_gtt()
+        return {"rolled": False, "reason": "CLOSE_ORDER_FAILED"}
+
+    try:
+        with get_conn() as _c:
+            _c.execute("UPDATE multi_leg_legs SET exit_order_id=? WHERE id=?", (str(close_oid), target_leg_id))
+    except Exception:
+        log.warning("[multileg-live] %s: failed persisting exit_order_id %s on leg %d", symbol, close_oid, target_leg_id)
+
+    c_status, c_msg = confirm_order_fill(kite, close_oid, shadow_mode=False)
+    if c_status != "COMPLETE":
+        if c_status not in ("REJECTED", "CANCELLED"):
+            c_status, c_filled = _cancel_pending_order(kite, close_oid)
+        else:
+            c_filled = _filled_qty(kite, close_oid)
+        if c_status != "COMPLETE" and c_filled < quantity:
+            if c_status in ("REJECTED", "CANCELLED") and c_filled == 0:
+                try:
+                    with get_conn() as _c:
+                        _c.execute("UPDATE multi_leg_legs SET exit_order_id=NULL WHERE id=?", (target_leg_id,))
+                except Exception:
+                    pass
+                _restore_old_sl_gtt()
+                log.warning("[multileg-live] %s: roll close order %s cleanly %s — roll aborted", symbol, close_oid, c_status)
+                return {"rolled": False, "reason": f"CLOSE_{c_status}"}
+            _alert(
+                f"roll-close-uncertain:{book_id}",
+                f"🚨 **[MULTILEG LIVE CRITICAL]** `{symbol}` book `{book_id}` roll close order `{close_oid}` "
+                f"is `{c_status}` (filled {c_filled}/{quantity}). Replacement leg NOT placed — verify Kite manually!",
+            )
+            return {"rolled": False, "reason": "CLOSE_FILL_UNCERTAIN"}
+
+    close_avg, _ = get_order_execution_details(kite, close_oid)
+    close_fill_prem = float(close_avg) if close_avg > 0 else float(close_est_prem)
+
+    # Step C: Open replacement short leg (SELL) and verify COMPLETE
+    try:
+        new_oid = place_kite_order(
+            kite, symbol, exchange, new_resolved["tradingsymbol"], "SELL", quantity,
+            shadow_mode=False, expected_price=float(new_prem),
+            tick_size=float(new_resolved.get("tick_size") or 0.05),
+            dte=_dte_from_expiry(leg_expiry), marketable=True,
+        )
+    except Exception as n_err:
+        # Safe flat-hedged state: old short leg closed, long wing remains open!
+        close_leg(target_leg_id, now_iso, close_fill_prem, "AI_ADJUST_CLOSE_ONLY_NEW_LEG_FAILED", exit_order_id=str(close_oid))
+        log.critical("[multileg-live] %s: book %s — old leg closed (%s @ ₹%.2f) but new SELL %.1f %s FAILED (%s); DB synced flat-hedged", symbol, book_id, close_oid, close_fill_prem, new_strike, new_opt, n_err)
+        _alert(
+            f"roll-new-failed:{book_id}",
+            f"🚨 **[MULTILEG LIVE CRITICAL]** `{symbol}` book `{book_id}` rolled leg closed (`{target_stk:.0f} {new_opt}` @ ₹{close_fill_prem:.2f}, OID `{close_oid}`), "
+            f"but opening `{new_strike:.0f} {new_opt}` FAILED: `{n_err}`. Old leg marked CLOSED in DB; long wing remains open (no naked short).",
+        )
+        return {"rolled": False, "reason": "NEW_LEG_ORDER_FAILED"}
+
+    n_status, n_msg = confirm_order_fill(kite, new_oid, shadow_mode=False)
+    n_filled = quantity if n_status == "COMPLETE" else 0
+    if n_status != "COMPLETE":
+        if n_status not in ("REJECTED", "CANCELLED"):
+            n_status, n_filled = _cancel_pending_order(kite, new_oid)
+        else:
+            n_filled = _filled_qty(kite, new_oid)
+        if n_status == "COMPLETE" or n_filled >= quantity:
+            n_status = "COMPLETE"
+            n_filled = quantity
+        elif n_filled == 0:
+            close_leg(target_leg_id, now_iso, close_fill_prem, "AI_ADJUST_CLOSE_ONLY_NEW_LEG_UNFILLED", exit_order_id=str(close_oid))
+            log.critical("[multileg-live] %s: book %s — new leg order %s ended %s (0 filled); old leg marked CLOSED in DB (no naked short)", symbol, book_id, new_oid, n_status)
+            _alert(
+                f"roll-new-unfilled:{book_id}",
+                f"🚨 **[MULTILEG LIVE CRITICAL]** `{symbol}` book `{book_id}` closed `{target_stk:.0f} {new_opt}` @ ₹{close_fill_prem:.2f}, "
+                f"new `{new_strike:.0f} {new_opt}` order `{new_oid}` ended `{n_status}` (0 filled). DB updated to flat-hedged.",
+            )
+            return {"rolled": False, "reason": f"NEW_LEG_{n_status}"}
+
+    new_lots = max(1, n_filled // max(lot_size, 1)) if n_filled >= lot_size else target_lots
+    if n_status != "COMPLETE":
+        _alert(
+            f"roll-new-partial:{book_id}",
+            f"🚨 **[MULTILEG LIVE CRITICAL]** `{symbol}` book `{book_id}` roll new leg `{new_oid}` PARTIAL/UNCERTAIN "
+            f"({n_filled}/{quantity} filled, status `{n_status}`). Verify Kite immediately!",
+        )
+
+    new_avg, _ = get_order_execution_details(kite, new_oid)
+    new_fill_prem = float(new_avg) if new_avg > 0 else float(new_prem)
+
+    # Step D: Place SL-only single-trigger GTT on replacement short leg
+    new_gtt_id = None
+    try:
+        leg_sl_pct = min(max(float(stop_loss_pct or 1.0), 0.4), 1.5)
+        sl_trigger = round(new_fill_prem * (1.0 + leg_sl_pct), 2)
+        sl_limit = round(sl_trigger * 1.05, 2)
+        new_gtt_id = place_kite_gtt(
+            kite=kite, symbol=symbol, exchange=exchange,
+            tradingsymbol=new_resolved["tradingsymbol"], transaction_type="BUY",
+            quantity=new_lots * lot_size, trigger_values=[sl_trigger], limit_prices=[sl_limit],
+            last_price=new_fill_prem, shadow_mode=False,
+            tick_size=float(new_resolved.get("tick_size") or 0.05),
+        )
+        log.info("[multileg-live] %s: book %s — roll replacement leg SL-only GTT placed: %s (SL: ₹%.2f)", symbol, book_id, new_gtt_id, sl_trigger)
+    except Exception as ng_err:
+        log.error("[multileg-live] %s: book %s — roll replacement leg SL GTT FAILED: %s", symbol, book_id, ng_err)
+        _alert(
+            f"roll-gtt-failed:{book_id}",
+            f"⚠️ **[MULTILEG LIVE]** `{symbol}` book `{book_id}` rolled to `{new_strike:.0f} {new_opt}` @ ₹{new_fill_prem:.2f}, "
+            f"but SL GTT placement failed: `{ng_err}`.",
+        )
+
+    # Step E: Atomic DB commit
+    new_leg_dict = {
+        "book_id": book_id,
+        "expiry": leg_expiry,
+        "trade_mode": str(book.get("trade_mode") or "LIVE").upper(),
+        "side": "SELL",
+        "lots": new_lots,
+        "strike": new_strike,
+        "option_type": new_opt,
+        "entry_premium": new_fill_prem,
+        "current_premium": new_fill_prem,
+        "exit_premium": 0.0,
+        "delta": new_delta_val,
+        "theta": 0.0,
+        "vega": 0.0,
+        "iv": 0.0,
+        "rationale": adj_rationale,
+        "status": "OPEN",
+        "closed_at": None,
+        "exit_reason": None,
+        "broker_order_id": str(new_oid),
+        "gtt_order_id": str(new_gtt_id) if new_gtt_id else None,
+    }
+    rem_legs = [l for l in legs if l.get("id") != target_leg.get("id")] + [new_leg_dict]
+    new_net_prem = round(
+        sum(float(l.get("entry_premium") or 0.0) for l in rem_legs if str(l.get("side") or "SELL").upper() == "SELL")
+        - sum(float(l.get("entry_premium") or 0.0) for l in rem_legs if str(l.get("side") or "SELL").upper() == "BUY"),
+        2,
+    )
+    try:
+        db_ok = execute_multi_leg_adjustment(
+            book_id=book_id,
+            close_leg_id=target_leg_id,
+            exit_premium=close_fill_prem,
+            new_leg=new_leg_dict,
+            new_net_premium=new_net_prem,
+            close_exit_order_id=str(close_oid),
+        )
+    except Exception as db_err:
+        db_ok = False
+        log.critical("[multileg-live] %s: book %s — DB roll commit EXCEPTION after broker fills (close=%s, new=%s, gtt=%s): %s", symbol, book_id, close_oid, new_oid, new_gtt_id, db_err)
+
+    if not db_ok:
+        _alert(
+            f"roll-db-failed:{book_id}",
+            f"🚨 **[MULTILEG LIVE CRITICAL]** `{symbol}` book `{book_id}` broker roll FILLED "
+            f"(`{target_stk:.0f}`→`{new_strike:.0f} {new_opt}`, close OID `{close_oid}`, new OID `{new_oid}`, GTT `{new_gtt_id}`), "
+            f"but DB commit FAILED! Reconcile immediately.",
+        )
+        return {"rolled": False, "reason": "DB_ROLL_FAILED_AFTER_FILL"}
+
+    log.info(
+        "[multileg-live] %s: book %s — LIVE roll executed: %s %.1f @ ₹%.2f (OID %s) -> %.1f @ ₹%.2f (OID %s, GTT %s, adj #%d)",
+        symbol, book_id, new_opt, target_stk, close_fill_prem, close_oid, new_strike, new_fill_prem, new_oid, new_gtt_id, adjustment_count + 1,
+    )
+    _alert(
+        f"roll-done:{book_id}:{adjustment_count + 1}",
+        f"🔄 **[MULTILEG LIVE ROLL]** `{symbol}` book `{book_id}` rolled `{target_stk:.0f} {new_opt}` @ ₹{close_fill_prem:.2f} "
+        f"→ `{new_strike:.0f} {new_opt}` @ ₹{new_fill_prem:.2f}\n"
+        f"• Close OID: `{close_oid}` | New OID: `{new_oid}` | SL GTT: `{new_gtt_id}`\n"
+        f"• Reason: {reasoning}",
+    )
+    return {"rolled": True, "legs": rem_legs, "net_premium": new_net_prem}
 
 
 def _close_live_book(
