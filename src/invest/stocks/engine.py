@@ -194,9 +194,12 @@ class StockBookEngine:
         adv_map = {}
         bars_map: dict[str, list[OhlcvBar]] = {}
         for c in constituents:
+            if not c.in_nifty500:
+                continue
             st = self.surveillance_source.get_status(c.symbol, as_of)
-            if st is not None:
-                surv_map[c.symbol] = st
+            if st is None:
+                continue
+            surv_map[c.symbol] = st
             bars = self.price_source.get_history(c.symbol, as_of)
             if bars:
                 bars_map[c.symbol] = bars
